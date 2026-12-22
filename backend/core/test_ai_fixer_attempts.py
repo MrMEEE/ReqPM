@@ -1,9 +1,15 @@
 """
 Tests for recording AI fixer exchanges (AIFixAttempt) and user replies.
 """
+import io
 import json
+import shutil
+import subprocess
+import tarfile
+import tempfile
 from datetime import timedelta
-from unittest import mock
+from pathlib import Path
+from unittest import mock, skipUnless
 
 from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, TestCase
@@ -32,6 +38,133 @@ CFG = {
     'api_key': '', 'timeout': 5, 'max_attempts': 3, 'max_concurrent': 1,
     'max_log_lines': 50, 'slot_wait_timeout': 5,
 }
+
+
+class CorrectedResponseTests(SimpleTestCase):
+    def test_correcting_marker_after_unfenced_draft(self):
+        response = (
+            '{"actions": [{"op": "no_fix"}]}\n\n'
+            'Correcting: The file should be included.\n\n'
+            '```json\n{"reasoning": "Missing file", '
+            '"actions": [{"op": "add_files_entry", "value": "%{_bindir}/demo"}]}\n```'
+        )
+        parsed = ai_fixer.parse_response(response, allowed_ops={'no_fix', 'add_files_entry'})
+        self.assertEqual(parsed['actions'], [{'op': 'add_files_entry', 'value': '%{_bindir}/demo'}])
+
+    def test_invalid_unfenced_draft_followed_by_final_json(self):
+        draft = json.dumps({'actions': [{'op': 'insert_lines', 'value': {
+            'anchor': '%files', 'position': 'after', 'lines': [],
+        }}]})
+        final = json.dumps({'actions': [{'op': 'add_files_entry', 'value': '%{_bindir}/demo'}]})
+        for final_text in (final, f'```json\n{final}\n```'):
+            with self.subTest(final_text=final_text):
+                response = f'{draft}\n\nActually, that cannot work.\n\n{final_text}'
+                parsed = ai_fixer.parse_response(response, allowed_ops={'insert_lines', 'add_files_entry'})
+                self.assertEqual(parsed['actions'], [{'op': 'add_files_entry', 'value': '%{_bindir}/demo'}])
+
+    def test_unmarked_alternatives_do_not_override_valid_draft(self):
+        draft = '{"actions": [{"op": "no_fix"}]}'
+        final = '{"actions": [{"op": "add_files_entry", "value": "/usr/bin/demo"}]}'
+        with self.assertRaises(ValueError):
+            ai_fixer.parse_response(f'{draft}\nAlternative:\n{final}',
+                                    allowed_ops={'no_fix', 'add_files_entry'})
+
+    def test_invalid_draft_does_not_bypass_validation_or_accept_extra_proposals(self):
+        draft = '{"actions": [{"op": "insert_lines", "value": {}}]}'
+        final = json.dumps({'actions': [{'op': 'rewrite_spec', 'value': SPEC}]})
+        with self.assertRaisesRegex(ValueError, 'disabled'):
+            ai_fixer.parse_response(f'{draft}\nRetry:\n{final}', allowed_ops={'insert_lines'})
+        for response in (
+            f'{draft}\n{{"actions": [{{"op": "no_fix"}}]}}\n{final}',
+            f'{draft}\n{final}\nActually, that is wrong.',
+        ):
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                ai_fixer.parse_response(response, allowed_ops={'insert_lines', 'rewrite_spec', 'no_fix'})
+
+    def test_final_json_after_malformed_draft(self):
+        response = (
+            '```json\n{"actions": [{"op": "no_fix"}}]}\n```\n\n'
+            'Wait, let me refine the proposal.\n\n'
+            '```json\n{"reasoning": "Missing file", '
+            '"actions": [{"op": "add_files_entry", "value": "%{_bindir}/demo"}]}\n```'
+        )
+        parsed = ai_fixer.parse_response(response, allowed_ops={'no_fix', 'add_files_entry'})
+        self.assertEqual(parsed['reasoning'], 'Missing file')
+        self.assertEqual(parsed['actions'], [{'op': 'add_files_entry', 'value': '%{_bindir}/demo'}])
+
+    def test_explicit_correction_uses_final_json(self):
+        response = (
+            '```json\n{"actions": [{"op": "no_fix"}]}\n```\n\n'
+            '*Correction: The first proposal was wrong.*\n\n'
+            '```json\n'
+            '{"reasoning": "Install the missing file", '
+            '"actions": [{"op": "add_files_entry", "value": "%{_bindir}/demo"}]}'
+            '\n```'
+        )
+        parsed = ai_fixer.parse_response(response, allowed_ops={'no_fix', 'add_files_entry'})
+        self.assertEqual(parsed['reasoning'], 'Install the missing file')
+        self.assertEqual(parsed['actions'], [{'op': 'add_files_entry', 'value': '%{_bindir}/demo'}])
+
+    def test_explicit_correction_with_intervening_prose_uses_final_json(self):
+        response = (
+            '```json\n{"actions": [{"op": "no_fix"}]}\n```\n\n'
+            '*Correction: The first proposal was wrong.*\n\n'
+            'Wait, let me refine the proposal.\n\n'
+            '```json\n{"reasoning": "Missing file", '
+            '"actions": [{"op": "add_files_entry", "value": "%{_bindir}/demo"}]}\n```'
+        )
+        parsed = ai_fixer.parse_response(response, allowed_ops={'no_fix', 'add_files_entry'})
+        self.assertEqual(parsed['reasoning'], 'Missing file')
+        self.assertEqual(parsed['actions'], [{'op': 'add_files_entry', 'value': '%{_bindir}/demo'}])
+
+    def test_correction_still_obeys_enabled_actions(self):
+        response = (
+            '```json\n{"actions": [{"op": "no_fix"}]}\n```\n'
+            'Correction: Use a rewrite instead.\n'
+            f'```json\n{json.dumps({"actions": [{"op": "rewrite_spec", "value": SPEC}]})}\n```'
+        )
+        with self.assertRaisesRegex(ValueError, 'disabled'):
+            ai_fixer.parse_response(response, allowed_ops={'no_fix'})
+
+    def test_final_json_after_malformed_draft_still_obeys_enabled_actions(self):
+        response = (
+            '```json\n{"actions": [}\n```\n'
+            'Let me refine that.\n'
+            f'```json\n{json.dumps({"actions": [{"op": "rewrite_spec", "value": SPEC}]})}\n```'
+        )
+        with self.assertRaisesRegex(ValueError, 'disabled'):
+            ai_fixer.parse_response(response, allowed_ops={'no_fix'})
+
+    def test_final_answer_without_code_fences_is_accepted(self):
+        response = 'Final answer:\n{"actions": [{"op": "no_fix"}]}'
+        self.assertTrue(ai_fixer.parse_response(response, allowed_ops={'no_fix'})['no_fix'])
+
+    def test_missing_actions_and_contradictory_no_fix_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'missing "actions"'):
+            ai_fixer.parse_response('{"reasoning": "not sure"}', allowed_ops={'no_fix'})
+        response = json.dumps({'actions': [
+            {'op': 'no_fix'},
+            {'op': 'add_files_entry', 'value': '/usr/bin/demo'},
+        ]})
+        with self.assertRaisesRegex(ValueError, 'no_fix must be the only action'):
+            ai_fixer.parse_response(response, allowed_ops={'no_fix', 'add_files_entry'})
+
+    def test_ambiguous_or_incomplete_correction_is_not_applied(self):
+        first = '```json\n{"actions": [{"op": "no_fix"}]}\n```'
+        final = '```json\n{"actions": [{"op": "add_files_entry", "value": "/usr/bin/demo"}]}\n```'
+        for response in (
+            f'{first}\n{final}',
+            f'{first}\nCorrection: Try again.\n{final}\nActually, that is wrong.',
+            f'{first}\nCorrection: Try again.\n```json\n{{"actions": [\n```',
+            f'{first}\nCorrection: Try again.\n{{"actions": [',
+            f'{first}\nCorrection: Try again.\n{{"actions": []}}\n{final}',
+            f'{first}\nCorrection: Try again.\n{first}\n{final}',
+            f'```json\n{{"actions": [}}\n```\n{final}\nActually, that is wrong.',
+            f'{{"actions": [{{"op": "no_fix"}}]}}\n```json\n{{"actions": [}}\n```\n{final}',
+            '```json\n{"actions": [}\n```\nTry again.\n```json\n{"actions": [}\n```',
+        ):
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                ai_fixer.parse_response(response, allowed_ops={'no_fix', 'add_files_entry'})
 
 
 class ShebangBypassActionTests(SimpleTestCase):
@@ -83,6 +216,40 @@ class GeneralSpecActionTests(SimpleTestCase):
         with self.assertRaisesRegex(ValueError, 'already present'):
             ai_fixer.apply_actions(content, actions)
 
+    def test_insert_lines_accepts_flat_action_fields(self):
+        response = {
+            'op': 'insert_lines', 'anchor': '%description', 'position': 'before',
+            'lines': ['%global debug_package %{nil}', ''],
+        }
+        actions = self.parse([response], 'insert_lines')['actions']
+        self.assertEqual(actions, [self.INSERT])
+        content, _ = ai_fixer.apply_actions(SPEC, actions)
+        self.assertIn('%global debug_package %{nil}\n\n%description', content)
+
+    def test_screenshot_response_shape_is_normalized(self):
+        response = {
+            'op': 'insert_lines', 'anchor': '%build', 'position': 'before',
+            'lines': ['export PYPROJECT_BUILD_SCRIPTS=0'],
+        }
+        self.assertEqual(self.parse([response], 'insert_lines')['actions'], [{
+            'op': 'insert_lines',
+            'value': {'anchor': '%build', 'position': 'before', 'lines': response['lines']},
+        }])
+
+    def test_flat_actions_preserve_validation_and_reject_ambiguity(self):
+        action = {
+            'op': 'insert_lines', 'anchor': '%description',
+            'position': 'before', 'lines': ['Version: 2.0'],
+        }
+        with self.assertRaisesRegex(ValueError, 'disabled'):
+            self.parse([action])
+        with self.assertRaisesRegex(ValueError, 'must not add'):
+            self.parse([action], 'insert_lines')
+        action['lines'] = ['safe']
+        action['value'] = {'anchor': '%files', 'position': 'after', 'lines': ['different']}
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            self.parse([action], 'insert_lines')
+
     def test_insert_lines_rejects_missing_ambiguous_and_identity_changes(self):
         missing = {**self.INSERT, 'value': {**self.INSERT['value'], 'anchor': '%build'}}
         with self.assertRaisesRegex(ValueError, 'not found'):
@@ -129,6 +296,127 @@ class GeneralSpecActionTests(SimpleTestCase):
         self.assertEqual(ai_fixer._spec_prompt_section(SPEC, cfg), f'## Full spec file\n{SPEC}')
 
 
+class SourcePatchActionTests(SimpleTestCase):
+    spec = SPEC.replace('%files -f %{pyproject_files}', '%prep\n%autosetup\n\n%build\necho build\n\n%files -f %{pyproject_files}')
+    action = {
+        'op': 'patch_source',
+        'value': {
+            'path': 'demo/compat.py',
+            'old': 'from collections import Sequence',
+            'new': 'from collections.abc import Sequence',
+        },
+    }
+
+    def parsed(self, action=None):
+        return ai_fixer.parse_response(
+            json.dumps({'actions': [action or self.action]}),
+            allowed_ops=ai_fixer.enabled_ops({'allow_insert_lines': True}),
+        )['actions']
+
+    def command(self):
+        content, descriptions = ai_fixer.apply_actions(self.spec, self.parsed())
+        self.assertIn('demo/compat.py', descriptions[0])
+        self.assertLess(content.index('%autosetup'), content.index('# ReqPM source patch:'))
+        self.assertLess(content.index('# ReqPM source patch:'), content.index('%build'))
+        return next(line for line in content.splitlines() if line.startswith('python3 -c '))
+
+    def test_patch_accepts_flat_fields_without_bypassing_path_validation(self):
+        action = {'op': 'patch_source', **self.action['value']}
+        self.assertEqual(self.parsed(action), [self.action])
+        with self.assertRaisesRegex(ValueError, 'safe relative source path'):
+            self.parsed({**action, 'path': '../outside.py'})
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            self.parsed({**action, 'value': self.action['value']})
+
+    def test_patch_runs_after_unpack_and_replaces_exact_source_text(self):
+        command = self.command()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'demo' / 'compat.py'
+            path.parent.mkdir()
+            path.write_text('from collections import Sequence\n', encoding='utf-8')
+            subprocess.run(['/bin/sh', '-c', command], cwd=root, check=True, capture_output=True)
+            self.assertEqual(path.read_text(encoding='utf-8'), 'from collections.abc import Sequence\n')
+
+    def test_patch_rejects_missing_or_ambiguous_source_and_outside_symlinks(self):
+        command = self.command()
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+            path = Path(root) / 'demo' / 'compat.py'
+            path.parent.mkdir()
+            for text in ('unrelated\n', 'from collections import Sequence\n' * 2):
+                path.write_text(text, encoding='utf-8')
+                result = subprocess.run(['/bin/sh', '-c', command], cwd=root, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(path.read_text(encoding='utf-8'), text)
+            path.unlink()
+            external = Path(outside) / 'external.py'
+            external.write_text('from collections import Sequence\n', encoding='utf-8')
+            path.symlink_to(external)
+            result = subprocess.run(['/bin/sh', '-c', command], cwd=root, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(external.read_text(encoding='utf-8'), 'from collections import Sequence\n')
+
+    def test_patch_is_opt_in_and_rejects_unsafe_or_invalid_values(self):
+        with self.assertRaisesRegex(ValueError, 'disabled'):
+            ai_fixer.parse_response(json.dumps({'actions': [self.action]}), allowed_ops=ai_fixer.enabled_ops({}))
+        for value in (
+            {**self.action['value'], 'path': '../outside.py'},
+            {**self.action['value'], 'path': '/tmp/outside.py'},
+            {**self.action['value'], 'path': 'demo/*.py'},
+            {**self.action['value'], 'old': ''},
+            {**self.action['value'], 'new': self.action['value']['old']},
+            {**self.action['value'], 'new': '\0'},
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.parsed({'op': 'patch_source', 'value': value})
+
+    def test_patch_requires_an_unambiguous_prep_and_is_not_duplicated(self):
+        action = self.parsed()
+        with self.assertRaisesRegex(ValueError, '%prep'):
+            ai_fixer.apply_actions(SPEC, action)
+        with self.assertRaisesRegex(ValueError, '%prep'):
+            ai_fixer.apply_actions(self.spec + '\n%prep\n%setup\n', action)
+        with self.assertRaisesRegex(ValueError, 'conditional'):
+            ai_fixer.apply_actions(self.spec.replace('\n%build', '\n%if 0\n%build'), action)
+        content, _ = ai_fixer.apply_actions(self.spec, action)
+        with self.assertRaisesRegex(ValueError, 'already'):
+            ai_fixer.apply_actions(content, action)
+
+    def test_patch_treats_shell_and_rpm_metacharacters_as_literal_text(self):
+        value = {'path': 'demo/compat.py', 'old': "'$(touch unexpected) %{name}'", 'new': 'safe %{version}'}
+        content, _ = ai_fixer.apply_actions(self.spec, self.parsed({'op': 'patch_source', 'value': value}))
+        command = next(line for line in content.splitlines() if line.startswith('python3 -c '))
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'demo' / 'compat.py'
+            path.parent.mkdir()
+            path.write_text(value['old'], encoding='utf-8')
+            subprocess.run(['/bin/sh', '-c', command], cwd=root, check=True, capture_output=True)
+            self.assertEqual(path.read_text(encoding='utf-8'), value['new'])
+            self.assertFalse((Path(root) / 'unexpected').exists())
+
+    @skipUnless(shutil.which('rpmbuild'), 'rpmbuild is not installed')
+    def test_rpmbuild_prep_applies_patch_to_extracted_archive(self):
+        source = b'from collections import Sequence\n'
+        spec = self.spec.replace('Summary: demo\n', 'Summary: demo\nSource0: demo-1.0.tar.gz\n')
+        content, _ = ai_fixer.apply_actions(spec, self.parsed())
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / 'SOURCES').mkdir()
+            archive = root / 'SOURCES' / 'demo-1.0.tar.gz'
+            with tarfile.open(archive, 'w:gz') as tar:
+                info = tarfile.TarInfo('demo-1.0/demo/compat.py')
+                info.size = len(source)
+                tar.addfile(info, io.BytesIO(source))
+            spec_path = root / 'demo.spec'
+            spec_path.write_text(content, encoding='utf-8')
+            subprocess.run(
+                ['rpmbuild', '-bp', '--nodeps', '--define', f'_topdir {root}', str(spec_path)],
+                check=True, capture_output=True, text=True,
+            )
+            patched = list((root / 'BUILD').rglob('compat.py'))
+            self.assertEqual(len(patched), 1)
+            self.assertEqual(patched[0].read_text(encoding='utf-8'), 'from collections.abc import Sequence\n')
+
+
 class OpenAICompletionBudgetTests(SimpleTestCase):
     def setUp(self):
         config = mock.patch.object(ai_fixer, 'get_config', return_value={**CFG, 'backend': 'openai'})
@@ -151,6 +439,36 @@ class OpenAICompletionBudgetTests(SimpleTestCase):
         self.assertEqual(ai_fixer._query_llm_messages([]), '{"actions": []}')
         self.assertEqual(self.post.call_count, 1)
         self.assertEqual(self.post.call_args.kwargs['json']['max_tokens'], 8192)
+        self.assertEqual(self.post.call_args.kwargs['json']['response_format'], {'type': 'json_object'})
+
+    def test_provider_without_json_mode_falls_back_once(self):
+        unsupported = self.response('stop')
+        unsupported.status_code = 400
+        unsupported.text = 'Unsupported parameter: response_format'
+        unsupported.raise_for_status.side_effect = ai_fixer.requests.HTTPError('unsupported response_format')
+        self.post.side_effect = [unsupported, self.response('stop', content='{"actions": []}')]
+
+        self.assertEqual(ai_fixer._query_llm_messages([]), '{"actions": []}')
+        self.assertEqual(self.post.call_count, 2)
+        self.assertIn('response_format', self.post.call_args_list[0].kwargs['json'])
+        self.assertNotIn('response_format', self.post.call_args_list[1].kwargs['json'])
+
+    def test_unrelated_http_error_does_not_disable_json_mode(self):
+        response = self.response('stop')
+        response.status_code = 400
+        response.text = 'Unknown model'
+        response.raise_for_status.side_effect = ai_fixer.requests.HTTPError('Unknown model')
+        self.post.return_value = response
+        with self.assertRaises(ai_fixer.requests.HTTPError):
+            ai_fixer._query_llm_messages([])
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_non_json_provider_response_is_reported_as_invalid(self):
+        response = self.response('stop')
+        response.json.side_effect = ValueError('bad JSON')
+        self.post.return_value = response
+        with self.assertRaisesRegex(ai_fixer.AIResponseFormatError, 'provider returned invalid JSON'):
+            ai_fixer._query_llm_messages([])
 
     def test_reasoning_only_length_response_retries_with_larger_budget(self):
         self.post.side_effect = [
@@ -264,6 +582,36 @@ class AIFixAttemptTests(TestCase):
             attempt = ai_fixer.attempt_ai_fix_detailed(self.package.id, self.package.build_log)
         return attempt, q
 
+    def test_source_patch_proposal_is_recorded_as_a_spec_revision(self):
+        self.package.spec_revisions.update(content=SourcePatchActionTests.spec)
+        response = json.dumps({
+            'reasoning': 'Repair the obsolete collections import',
+            'actions': [SourcePatchActionTests.action],
+        })
+        with mock.patch.object(ai_fixer, 'get_config', return_value={**CFG, 'allow_insert_lines': True}):
+            attempt, query = self._run(response)
+        self.assertEqual(attempt.status, 'applied')
+        self.assertEqual(attempt.actions, [SourcePatchActionTests.action])
+        self.assertIn('# ReqPM source patch: demo/compat.py', attempt.revision.content)
+        self.assertIn('%prep', query.call_args.args[0][0]['content'])
+        self.assertIn('patch_source', ai_fixer.get_system_prompt({'allow_insert_lines': True}))
+
+    def test_flat_insert_is_recorded_without_a_retry(self):
+        response = json.dumps({
+            'reasoning': 'Insert an RPM macro',
+            'actions': [{
+                'op': 'insert_lines', 'anchor': '%description', 'position': 'before',
+                'lines': ['%global debug_package %{nil}'],
+            }],
+        })
+        with mock.patch.object(ai_fixer, 'get_config', return_value={**CFG, 'allow_insert_lines': True}):
+            attempt, query = self._run(response)
+        self.assertEqual(query.call_count, 1)
+        self.assertEqual(attempt.status, 'applied')
+        self.assertEqual(attempt.raw_response, response)
+        self.assertEqual(attempt.actions[0]['value']['anchor'], '%description')
+        self.assertIn('%global debug_package %{nil}', attempt.revision.content)
+
     def test_no_fix_keeps_reasoning(self):
         attempt, _ = self._run(json.dumps({
             'error_category': 'network', 'reasoning': 'Needs network access during build',
@@ -277,10 +625,72 @@ class AIFixAttemptTests(TestCase):
         self.assertEqual(self.package.spec_revisions.count(), 1)
 
     def test_invalid_response_is_recorded(self):
-        attempt, _ = self._run('I am not sure what to do here')
+        attempt, query = self._run('I am not sure what to do here')
         self.assertEqual(attempt.status, 'invalid_response')
         self.assertEqual(attempt.raw_response, 'I am not sure what to do here')
         self.assertTrue(attempt.error_message)
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual(attempt.parent.status, 'invalid_response')
+        self.assertEqual(self.package.spec_revisions.count(), 1)
+
+    def test_invalid_multiple_proposals_are_retried_and_preserved(self):
+        response = (
+            '```json\n{"actions": [{"insert_lines": {"anchor": "%files"}}]}\n```\n'
+            'Actually, use a rewrite.\n'
+            '```json\n{"actions": [{"rewrite_spec": "invalid spec"}]}\n```'
+        )
+        corrected = json.dumps({
+            'error_category': 'unpackaged', 'reasoning': 'binary not listed',
+            'actions': [{'op': 'add_files_entry', 'value': '%{_bindir}/demo'}],
+        })
+        with mock.patch.object(ai_fixer, '_query_llm_messages', side_effect=[response, corrected]) as query:
+            attempt = ai_fixer.attempt_ai_fix_detailed(self.package.id, self.package.build_log)
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual(attempt.parent.status, 'invalid_response')
+        self.assertEqual(attempt.parent.raw_response, response)
+        self.assertEqual(attempt.status, 'applied')
+        self.assertEqual(attempt.raw_response, corrected)
+        self.assertIn('%{_bindir}/demo', attempt.revision.content)
+        retry_messages = query.call_args_list[1].args[0]
+        self.assertEqual(retry_messages[-2]['content'], response)
+        self.assertIn('Every action must use the shape', retry_messages[-1]['content'])
+        self.assertIn('Do not invent', retry_messages[-1]['content'])
+
+    def test_invalid_retry_cannot_enable_disabled_action(self):
+        response = '{"actions": [{"rewrite_spec": "invalid"}]}'
+        corrected = json.dumps({'actions': [{'op': 'rewrite_spec', 'value': SPEC}]})
+        with mock.patch.object(ai_fixer, '_query_llm_messages', side_effect=[response, corrected]) as query:
+            attempt = ai_fixer.attempt_ai_fix_detailed(self.package.id, self.package.build_log)
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual(attempt.status, 'invalid_response')
+        self.assertIn('disabled', attempt.error_message)
+        self.assertEqual(self.package.spec_revisions.count(), 1)
+
+    def test_missing_assistant_text_gets_one_reconsideration(self):
+        no_fix = '{"reasoning": "Need more information", "actions": [{"op": "no_fix"}]}'
+        with mock.patch.object(ai_fixer, '_query_llm_messages', side_effect=[
+            ai_fixer.AIResponseEmptyError('No assistant text'), no_fix,
+        ]) as query:
+            attempt = ai_fixer.attempt_ai_fix_detailed(self.package.id, self.package.build_log)
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual(attempt.status, 'no_fix')
+        self.assertEqual(attempt.parent.status, 'invalid_response')
+        self.assertEqual(attempt.parent.raw_response, '')
+        self.assertIn('No assistant text', query.call_args.args[0][-1]['content'])
+        self.assertEqual(self.package.spec_revisions.count(), 1)
+
+    def test_corrected_response_is_recorded_and_applied(self):
+        response = (
+            '```json\n{"actions": [{"op": "no_fix"}]}\n```\n\n'
+            '*Correction: The file should be included.*\n\n'
+            '```json\n{"reasoning": "Missing file", '
+            '"actions": [{"op": "add_files_entry", "value": "%{_bindir}/demo"}]}\n```'
+        )
+        attempt, _ = self._run(response)
+        self.assertEqual(attempt.status, 'applied')
+        self.assertEqual(attempt.raw_response, response)
+        self.assertEqual(attempt.reasoning, 'Missing file')
+        self.assertIn('%{_bindir}/demo', attempt.revision.content)
 
     def test_llm_error_is_recorded(self):
         with mock.patch.object(ai_fixer, '_query_llm_messages', side_effect=RuntimeError('boom')):
@@ -488,6 +898,34 @@ class AIFixAttemptTests(TestCase):
         self.assertEqual(reply.status, 'applied')
         self.assertEqual(reply.revision.created_by, self.user)
         self.assertEqual(reply.revision.fix_context['user_message'], reply.user_message)
+
+    def test_reply_retry_preserves_feedback_and_rebuild_request(self):
+        from backend.apps.packages import tasks
+
+        first = AIFixAttempt.objects.create(package=self.package, status='no_fix', prompt='Original prompt')
+        reply = AIFixAttempt.objects.create(
+            package=self.package, parent=first, source='user_reply', user_message='Include the binary',
+            created_by=self.user, rebuild_requested=True,
+        )
+        answer = json.dumps({
+            'actions': [{'op': 'add_files_entry', 'value': '%{_bindir}/demo'}],
+        })
+        with mock.patch.object(ai_fixer, '_query_llm_messages', side_effect=['not JSON', answer]) as query, \
+                mock.patch('backend.apps.packages.tasks.send_package_update'), \
+                mock.patch('backend.apps.packages.tasks.mark_dependents_waiting_for_rebuild'), \
+                mock.patch('backend.apps.packages.tasks.build_single_package_task.delay') as build, \
+                mock.patch('backend.apps.packages.artifact_cleanup.wipe_package_build_artifacts_for_rebuild'), \
+                mock.patch('backend.apps.packages.artifact_cleanup.reset_package_build_state'):
+            result = tasks.ai_fixer_reply_task.run(reply.id)
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual(result, {'applied': True, 'rebuild': True})
+        build.assert_called_once_with(self.package.id)
+        reply.refresh_from_db()
+        followup = reply.replies.get()
+        self.assertEqual(reply.status, 'invalid_response')
+        self.assertEqual(followup.status, 'applied')
+        self.assertEqual(followup.revision.created_by, self.user)
+        self.assertEqual(followup.revision.fix_context['user_message'], 'Include the binary')
 
     def test_conversation_is_truncated(self):
         parent = None

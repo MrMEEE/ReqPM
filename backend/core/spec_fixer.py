@@ -9,6 +9,7 @@ Implements the same fixes as awx-rpm-v2 scripts:
 """
 import re
 import logging
+from backend.core.rpm_naming import python_rpm_name
 
 logger = logging.getLogger(__name__)
 
@@ -280,7 +281,7 @@ class SpecFixer:
                             content, applied = self._fix_vcs_build_tool(content)
                             fixes.extend(applied)
                             continue
-                        converted.append(f'python3-{pkg_name}')
+                        converted.append(python_rpm_name(pkg_name))
                     else:
                         bare = raw.replace('_', '-').lower()
                         if raw in _VCS_TOOLS or bare in _VCS_TOOL_BARE:
@@ -308,7 +309,7 @@ class SpecFixer:
                         content, applied = self._fix_missing_version_submodule(content, parent)
                         fixes.extend(applied)
                         continue
-                    pkg = f'python3-{mod.replace(".", "-").lower()}'
+                    pkg = python_rpm_name(mod)
                     packages.append(pkg)
                 if packages:
                     content, applied = self._add_buildrequires_items(content, packages)

@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 import logging
+import os
 
 from django.conf import settings
 
@@ -66,7 +67,7 @@ def wipe_package_artifacts_for_rebuild(package, reason: str = "") -> dict:
             except Exception as e:
                 logger.warning("Could not delete build RPM %s: %s", rpm, e)
 
-    source_dir = build_root / "sources" / package.name
+    source_dir = package.source_directory
     if source_dir.exists():
         try:
             shutil.rmtree(source_dir)
@@ -128,7 +129,7 @@ def wipe_package_artifacts_for_rebuild(package, reason: str = "") -> dict:
     return cleanup
 
 
-def wipe_package_build_artifacts_for_rebuild(package, reason: str = "") -> dict:
+def wipe_package_build_artifacts_for_rebuild(package, reason: str = "", *, strict: bool = False) -> dict:
     """
     Remove built artifacts for a package while preserving fetched sources.
 
@@ -144,6 +145,31 @@ def wipe_package_build_artifacts_for_rebuild(package, reason: str = "") -> dict:
     artifact_basenames = set()
 
     direct_paths = [package.srpm_path or "", package.rpm_path or ""]
+    builds = list(PackageBuild.objects.filter(package=package))
+    if strict:
+        paths = direct_paths + [
+            path for build in builds for path in [build.srpm_path, *(build.rpm_paths or [])]
+        ]
+        root = build_root.resolve()
+        package_root = (root / "package_builds" / str(package.id)).resolve()
+        project_root = (root / "projects" / str(package.project_id)).resolve()
+        if not package_root.is_relative_to(root) or not project_root.is_relative_to(root):
+            raise ValueError("Package build or project repository directory is outside the local build directory")
+        for path in filter(None, paths):
+            resolved = Path(path).resolve()
+            relative = resolved.relative_to(root) if resolved.is_relative_to(root) else None
+            legacy_build = False
+            if (
+                relative is not None and len(relative.parts) >= 3
+                and relative.parts[0].isdigit() and relative.parts[1] == package.name
+            ):
+                from backend.apps.builds.models import BuildJob
+                legacy_build = BuildJob.objects.filter(
+                    pk=int(relative.parts[0]), project_id=package.project_id,
+                ).exists()
+            if not (resolved.is_relative_to(package_root) or resolved.is_relative_to(project_root) or legacy_build):
+                raise ValueError(f"Build artifact is outside this package's local build directories: {path}")
+
     for p in direct_paths:
         if not p:
             continue
@@ -154,9 +180,10 @@ def wipe_package_build_artifacts_for_rebuild(package, reason: str = "") -> dict:
                 fp.unlink()
                 deleted_files += 1
         except Exception as e:
+            if strict:
+                raise
             logger.warning("Could not delete artifact file %s: %s", p, e)
 
-    builds = list(PackageBuild.objects.filter(package=package))
     for b in builds:
         if b.srpm_path:
             artifact_basenames.add(Path(b.srpm_path).name)
@@ -166,6 +193,8 @@ def wipe_package_build_artifacts_for_rebuild(package, reason: str = "") -> dict:
                     fp.unlink()
                     deleted_files += 1
             except Exception as e:
+                if strict:
+                    raise
                 logger.warning("Could not delete build SRPM %s: %s", b.srpm_path, e)
 
         for rpm in (b.rpm_paths or []):
@@ -178,19 +207,31 @@ def wipe_package_build_artifacts_for_rebuild(package, reason: str = "") -> dict:
                     fp.unlink()
                     deleted_files += 1
             except Exception as e:
+                if strict:
+                    raise
                 logger.warning("Could not delete build RPM %s: %s", rpm, e)
 
     pkg_build_dir = build_root / "package_builds" / str(package.id)
     if pkg_build_dir.exists():
         try:
+            if strict:
+                for _, _, filenames in os.walk(pkg_build_dir):
+                    artifact_basenames.update(name for name in filenames if name.endswith('.rpm'))
             shutil.rmtree(pkg_build_dir)
             deleted_dirs += 1
         except Exception as e:
+            if strict:
+                raise
             logger.warning("Could not remove package build dir %s: %s", pkg_build_dir, e)
 
     project_repo_root = build_root / "projects" / str(package.project_id)
     if project_repo_root.exists() and artifact_basenames:
-        for repo_file in project_repo_root.rglob("*"):
+        repo_files = (
+            (Path(directory) / name for directory, _, filenames in os.walk(project_repo_root)
+             for name in filenames if name in artifact_basenames)
+            if strict else project_repo_root.rglob("*")
+        )
+        for repo_file in repo_files:
             if not repo_file.is_file():
                 continue
             if repo_file.name not in artifact_basenames:
@@ -200,18 +241,22 @@ def wipe_package_build_artifacts_for_rebuild(package, reason: str = "") -> dict:
                 removed_repo_files += 1
                 touched_repo_dirs.add(repo_file.parent)
             except Exception as e:
+                if strict:
+                    raise
                 logger.warning("Could not remove local-repo artifact %s: %s", repo_file, e)
 
         for repo_dir in touched_repo_dirs:
             try:
                 subprocess.run(
                     ["createrepo_c", "--update", str(repo_dir)],
-                    check=False,
+                    check=strict,
                     capture_output=True,
                     text=True,
                     timeout=120,
                 )
             except Exception as e:
+                if strict:
+                    raise
                 logger.warning("Could not refresh repo metadata for %s: %s", repo_dir, e)
 
     PackageBuild.objects.filter(package=package).delete()
@@ -239,6 +284,8 @@ def reset_package_build_state(package) -> None:
     package.analyzed_errors = []
     package.srpm_path = ""
     package.rpm_path = ""
+    package.rpm_metadata = []
+    package.rpm_metadata_error = ""
     package.last_built_at = None
     package.save(
         update_fields=[
@@ -256,6 +303,8 @@ def reset_package_build_state(package) -> None:
             "analyzed_errors",
             "srpm_path",
             "rpm_path",
+            "rpm_metadata",
+            "rpm_metadata_error",
             "last_built_at",
         ]
     )

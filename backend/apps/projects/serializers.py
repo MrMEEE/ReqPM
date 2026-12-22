@@ -73,7 +73,7 @@ class ProjectListSerializer(serializers.ModelSerializer):
     
     def get_package_count(self, obj):
         """Get count of packages for this project"""
-        return obj.packages.count()
+        return obj.packages.exclude_releases().count()
 
 
 class ProjectDetailSerializer(serializers.ModelSerializer):
@@ -97,7 +97,7 @@ class ProjectDetailSerializer(serializers.ModelSerializer):
             'status', 'status_message', 'owner',
             'git_ssh_key', 'git_api_token',
             'spec_repo_url', 'spec_repo_ssh_key', 'spec_repo_api_token',
-            'parallel_builds', 'build_repositories',
+            'parallel_builds', 'build_repositories', 'enable_epel',
             'branches', 'build_configs', 'collaborators',
             'package_count', 'build_count',
             'created_at', 'updated_at', 'last_build_at'
@@ -117,7 +117,7 @@ class ProjectDetailSerializer(serializers.ModelSerializer):
     
     def get_package_count(self, obj):
         """Get count of packages for this project"""
-        return obj.packages.count()
+        return obj.packages.exclude_releases().count()
     
     def get_build_count(self, obj):
         """Get count of builds for this project"""
@@ -243,7 +243,7 @@ class ProjectUpdateSerializer(serializers.ModelSerializer):
         fields = [
             'name', 'description', 'branch', 'tag',
             'requirements_files', 'build_version', 'python_version', 'rhel_version', 'rhel_versions',
-            'parallel_builds', 'build_repositories',
+            'parallel_builds', 'build_repositories', 'enable_epel',
             'git_ssh_key', 'git_api_token',
             'spec_repo_url', 'spec_repo_ssh_key', 'spec_repo_api_token'
         ]
@@ -253,6 +253,14 @@ class ProjectUpdateSerializer(serializers.ModelSerializer):
             'spec_repo_ssh_key': {'write_only': True, 'required': False},
             'spec_repo_api_token': {'write_only': True, 'required': False}
         }
+
+    def validate_build_repositories(self, value):
+        from backend.plugins.builders.repositories import parse_external_repositories
+        try:
+            parse_external_repositories(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
+        return value
     
     def update(self, instance, validated_data):
         """Update project and trigger sync if git ref changed"""

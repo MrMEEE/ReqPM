@@ -27,6 +27,7 @@ Backends:
               Truncated output and reasoning-only text are never used as fixes.
 """
 
+import base64
 import difflib
 import json
 import logging
@@ -48,6 +49,14 @@ class AISlotTimeoutError(RuntimeError):
 
 class AIResponseTruncatedError(RuntimeError):
     """Raised when the provider exhausts its output budget before completing."""
+
+
+class AIResponseFormatError(RuntimeError):
+    """Raised when a provider response has no usable assistant message."""
+
+
+class AIResponseEmptyError(AIResponseFormatError):
+    """Raised when the provider returns no assistant text."""
 
 
 # ─── Model catalog (builtin backend) ────────────────────────────────────────
@@ -174,6 +183,7 @@ ALLOWED_OPS = {
     'add_pyproject_save_module',  # append a module name to %pyproject_save_files
     'disable_shebang_check',
     'insert_lines',             # general: insert lines next to an exact anchor line
+    'patch_source',             # literal replacement in an extracted source file
     'rewrite_spec',             # general: replace the complete spec
     'no_fix',                   # model determined no spec-level fix applies
 }
@@ -181,6 +191,7 @@ ALLOWED_OPS = {
 # General actions are powerful and individually enabled in Settings.
 GENERAL_OP_SETTINGS = {
     'insert_lines': 'allow_insert_lines',
+    'patch_source': 'allow_insert_lines',
     'rewrite_spec': 'allow_spec_rewrite',
 }
 MAX_INSERT_LINES = 40
@@ -232,8 +243,21 @@ _INSERT_LINES_PROMPT = """
 Additional enabled op:
 - insert_lines: insert lines before or after one existing spec line. Value must be an object:
   {"anchor": "<one complete existing line, copied exactly>", "position": "before" or "after", "lines": ["<line>", ...]}
+  Action example: {"op": "insert_lines", "value": {"anchor": "%build", "position": "after", "lines": ["export SOME_FLAG=1"]}}.
   The anchor must match exactly one line in the full spec. Insert at most 40 lines. Do not change Name, Version, Release or Epoch.
   Use it for build/install command or RPM macro changes that the specific ops cannot express. Prefer specific ops when they suffice."""
+
+_PATCH_SOURCE_PROMPT = """
+Additional enabled op:
+- patch_source: make one exact text replacement in an extracted source file during %prep.
+  Value is {"path": "relative/path.py", "old": "exact original text", "new": "replacement text"}.
+  The path must be relative to the extracted source directory, with no wildcards or parent traversal.
+  The original text must occur exactly once. Use only a path and exact original text supported by the log or conversation.
+  For example, an obsolete "from collections import Sequence" can be changed to
+  "from collections.abc import Sequence" using this operation. This adds a reproducible spec command;
+  it does not edit the downloaded archive. For more complex changes, enabled insert_lines can add
+  source-editing commands after extraction in %prep. Do not claim source changes are impossible merely
+  because the allowed operations modify the spec."""
 
 _REWRITE_SPEC_PROMPT = """
 Additional enabled op:
@@ -259,6 +283,8 @@ def get_system_prompt(cfg: dict | None = None) -> str:
     prompt = SYSTEM_PROMPT
     if 'insert_lines' in ops:
         prompt += _INSERT_LINES_PROMPT
+    if 'patch_source' in ops:
+        prompt += _PATCH_SOURCE_PROMPT
     if 'rewrite_spec' in ops:
         prompt += _REWRITE_SPEC_PROMPT
     if ops & set(GENERAL_OP_SETTINGS):
@@ -378,9 +404,11 @@ def _query_builtin(messages: list[dict], cfg: dict) -> str:
 
 def _extract_openai_chat_content(response_data: dict) -> str:
     """Extract assistant text from an OpenAI-compatible chat completion."""
+    if not isinstance(response_data, dict):
+        raise AIResponseFormatError('OpenAI-compatible response is not a JSON object')
     choices = response_data.get('choices')
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise RuntimeError('OpenAI-compatible response has no valid choices')
+        raise AIResponseFormatError('OpenAI-compatible response has no valid choices')
 
     choice = choices[0]
     if choice.get('finish_reason') == 'length':
@@ -391,7 +419,7 @@ def _extract_openai_chat_content(response_data: dict) -> str:
 
     message = choice.get('message')
     if not isinstance(message, dict):
-        raise RuntimeError('OpenAI-compatible response choice has no assistant message')
+        raise AIResponseFormatError('OpenAI-compatible response choice has no assistant message')
 
     content = message.get('content')
     if isinstance(content, str) and content.strip():
@@ -411,7 +439,7 @@ def _extract_openai_chat_content(response_data: dict) -> str:
 
     message_fields = ', '.join(sorted(message)) or 'none'
     finish_reason = choice.get('finish_reason') or 'unknown'
-    raise RuntimeError(
+    raise AIResponseEmptyError(
         'OpenAI-compatible response has no assistant text in message.content '
         f'(finish_reason={finish_reason}; message_fields={message_fields}). '
         'The model may have returned a tool call or a reasoning-only response.'
@@ -435,15 +463,31 @@ def _query_llm_messages(messages: list[dict]) -> str:
             'model': cfg['model'],
             'messages': messages,
             'temperature': 0.1,
+            'response_format': {'type': 'json_object'},
         }
         for max_tokens in (8192, 16384):
-            resp = requests.post(
-                url, json={**payload, 'max_tokens': max_tokens},
-                headers=headers, timeout=cfg['timeout'],
-            )
-            resp.raise_for_status()
+            while True:
+                resp = requests.post(
+                    url, json={**payload, 'max_tokens': max_tokens},
+                    headers=headers, timeout=cfg['timeout'],
+                )
+                try:
+                    resp.raise_for_status()
+                    break
+                except requests.exceptions.HTTPError:
+                    if (resp.status_code in (400, 422)
+                            and 'response_format' in payload
+                            and 'response_format' in resp.text.lower()):
+                        logger.warning('AI fixer: provider rejected JSON response_format; retrying without it')
+                        del payload['response_format']
+                        continue
+                    raise
             try:
-                return _extract_openai_chat_content(resp.json())
+                try:
+                    response_data = resp.json()
+                except ValueError as exc:
+                    raise AIResponseFormatError('OpenAI-compatible provider returned invalid JSON') from exc
+                return _extract_openai_chat_content(response_data)
             except AIResponseTruncatedError:
                 if max_tokens == 16384:
                     raise AIResponseTruncatedError(
@@ -516,6 +560,37 @@ def _validate_insert_lines_value(raw_value) -> dict:
     return {'anchor': anchor, 'position': position, 'lines': lines}
 
 
+def _validate_source_patch_value(raw_value) -> dict:
+    if not isinstance(raw_value, dict):
+        raise ValueError('patch_source value must be an object')
+    path, old, new = (raw_value.get(key) for key in ('path', 'old', 'new'))
+    if (
+        not isinstance(path, str) or len(path) > 500
+        or not re.fullmatch(r'[A-Za-z0-9_+./ -]+', path)
+        or any(part in ('', '.', '..') for part in path.split('/'))
+    ):
+        raise ValueError('patch_source requires a safe relative source path')
+    if not isinstance(old, str) or not old or not isinstance(new, str) or old == new:
+        raise ValueError('patch_source requires distinct old and new text, with non-empty old text')
+    try:
+        if any('\0' in text or len(text.encode('utf-8')) > 4096 for text in (old, new)):
+            raise ValueError('patch_source text must be UTF-8 without NUL and at most 4096 bytes')
+    except UnicodeEncodeError as exc:
+        raise ValueError('patch_source text must be valid UTF-8') from exc
+    return {'path': path, 'old': old, 'new': new}
+
+
+def _structured_action_value(action: dict, fields: tuple[str, ...]):
+    present = any(field in action for field in fields)
+    if 'value' in action:
+        if present:
+            raise ValueError(f"{action['op']} has ambiguous nested and flat values")
+        return action['value']
+    if present:
+        return {field: action[field] for field in fields if field in action}
+    return None
+
+
 def _validate_rewrite_spec_value(raw_value) -> str:
     if not isinstance(raw_value, str) or not raw_value.strip():
         raise ValueError('rewrite_spec value must be the complete spec text')
@@ -532,6 +607,65 @@ def _validate_rewrite_spec_value(raw_value) -> str:
     return content
 
 
+_CORRECTED_RESPONSE_MARKER = re.compile(
+    r'^[ \t]*\*{0,2}(?:correction|correcting(?: my approach)?|correct action|'
+    r'corrected(?: answer| response)?|final(?: answer| response)?)[ \t]*:'
+    r'[^\r\n]*\r?$', re.IGNORECASE | re.MULTILINE,
+)
+_JSON_CODE_BLOCK = re.compile(
+    r'^```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*(?=\r?$)',
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
+)
+
+
+def _final_json_after_invalid_draft(raw: str, allowed_ops: set[str]) -> str | None:
+    decoder = json.JSONDecoder()
+    try:
+        draft, end = decoder.raw_decode(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(draft, dict) or 'actions' not in draft:
+        return None
+    try:
+        parse_response(json.dumps(draft), allowed_ops=allowed_ops)
+    except ValueError:
+        pass
+    else:
+        return None
+
+    remainder = raw[end:].strip()
+    blocks = list(_JSON_CODE_BLOCK.finditer(remainder))
+    if blocks:
+        if len(blocks) != 1 or blocks[0].end() != len(remainder):
+            return None
+        prefix = remainder[:blocks[0].start()]
+        final_json = blocks[0].group(1)
+    else:
+        final_json = None
+        for match in re.finditer(r'\{', remainder):
+            try:
+                candidate, candidate_end = decoder.raw_decode(remainder, match.start())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, dict) and candidate_end == len(remainder):
+                final_json = remainder[match.start():]
+                prefix = remainder[:match.start()]
+                break
+        if final_json is None:
+            return None
+
+    if '```' in prefix:
+        return None
+    for match in re.finditer(r'\{', prefix):
+        try:
+            candidate, _ = decoder.raw_decode(prefix, match.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, dict) and 'actions' in candidate:
+            return None
+    return final_json
+
+
 def parse_response(raw: str, allowed_ops: set[str] | None = None) -> dict:
     """
     Parse and validate the model response.
@@ -541,19 +675,60 @@ def parse_response(raw: str, allowed_ops: set[str] | None = None) -> dict:
     Raises ValueError on malformed/unsafe output.
     """
     allowed_ops = enabled_ops() if allowed_ops is None else allowed_ops
-    # Strip markdown fences if the model added them anyway
-    raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', (raw or '').strip())
-    m = re.search(r'\{.*\}', raw, re.DOTALL)
-    if not m:
-        raise ValueError('No JSON object in model response')
+    raw = (raw or '').strip()
+    original_raw = raw
+    markers = list(_CORRECTED_RESPONSE_MARKER.finditer(raw))
+    if markers:
+        final_text = raw[markers[-1].end():].strip()
+        final_blocks = list(_JSON_CODE_BLOCK.finditer(final_text))
+        if final_blocks:
+            final_block = final_blocks[0]
+            if (len(final_blocks) != 1 or final_block.end() != len(final_text)
+                    or re.search(r'[{}]|```', final_text[:final_block.start()])):
+                raise ValueError('Model correction must end with one complete JSON code block')
+            json_text = final_block.group(1)
+        elif '```' in final_text:
+            raise ValueError('Model correction must end with one complete JSON code block')
+        else:
+            json_text = final_text
+    else:
+        blocks = list(_JSON_CODE_BLOCK.finditer(raw))
+        separated_blocks = (
+            len(blocks) > 1 and blocks[0].start() == 0 and blocks[-1].end() == len(raw)
+            and all(not re.search(r'[{}]', raw[left.end():right.start()])
+                    for left, right in zip(blocks, blocks[1:]))
+        )
+        if separated_blocks:
+            for block in blocks[:-1]:
+                try:
+                    json.loads(block.group(1))
+                except json.JSONDecodeError:
+                    continue
+                raise ValueError('Model response contains multiple JSON proposals without a clear correction')
+            json_text = blocks[-1].group(1)
+        else:
+            # Strip markdown fences if the model added them anyway
+            raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw)
+            m = re.search(r'\{.*\}', raw, re.DOTALL)
+            if not m:
+                raise ValueError('No JSON object in model response')
+            json_text = m.group(0)
     try:
-        data = json.loads(m.group(0))
+        data = json.loads(json_text)
     except json.JSONDecodeError as e:
-        raise ValueError(f'Model response is not valid JSON: {e}') from e
+        final_json = _final_json_after_invalid_draft(original_raw, allowed_ops) if not markers else None
+        if final_json is None:
+            raise ValueError(f'Model response is not valid JSON: {e}') from e
+        try:
+            data = json.loads(final_json)
+        except json.JSONDecodeError as final_error:
+            raise ValueError(f'Model response is not valid JSON: {final_error}') from final_error
     if not isinstance(data, dict):
         raise ValueError('Model response JSON is not an object')
 
-    actions = data.get('actions', [])
+    if 'actions' not in data:
+        raise ValueError('Model response is missing "actions"')
+    actions = data['actions']
     if not isinstance(actions, list):
         raise ValueError('"actions" is not a list')
 
@@ -563,7 +738,7 @@ def parse_response(raw: str, allowed_ops: set[str] | None = None) -> dict:
         if not isinstance(a, dict):
             raise ValueError(f'Action is not an object: {a!r}')
         op = a.get('op', '')
-        if op not in ALLOWED_OPS:
+        if not isinstance(op, str) or op not in ALLOWED_OPS:
             raise ValueError(f'Disallowed op: {op!r}')
         if op not in allowed_ops:
             raise ValueError(f'{op} is disabled in AI fixer settings')
@@ -571,7 +746,12 @@ def parse_response(raw: str, allowed_ops: set[str] | None = None) -> dict:
             no_fix = True
             continue
         if op == 'insert_lines':
-            validated.append({'op': op, 'value': _validate_insert_lines_value(a.get('value'))})
+            value = _structured_action_value(a, ('anchor', 'position', 'lines'))
+            validated.append({'op': op, 'value': _validate_insert_lines_value(value)})
+            continue
+        if op == 'patch_source':
+            value = _structured_action_value(a, ('path', 'old', 'new'))
+            validated.append({'op': op, 'value': _validate_source_patch_value(value)})
             continue
         if op == 'rewrite_spec':
             validated.append({'op': op, 'value': _validate_rewrite_spec_value(a.get('value'))})
@@ -585,6 +765,8 @@ def parse_response(raw: str, allowed_ops: set[str] | None = None) -> dict:
 
     if any(a['op'] == 'rewrite_spec' for a in validated) and len(validated) > 1:
         raise ValueError('rewrite_spec must be the only action')
+    if no_fix and len(actions) > 1:
+        raise ValueError('no_fix must be the only action')
 
     result = {
         'error_category': str(data.get('error_category', '') or '').strip(),
@@ -605,6 +787,8 @@ def _summarize_actions(actions: list) -> list[str]:
             value = f'<complete spec, {len(str(value).splitlines())} lines>'
         elif action.get('op') == 'insert_lines' and isinstance(value, dict):
             value = f"{len(value.get('lines', []))} line(s) {value.get('position')} {value.get('anchor')!r}"
+        elif action.get('op') == 'patch_source' and isinstance(value, dict):
+            value = f"exact replacement in {value.get('path')!r}"
         summaries.append(f"{action.get('op')}: {value}")
     return summaries
 
@@ -757,6 +941,31 @@ def _is_self_dependency(value: str, package_name: str) -> bool:
     return False
 
 
+def _source_patch_command(value: dict) -> str:
+    payload = base64.b64encode(json.dumps(
+        [value['path'], value['old'], value['new']], ensure_ascii=True,
+    ).encode('ascii')).decode('ascii')
+    script = (
+        'import base64,json,pathlib,sys; '
+        'path,old,new=json.loads(base64.b64decode(sys.argv[1])); '
+        'root=pathlib.Path.cwd().resolve(); target=(root/path).resolve(strict=True); '
+        'target.relative_to(root); data=target.read_bytes(); before=old.encode("utf-8"); '
+        'pos=data.find(before); '
+        '(pos>=0 and data.find(before,pos+1)<0) or sys.exit("source patch: expected exactly one match in "+path); '
+        'target.write_bytes(data.replace(before,new.encode("utf-8"),1))'
+    )
+    return f"python3 -c '{script}' {payload}"
+
+
+_SPEC_SECTION_RE = re.compile(
+    r'^[ \t]*%(?:description|package|prep|generate_buildrequires|build|install|check|clean|'
+    r'files|changelog|pre|post|preun|postun|pretrans|posttrans|verifyscript|'
+    r'trigger|triggerin|triggerun|triggerpostun|filetriggerin|filetriggerun|'
+    r'filetriggerpostun|transfiletriggerin|transfiletriggerun|transfiletriggerpostun)'
+    r'(?:[ \t][^\n]*)?$', re.MULTILINE,
+)
+
+
 def apply_actions(spec_content: str, actions: list, package_name: str = '') -> tuple:
     """
     Apply validated actions to the spec content.
@@ -898,6 +1107,32 @@ def apply_actions(spec_content: str, actions: list, package_name: str = '') -> t
             descriptions.append(
                 f'inserted {len(new_lines)} line(s) {insertion["position"]} "{insertion["anchor"].strip()}"')
 
+        elif op == 'patch_source':
+            patch = _validate_source_patch_value(value)
+            sections = list(_SPEC_SECTION_RE.finditer(content))
+            prep = [section for section in sections if section.group().strip().split()[0] == '%prep']
+            if len(prep) != 1:
+                raise ValueError('patch_source requires exactly one %prep section')
+            command = _source_patch_command(patch)
+            if command in content.splitlines():
+                raise ValueError(f'source patch for {patch["path"]!r} is already present')
+            next_section = next((section for section in sections if section.start() > prep[0].start()), None)
+            index = next_section.start() if next_section else len(content)
+            depth = 0
+            for directive in re.finditer(
+                r'^[ \t]*%(if|ifarch|ifnarch|ifos|ifnos|endif)(?:[ \t][^\n]*)?$',
+                content[prep[0].end():index], re.MULTILINE,
+            ):
+                depth += -1 if directive.group(1) == 'endif' else 1
+                if depth < 0:
+                    break
+            if depth:
+                raise ValueError('patch_source cannot safely locate the end of conditional %prep content')
+            prefix = '' if content[:index].endswith('\n') else '\n'
+            snippet = f'{prefix}# ReqPM source patch: {patch["path"]}\n{command}\n'
+            content = content[:index] + snippet + content[index:]
+            descriptions.append(f'added exact source patch for {patch["path"]} in %prep')
+
         elif op == 'rewrite_spec':
             new_content = _validate_rewrite_spec_value(value)
             current_tags = _spec_tag_values(content)
@@ -977,7 +1212,22 @@ _KEYWORD_RE = re.compile(
     r'|(cannot find)'
     r'|(no module named)'
     r'|(missing dependency)'
-    r'|(failed to build)',
+    r'|(failed to build)'
+    # Build-system failure signatures that carry no package name
+    r'|(globs did not match any module)'
+    r'|(at least one module glob)'
+    r'|(dist-info/installer)'
+    r'|(check-rpaths)'
+    r'|(standard rpath)'
+    r'|(invalid rpath)'
+    r'|(\|\|)[^\n]*\bis invalid'
+    r'|(invalidrequirement)'
+    r'|(file listed twice)'
+    r'|(file not found)'
+    r'|(conflicts with file from package)'
+    r'|(/usr/lib/debug)/'
+    r'|(installed \(but unpackaged\))'
+    r'|(bad exit status from [^\n]*\(%(?:prep|generate_buildrequires|build|install|check)\))',
     re.IGNORECASE,
 )
 
@@ -987,12 +1237,21 @@ def _extract_keywords(text: str) -> set:
     keywords = set()
     for m in _KEYWORD_RE.finditer(text):
         token = next((g for g in m.groups() if g), '').strip().lower()
+        if token == '||':
+            token = 'union requirement is invalid'
+        elif token.startswith('bad exit status from'):
+            token = 'bad exit status ' + token.rsplit('(', 1)[-1].rstrip(')')
         if token:
             keywords.add(token)
     # Also add plain words longer than 5 chars that look like package names
     for word in re.findall(r'\b[a-z][a-z0-9_-]{4,}\b', text.lower()):
         if '-' in word or '_' in word:
             keywords.add(word)
+    for path in re.findall(
+        r'(?<![a-z0-9_])([a-z][a-z0-9_]*/(?:[a-z][a-z0-9_]*/)?__init__\.py)\b',
+        text.lower(),
+    ):
+        keywords.add(path)
     return keywords
 
 
@@ -1053,11 +1312,21 @@ def get_past_fix_examples(error_ctx: str, max_examples: int = 3) -> list[dict]:
             score = overlap + feedback_bonus + taught_bonus + success_bonus
             scored.append((score, rev, success_after_fix))
 
+        scored.extend(_score_knowledge_entries(current_kw))
         scored.sort(key=lambda x: x[0], reverse=True)
 
         results = {'positive': [], 'rejected': []}
         seen_actions = {'positive': set(), 'rejected': set()}
         for _, rev, success_after_fix in scored:
+            if isinstance(rev, dict):
+                category = 'rejected' if rev.get('feedback') == 'wrong' else 'positive'
+                if len(results[category]) >= max_examples:
+                    continue
+                key = tuple(sorted(list(rev['actions']) + [rev['descriptions'], rev['feedback_note']]))
+                if key not in seen_actions[category]:
+                    seen_actions[category].add(key)
+                    results[category].append(rev)
+                continue
             category = 'rejected' if rev.ai_feedback == 'wrong' else 'positive'
             if len(results[category]) >= max_examples:
                 continue
@@ -1093,6 +1362,182 @@ def get_past_fix_examples(error_ctx: str, max_examples: int = 3) -> list[dict]:
     except Exception as e:
         logger.debug(f'AI fixer: past-fix retrieval failed: {e}')
         return []
+
+
+def _score_knowledge_entries(current_kw: set) -> list[tuple]:
+    """Score imported/portable knowledge entries like local revisions."""
+    from backend.apps.core.models import AIKnowledgeEntry
+
+    scored = []
+    try:
+        entries = list(AIKnowledgeEntry.objects.all())
+    except Exception as e:
+        logger.debug(f'AI fixer: knowledge entry retrieval failed: {e}')
+        return []
+    for entry in entries:
+        overlap = len(current_kw & set(entry.error_keywords or []))
+        if overlap <= 0:
+            continue
+        score = (
+            overlap
+            + (2 if entry.feedback == 'correct' else 0)
+            + (1 if entry.taught else 0)
+            + (1 if entry.success_after_fix else 0)
+        )
+        scored.append((score, {
+            'package': entry.package_name or 'imported',
+            'error_excerpt': entry.error_excerpt,
+            'actions': list(entry.actions or []),
+            'descriptions': entry.description,
+            'feedback': entry.feedback,
+            'feedback_note': entry.note,
+            'taught': entry.taught,
+            'success_after_fix': entry.success_after_fix,
+        }, entry.success_after_fix))
+    return scored
+
+
+# ─── Portable knowledge export/import ───────────────────────────────────────
+
+KNOWLEDGE_FORMAT = 'reqpm-ai-knowledge'
+KNOWLEDGE_VERSION = 1
+_KNOWLEDGE_FEEDBACK = {'unknown', 'correct', 'wrong'}
+
+
+def _knowledge_fingerprint(error_excerpt: str, description: str, actions: list) -> str:
+    import hashlib
+    import json
+
+    payload = json.dumps(
+        [' '.join((error_excerpt or '').split()), (description or '').strip(), sorted(map(str, actions or []))],
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _revision_knowledge(rev) -> dict:
+    ctx = rev.fix_context or {}
+    description = (rev.commit_message or '').strip()
+    if rev.ai_taught and rev.ai_taught_note:
+        description = rev.ai_taught_note.strip()
+    elif description.startswith('AI-fixed:'):
+        description = description[len('AI-fixed:'):].strip()
+    success = bool(
+        rev.package and rev.package.rpm_path and rev.package.last_built_at
+        and rev.package.last_built_at > rev.created_at
+    )
+    return {
+        'package_name': rev.package.name if rev.package else '',
+        'error_excerpt': ctx.get('error_excerpt', '') or '',
+        'error_keywords': sorted(ctx.get('error_keywords', []) or []),
+        'actions': [a for a in (ctx.get('actions') or []) if isinstance(a, str)],
+        'description': description,
+        'feedback': rev.ai_feedback or 'unknown',
+        'note': rev.ai_feedback_note or '',
+        'taught': bool(rev.ai_taught),
+        'success_after_fix': success,
+    }
+
+
+def export_knowledge(include_unverified: bool = False) -> dict:
+    """
+    Serialize what the AI fixer has learned into a portable document.
+
+    Includes taught revisions, AI fixes with user feedback (and, optionally,
+    unverified AI fixes) plus previously imported knowledge entries.  Spec
+    contents and local IDs are not exported.
+    """
+    from django.db.models import Q
+    from django.utils import timezone
+    from backend.apps.core.models import AIKnowledgeEntry
+    from backend.apps.packages.models import SpecFileRevision
+
+    query = Q(ai_taught=True) | Q(commit_message__startswith='AI-fixed:', ai_feedback__in=['correct', 'wrong'])
+    if include_unverified:
+        query |= Q(commit_message__startswith='AI-fixed:')
+    revisions = (
+        SpecFileRevision.objects.filter(query, fix_context__isnull=False)
+        .select_related('package').order_by('created_at')
+    )
+
+    entries = {}
+    for rev in revisions:
+        item = _revision_knowledge(rev)
+        if not item['error_keywords'] and not item['error_excerpt']:
+            continue
+        entries[_knowledge_fingerprint(item['error_excerpt'], item['description'], item['actions'])] = item
+    for entry in AIKnowledgeEntry.objects.order_by('created_at'):
+        entries.setdefault(entry.fingerprint, {
+            'package_name': entry.package_name,
+            'error_excerpt': entry.error_excerpt,
+            'error_keywords': list(entry.error_keywords or []),
+            'actions': list(entry.actions or []),
+            'description': entry.description,
+            'feedback': entry.feedback,
+            'note': entry.note,
+            'taught': entry.taught,
+            'success_after_fix': entry.success_after_fix,
+        })
+
+    return {
+        'format': KNOWLEDGE_FORMAT,
+        'version': KNOWLEDGE_VERSION,
+        'exported_at': timezone.now().isoformat(),
+        'entries': list(entries.values()),
+    }
+
+
+def import_knowledge(document: dict, source: str = '') -> dict:
+    """
+    Load a document produced by export_knowledge().
+
+    Entries are upserted by fingerprint, so importing the same file twice is
+    harmless.  Keywords are recomputed when missing so files written by hand
+    only need an error excerpt and a description.
+    """
+    from backend.apps.core.models import AIKnowledgeEntry
+
+    if not isinstance(document, dict) or document.get('format') != KNOWLEDGE_FORMAT:
+        raise ValueError(f'Not a {KNOWLEDGE_FORMAT} document')
+    if not isinstance(document.get('version'), int) or document['version'] > KNOWLEDGE_VERSION:
+        raise ValueError(f'Unsupported knowledge version: {document.get("version")!r}')
+    entries = document.get('entries')
+    if not isinstance(entries, list):
+        raise ValueError('"entries" must be a list')
+
+    result = {'created': 0, 'updated': 0, 'skipped': 0}
+    for raw in entries:
+        if not isinstance(raw, dict):
+            result['skipped'] += 1
+            continue
+        excerpt = str(raw.get('error_excerpt') or '')[:2000]
+        description = str(raw.get('description') or '').strip()[:2000]
+        actions = [str(a)[:200] for a in (raw.get('actions') or []) if isinstance(a, (str, int))][:20]
+        keywords = raw.get('error_keywords')
+        if not isinstance(keywords, list) or not keywords:
+            keywords = sorted(_extract_keywords(excerpt))
+        keywords = [str(k).lower()[:200] for k in keywords][:50]
+        if not description or not keywords:
+            result['skipped'] += 1
+            continue
+        feedback = raw.get('feedback') if raw.get('feedback') in _KNOWLEDGE_FEEDBACK else 'unknown'
+        _, created = AIKnowledgeEntry.objects.update_or_create(
+            fingerprint=_knowledge_fingerprint(excerpt, description, actions),
+            defaults={
+                'package_name': str(raw.get('package_name') or '')[:255],
+                'error_excerpt': excerpt,
+                'error_keywords': keywords,
+                'actions': actions,
+                'description': description,
+                'feedback': feedback,
+                'note': str(raw.get('note') or '')[:2000],
+                'taught': bool(raw.get('taught')),
+                'success_after_fix': bool(raw.get('success_after_fix')),
+                'source': source[:255],
+            },
+        )
+        result['created' if created else 'updated'] += 1
+    return result
 
 
 def _format_examples(examples: list[dict]) -> str:
@@ -1330,8 +1775,8 @@ def expire_abandoned_attempts(package_id: int) -> int:
     from backend.apps.packages.models import AIFixAttempt
 
     cfg = get_config()
-    # Allow both HTTP completion requests plus ample time for local processing.
-    grace_seconds = max(1800, 2 * cfg['timeout'] + 600)
+    # Each exchange can retry a truncated response, followed by one reconsideration.
+    grace_seconds = max(1800, 4 * cfg['timeout'] + 600)
     now = timezone.now()
     expired = AIFixAttempt.objects.filter(
         package_id=package_id,
@@ -1352,7 +1797,8 @@ def expire_abandoned_attempts(package_id: int) -> int:
     return expired
 
 
-def _run_exchange(attempt, messages: list[dict], current_spec, error_ctx: str = '', examples=None) -> bool:
+def _run_exchange(attempt, messages: list[dict], current_spec, error_ctx: str = '', examples=None,
+                  user_message: str = '') -> bool:
     """
     Query the model with ``messages``, record the outcome on ``attempt`` and,
     when the proposal is valid, create a new SpecFileRevision.
@@ -1374,6 +1820,9 @@ def _run_exchange(attempt, messages: list[dict], current_spec, error_ctx: str = 
     logger.info(f'AI fixer: querying {attempt.model_name} for {package.name}')
     try:
         raw = _query_llm_messages(messages)
+    except AIResponseFormatError as e:
+        _finish_attempt(attempt, 'invalid_response', error_message=str(e)[:2000])
+        return False
     except requests.exceptions.ConnectionError as e:
         _finish_attempt(attempt, 'error', error_message=f'LLM backend unreachable: {e}'[:2000])
         return False
@@ -1435,8 +1884,8 @@ def _run_exchange(attempt, messages: list[dict], current_spec, error_ctx: str = 
         ],
         'ai_attempt_id': attempt.id,
     }
-    if attempt.user_message:
-        fix_context['user_message'] = attempt.user_message[:1000]
+    if attempt.user_message or user_message:
+        fix_context['user_message'] = (attempt.user_message or user_message)[:1000]
 
     with transaction.atomic():
         if autofix_token:
@@ -1483,6 +1932,65 @@ def _build_initial_prompt(package, error_ctx: str, spec_ctx: str, examples_secti
         f"\nRules: never add {package.name} itself as BuildRequires/Requires, and never invent a dependency that already comes from the package being built.\n"
         + (f"\n{examples_section}\n" if examples_section else '')
     )
+
+
+def _run_exchange_with_reconsideration(attempt, messages, current_spec, error_ctx='', examples=None):
+    """Keep the original response and ask once more when it cannot be used."""
+    from backend.apps.packages.models import AIFixAttempt, Package
+
+    original_user_message = attempt.user_message
+    _run_exchange(attempt, messages, current_spec, error_ctx, examples)
+    if attempt.status not in ('unchanged', 'invalid_response'):
+        return attempt
+
+    token = attempt.package.autofix_context.get('token') if attempt.source == 'autofix' else None
+    if token and not Package.objects.filter(
+        pk=attempt.package_id, build_status='fixing', autofix_enabled=True,
+        autofix_context__token=token,
+    ).exists():
+        return attempt
+
+    if attempt.status == 'invalid_response':
+        correction = (
+            'Your previous response was rejected:\n'
+            f'{attempt.error_message}\n'
+            'Reconsider the original build and spec context. Respond with exactly '
+            'one complete JSON object, without markdown, alternatives, or prose. '
+            'Every action must use the shape {"op": "<operation>", "value": <value>}; '
+            'do not use the operation name as a key. Follow the enabled operations '
+            'and their value formats in the system instructions. Do not invent '
+            'source archive contents or directory names; if the fix cannot be '
+            'determined from the available evidence, use no_fix and explain why.'
+        )
+    else:
+        correction = (
+            'The proposed actions could not be applied:\n'
+            f'{attempt.error_message}\n'
+            'Reconsider the diagnosis using the original build/spec context. '
+            'Do not repeat these actions or equivalent dependency aliases. '
+            'Only propose a different applicable allowed action. If none can fix '
+            'the cause, use no_fix and explain what change is actually required.'
+        )
+    followup = AIFixAttempt.objects.create(
+        package=attempt.package,
+        parent=attempt,
+        source=attempt.source,
+        created_by=attempt.created_by,
+        prompt=correction,
+    )
+    _run_exchange(
+        followup,
+        [
+            *messages,
+            {'role': 'assistant', 'content': attempt.raw_response or '[No assistant text was returned.]'},
+            {'role': 'user', 'content': correction},
+        ],
+        current_spec,
+        error_ctx=error_ctx,
+        examples=examples,
+        user_message=original_user_message,
+    )
+    return followup
 
 
 def attempt_ai_fix_detailed(package_id: int, build_log: str, root_log: str = '', ai_attempt: int = 0):
@@ -1545,41 +2053,13 @@ def attempt_ai_fix_detailed(package_id: int, build_log: str, root_log: str = '',
                 source=AIFixAttempt.Source.AUTOFIX,
                 prompt=prompt,
             )
-            _run_exchange(
+            return _run_exchange_with_reconsideration(
                 attempt,
                 [{'role': 'user', 'content': prompt}],
                 current_spec,
                 error_ctx=error_ctx,
                 examples=examples,
             )
-            if attempt.status == 'unchanged':
-                correction = (
-                    'The proposed actions could not be applied:\n'
-                    f'{attempt.error_message}\n'
-                    'Reconsider the diagnosis using the original build/spec context. '
-                    'Do not repeat these actions or equivalent dependency aliases. '
-                    'Only propose a different applicable allowed action. If none can fix '
-                    'the cause, use no_fix and explain what change is actually required.'
-                )
-                followup = AIFixAttempt.objects.create(
-                    package=package,
-                    parent=attempt,
-                    source=AIFixAttempt.Source.AUTOFIX,
-                    prompt=correction,
-                )
-                _run_exchange(
-                    followup,
-                    [
-                        {'role': 'user', 'content': prompt},
-                        {'role': 'assistant', 'content': attempt.raw_response},
-                        {'role': 'user', 'content': correction},
-                    ],
-                    current_spec,
-                    error_ctx=error_ctx,
-                    examples=examples,
-                )
-                attempt = followup
-            return attempt
         finally:
             _release_slot()
 
@@ -1664,11 +2144,11 @@ def _build_reply_prompt(attempt, package, current_spec) -> str:
     return '\n'.join(sections)
 
 
-def reply_to_attempt(attempt_id: int, wait_timeout: int | None = None) -> bool:
+def reply_to_attempt(attempt_id: int, wait_timeout: int | None = None):
     """
     Continue an AI conversation: ``attempt_id`` is a pending AIFixAttempt
     created for a user reply (its ``parent`` is the answer being replied to).
-    Returns True if a new spec revision was created.
+    Returns the final attempt, including any automatic reconsideration.
     """
     from backend.apps.packages.models import AIFixAttempt, SpecFileRevision
 
@@ -1677,7 +2157,7 @@ def reply_to_attempt(attempt_id: int, wait_timeout: int | None = None) -> bool:
     current_spec = SpecFileRevision.objects.filter(package=package).order_by('-created_at').first()
     if not current_spec:
         _finish_attempt(attempt, 'error', error_message='Package has no spec file')
-        return False
+        return attempt
 
     cfg = get_config()
     max_concurrent = cfg['max_concurrent']
@@ -1687,7 +2167,7 @@ def reply_to_attempt(attempt_id: int, wait_timeout: int | None = None) -> bool:
             attempt, 'error',
             error_message=f'AI fixer is busy: no slot available after {timeout}s (limit={max_concurrent})',
         )
-        return False
+        return attempt
 
     try:
         attempt.prompt = _build_reply_prompt(attempt, package, current_spec)
@@ -1696,10 +2176,10 @@ def reply_to_attempt(attempt_id: int, wait_timeout: int | None = None) -> bool:
         messages = [*history, {'role': 'user', 'content': attempt.prompt}]
         error_ctx = extract_error_context(
             package.build_log or '', package.build_root_log or '', cfg['max_log_lines'])
-        return _run_exchange(attempt, messages, current_spec, error_ctx=error_ctx)
+        return _run_exchange_with_reconsideration(attempt, messages, current_spec, error_ctx=error_ctx)
     except Exception as e:
         logger.warning(f'AI fixer: reply failed for attempt {attempt_id}: {e}')
         _finish_attempt(attempt, 'error', error_message=str(e)[:2000])
-        return False
+        return attempt
     finally:
         _release_slot()

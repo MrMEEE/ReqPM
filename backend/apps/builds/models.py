@@ -104,6 +104,8 @@ class BuildQueue(models.Model):
         on_delete=models.CASCADE,
         related_name='queue_items'
     )
+    git_commit = models.CharField(max_length=40, blank=True)
+    git_archive_sha256 = models.CharField(max_length=64, blank=True)
     
     # Build targets
     rhel_version = models.CharField(max_length=20)

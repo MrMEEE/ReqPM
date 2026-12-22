@@ -1,0 +1,127 @@
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase
+
+from backend.apps.packages.distribution import DistributionQueryError
+from backend.apps.packages.models import Package, PackageDependency, PackageExtra
+from backend.apps.packages.serializers import PackageDetailSerializer
+from backend.apps.projects.models import Project
+from backend.apps.projects.serializers import ProjectUpdateSerializer
+from backend.apps.projects.tasks import refresh_distribution_availability_task
+
+
+PROVIDER = {
+    'name': 'python3-requests', 'arch': 'noarch', 'evr': '2.32.4-1.el10',
+    'repository': 'baseos', 'python': '3', 'version': '2.32.4', 'extras': [],
+}
+
+
+class DistributionAvailabilityTests(TestCase):
+    def setUp(self):
+        user = get_user_model().objects.create_user(username='distro-test', email='distro@example.com')
+        self.project = Project.objects.create(name='distro', owner=user, status='ready', rhel_version='10')
+        self.package = Package.objects.create(
+            project=self.project, name='requests', version='2.32.4',
+            is_direct_dependency=True, direct_requirements=['requests>=2,<3'],
+        )
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_scans_direct_and_all_recorded_incoming_constraints(self, query, _send):
+        query.return_value = {'requests': [PROVIDER]}
+        consumer = Package.objects.create(project=self.project, name='consumer')
+        relation = PackageDependency.objects.create(
+            package=consumer, depends_on=self.package, version_constraint='requests>=2.33',
+        )
+        self.assertEqual(refresh_distribution_availability_task.run(self.project.pk), 2)
+        self.package.refresh_from_db()
+        self.assertFalse(self.package.distribution_providers[0]['compatible'])
+        self.assertFalse(PackageDetailSerializer(self.package).data['distribution_stale'])
+        relation.version_constraint = 'requests>=2'
+        relation.save(update_fields=['version_constraint'])
+        self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertTrue(self.package.distribution_providers[0]['compatible'])
+        self.project.python_version = '3.12'
+        self.project.save(update_fields=['python_version'])
+        self.package.refresh_from_db()
+        self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_old_direct_requirement_is_unknown_not_compatible(self, query, _send):
+        query.return_value = {'requests': [PROVIDER]}
+        self.package.direct_requirements = []
+        self.package.save(update_fields=['direct_requirements'])
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertIsNone(self.package.distribution_providers[0]['compatible'])
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_requirement_and_extra_changes_invalidate_result(self, query, _send):
+        query.return_value = {'requests': [PROVIDER]}
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertFalse(PackageDetailSerializer(self.package).data['distribution_stale'])
+        extra = PackageExtra.objects.create(package=self.package, name='security', enabled=True)
+        self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
+        extra.delete()
+        self.package.direct_requirements = ['requests>=3']
+        self.package.save(update_fields=['direct_requirements'])
+        self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_epel_toggle_invalidates_results_and_is_used_on_refresh(self, query, _send):
+        query.return_value = {'requests': [PROVIDER]}
+        refresh_distribution_availability_task.run(self.project.pk)
+        query.assert_called_with('10', enable_epel=False, repositories='', force=False)
+        self.package.refresh_from_db()
+        self.project.enable_epel = True
+        self.project.save(update_fields=['enable_epel'])
+        self.package.refresh_from_db()
+        self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
+        refresh_distribution_availability_task.run(self.project.pk)
+        query.assert_called_with('10', enable_epel=True, repositories='', force=False)
+        self.package.refresh_from_db()
+        self.assertFalse(PackageDetailSerializer(self.package).data['distribution_stale'])
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_external_repository_changes_invalidate_and_feed_refresh(self, query, _send):
+        query.return_value = {'requests': [PROVIDER]}
+        refresh_distribution_availability_task.run(self.project.pk)
+        repositories = 'vendor|https://example.com/repo|https://example.com/key'
+        serializer = ProjectUpdateSerializer(self.project, data={'build_repositories': repositories}, partial=True)
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        serializer.save()
+        self.package.refresh_from_db()
+        self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
+        refresh_distribution_availability_task.run(self.project.pk)
+        query.assert_called_with('10', enable_epel=False, repositories=repositories, force=False)
+        self.package.refresh_from_db()
+        self.assertFalse(PackageDetailSerializer(self.package).data['distribution_stale'])
+
+    def test_project_update_rejects_unsigned_repository(self):
+        serializer = ProjectUpdateSerializer(
+            self.project, data={'build_repositories': 'vendor|https://example.com/repo'}, partial=True,
+        )
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('build_repositories', serializer.errors)
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_query_failure_is_visible_and_does_not_replace_old_result(self, query, send):
+        self.package.distribution_providers = [PROVIDER]
+        self.package.save(update_fields=['distribution_providers'])
+        query.side_effect = DistributionQueryError('repository unavailable')
+        with self.assertRaisesRegex(DistributionQueryError, 'repository unavailable'):
+            refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.distribution_providers, [PROVIDER])
+        self.assertIn('repository unavailable', self.package.distribution_error)
+        self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
+        send.assert_called_once_with(self.project.pk)

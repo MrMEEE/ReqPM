@@ -8,7 +8,11 @@ import ConfirmDialog from '../components/ConfirmDialog';
 import VersionDropdown from '../components/VersionDropdown';
 import LivePackageBuildLog from '../components/LivePackageBuildLog';
 import DependencyBlockers from '../components/DependencyBlockers';
+import DependencyCycles from '../components/DependencyCycles';
+import UnusedDependencies from '../components/UnusedDependencies';
+import DistributionAvailability, { DistributionRefreshButton } from '../components/DistributionAvailability';
 import { useToast } from '../contexts/ToastContext';
+import { hasVersionConflict, matchesPackageFilters } from '../lib/packageFilters';
 
 const StatusBadge = ({ status }) => {
   const statusConfig = {
@@ -166,12 +170,12 @@ export default function ProjectDetail() {
   // Build status → actual build_status values to match
   const STATUS_FILTER_MAP = {
     completed:        ['completed'],
+    not_required:     ['not_required'],
     building:         ['building', 'fixing'],
     failed:           ['failed'],
     missing_packages: ['missing_packages'],
     pending:          ['pending'],
-    waiting_for_deps: ['waiting_for_deps'],
-    dep_build_pending:['dep_build_pending'],
+    waiting_for_deps: ['waiting_for_deps', 'dep_build_pending'],
     not_built:        ['not_built'],
   };
 
@@ -184,9 +188,7 @@ export default function ProjectDetail() {
   };
 
   const applyBuildStatusFilter = (list) => {
-    if (!buildStatusFilters.length) return list;
-    const allowed = [...new Set(buildStatusFilters.flatMap(k => STATUS_FILTER_MAP[k] || []))];
-    return list.filter(p => allowed.includes(p.build_status));
+    return list.filter(p => matchesPackageFilters(p, buildStatusFilters, STATUS_FILTER_MAP));
   };
 
   const { data: project, isLoading, error } = useQuery({
@@ -308,7 +310,8 @@ export default function ProjectDetail() {
             if (!oldData) return oldData;
             
             const updated = data.package;
-            const resolved = ['completed', 'not_required'].includes(updated.build_status);
+            const resolved = updated.build_status === 'completed'
+              || (updated.build_status === 'not_required' && updated.distribution_usable === true);
             const refreshBlockers = (blockers) => {
               if (!blockers?.some(b => b.candidates?.some(c => c.id === updated.id))) return blockers;
               return blockers
@@ -333,6 +336,8 @@ export default function ProjectDetail() {
               transitive_dependencies: oldData.transitive_dependencies?.map(updatePackage),
             };
           });
+        } else if (data.type === 'project_update') {
+          queryClient.invalidateQueries({ queryKey: ['project-packages', id] });
         } else if (data.type === 'initial_data' || data.type === 'refresh') {
           // Optionally update with full data
           if (data.project) {
@@ -585,7 +590,7 @@ export default function ProjectDetail() {
       queryClient.invalidateQueries(['project', id]);
     },
     onError: (error) => {
-      toast.error(`Failed to change version: ${error.response?.data?.error || error.message}`);
+      toast.error(`Failed to change version: ${error.response?.data?.error || error.response?.data?.detail || error.message}`);
     },
   });
 
@@ -929,6 +934,10 @@ export default function ProjectDetail() {
         </div>
       </div>
 
+      <DependencyCycles projectId={id} />
+      <UnusedDependencies projectId={id} />
+      <div className="mb-4"><DistributionRefreshButton projectId={id} /></div>
+
       {/* Build Stats Bar */}
       {packagesData?.packages?.length > 0 && (() => {
         const all = packagesData.packages;
@@ -936,12 +945,13 @@ export default function ProjectDetail() {
         const total = all.length;
         const stats = [
           { key: 'completed',         label: 'Built',            n: count(['completed']),                          color: 'text-green-400',  ring: 'ring-green-500',  bg: 'bg-green-500/10',  dot: 'bg-green-400' },
+          { key: 'not_required',      label: 'Distribution',     n: count(['not_required']),                       color: 'text-blue-300',   ring: 'ring-blue-500',   bg: 'bg-blue-500/10',   dot: 'bg-blue-300' },
           { key: 'building',          label: 'Building',         n: count(['building', 'fixing']),                color: 'text-blue-400',   ring: 'ring-blue-500',   bg: 'bg-blue-500/10',   dot: 'bg-blue-400', pulse: true },
           { key: 'failed',            label: 'Failed',           n: count(['failed']),                              color: 'text-red-400',    ring: 'ring-red-500',    bg: 'bg-red-500/10',    dot: 'bg-red-400' },
           { key: 'missing_packages',  label: 'Missing deps',     n: count(['missing_packages']),                    color: 'text-amber-400',  ring: 'ring-amber-500',  bg: 'bg-amber-500/10',  dot: 'bg-amber-400' },
+          { key: 'version_conflict',  label: 'Version Conflict', n: all.filter(hasVersionConflict).length,          color: 'text-orange-400', ring: 'ring-orange-500', bg: 'bg-orange-500/10', dot: 'bg-orange-400' },
           { key: 'pending',           label: 'Pending',          n: count(['pending']),                            color: 'text-gray-400',   ring: 'ring-gray-500',   bg: 'bg-gray-500/10',   dot: 'bg-gray-400' },
-          { key: 'waiting_for_deps',  label: 'Waiting for deps', n: count(['waiting_for_deps']),                   color: 'text-amber-400',  ring: 'ring-amber-500',  bg: 'bg-amber-500/10',  dot: 'bg-amber-400' },
-          { key: 'dep_build_pending', label: 'Blocked by deps',  n: count(['dep_build_pending']),                  color: 'text-orange-400', ring: 'ring-orange-500', bg: 'bg-orange-500/10', dot: 'bg-orange-400' },
+          { key: 'waiting_for_deps',  label: 'Waiting for deps', n: count(STATUS_FILTER_MAP.waiting_for_deps),     color: 'text-amber-400',  ring: 'ring-amber-500',  bg: 'bg-amber-500/10',  dot: 'bg-amber-400' },
           { key: 'not_built',         label: 'Not built',        n: count(['not_built']),                          color: 'text-gray-500',   ring: 'ring-gray-600',   bg: 'bg-gray-600/10',   dot: 'bg-gray-500' },
         ];
         // Progress bar: completed / total
@@ -968,7 +978,7 @@ export default function ProjectDetail() {
             </div>
             {/* Stat cards */}
             <div className="flex flex-wrap gap-2">
-              {stats.filter(s => s.n > 0).map(s => (
+              {stats.filter(s => s.n > 0 || s.key === 'version_conflict').map(s => (
                 <button
                   key={s.key}
                   onClick={() => handleStatusFilterClick(s.key)}
@@ -1070,6 +1080,10 @@ export default function ProjectDetail() {
               <p className="text-sm text-gray-300 mt-1">
                 {project.rhel_version ? `RHEL ${project.rhel_version}` : 'Not specified'}
               </p>
+            </div>
+            <div>
+              <label className="text-sm font-medium text-gray-400">EPEL</label>
+              <p className="text-sm text-gray-300 mt-1">{project.enable_epel ? 'Enabled' : 'Disabled'}</p>
             </div>
             {project.build_repositories && (
               <div>
@@ -1192,14 +1206,17 @@ export default function ProjectDetail() {
                             onClick={() => navigate(`/packages/${pkg.id}`)}
                           >
                             {pkg.name}
+                            <DistributionAvailability pkg={pkg} compact />
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-300">
-                            <VersionDropdown
-                              packageId={pkg.id}
-                              currentVersion={pkg.version || '-'}
-                              onVersionChange={(pkgId, version) => changeVersionMutation.mutate({ packageId: pkgId, version })}
-                              toast={toast}
-                            />
+                            {pkg.git_requirement ? (pkg.git_python_version || pkg.version || '-') : (
+                              <VersionDropdown
+                                packageId={pkg.id}
+                                currentVersion={pkg.version || '-'}
+                                onVersionChange={(pkgId, version) => changeVersionMutation.mutate({ packageId: pkgId, version })}
+                                toast={toast}
+                              />
+                            )}
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-300">
                             <BuildSystemDropdown
@@ -1272,6 +1289,9 @@ export default function ProjectDetail() {
                                 Built
                               </span>
                             )}
+                            {pkg.build_status === 'not_required' && (
+                              <span className="px-2 py-1 bg-blue-900/30 text-blue-300 text-xs rounded">Distribution</span>
+                            )}
                             {pkg.build_status === 'failed' && (
                               <span className="px-2 py-1 bg-red-900/30 text-red-300 text-xs rounded" title={pkg.status_detail || pkg.build_error_message}>
                                 Failed
@@ -1312,11 +1332,11 @@ export default function ProjectDetail() {
                             )}
                             {pkg.build_status === 'dep_build_pending' && (
                               <span
-                                className="px-2 py-1 bg-cyan-900/30 text-cyan-300 text-xs rounded inline-flex items-center gap-1 cursor-help"
+                                className="px-2 py-1 bg-orange-900/30 text-orange-300 text-xs rounded inline-flex items-center gap-1 cursor-help"
                                 title={pkg.status_detail || 'Waiting for project packages to be built'}
                               >
                                 <Clock className="h-3 w-3" />
-                                Dep Build Pending
+                                Waiting for deps
                               </span>
                             )}
                             {pkg.build_status === 'pending' && (
@@ -1448,7 +1468,7 @@ export default function ProjectDetail() {
                                   <X className="h-3 w-3" />
                                   Cancel
                                 </button>
-                              ) : pkg.build_status === 'not_built' ? (
+                              ) : pkg.distribution_selection?.provider ? null : pkg.build_status === 'not_built' ? (
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation();
@@ -1579,14 +1599,17 @@ export default function ProjectDetail() {
                             onClick={() => navigate(`/packages/${pkg.id}`)}
                           >
                             {pkg.name}
+                            <DistributionAvailability pkg={pkg} compact />
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-300">
-                            <VersionDropdown
-                              packageId={pkg.id}
-                              currentVersion={pkg.version || '-'}
-                              onVersionChange={(pkgId, version) => changeVersionMutation.mutate({ packageId: pkgId, version })}
-                              toast={toast}
-                            />
+                            {pkg.git_requirement ? (pkg.git_python_version || pkg.version || '-') : (
+                              <VersionDropdown
+                                packageId={pkg.id}
+                                currentVersion={pkg.version || '-'}
+                                onVersionChange={(pkgId, version) => changeVersionMutation.mutate({ packageId: pkgId, version })}
+                                toast={toast}
+                              />
+                            )}
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-300">
                             <BuildSystemDropdown
@@ -1672,6 +1695,9 @@ export default function ProjectDetail() {
                                 Built
                               </span>
                             )}
+                            {pkg.build_status === 'not_required' && (
+                              <span className="px-2 py-1 bg-blue-900/30 text-blue-300 text-xs rounded">Distribution</span>
+                            )}
                             {pkg.build_status === 'failed' && (
                               <span className="px-2 py-1 bg-red-900/30 text-red-300 text-xs rounded" title={pkg.status_detail || pkg.build_error_message}>
                                 Failed
@@ -1712,11 +1738,11 @@ export default function ProjectDetail() {
                             )}
                             {pkg.build_status === 'dep_build_pending' && (
                               <span
-                                className="px-2 py-1 bg-cyan-900/30 text-cyan-300 text-xs rounded inline-flex items-center gap-1 cursor-help"
+                                className="px-2 py-1 bg-orange-900/30 text-orange-300 text-xs rounded inline-flex items-center gap-1 cursor-help"
                                 title={pkg.status_detail || 'Waiting for project packages to be built'}
                               >
                                 <Clock className="h-3 w-3" />
-                                Dep Build Pending
+                                Waiting for deps
                               </span>
                             )}
                             {pkg.build_status === 'pending' && (
@@ -1848,7 +1874,7 @@ export default function ProjectDetail() {
                                   <X className="h-3 w-3" />
                                   Cancel
                                 </button>
-                              ) : pkg.build_status === 'not_built' ? (
+                              ) : pkg.distribution_selection?.provider ? null : pkg.build_status === 'not_built' ? (
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation();
@@ -2146,6 +2172,8 @@ function EditConfigModal({ project, onClose, onSuccess }) {
   const [formData, setFormData] = useState({
     python_version: project.python_version || 'default',
     rhel_version: project.rhel_version || '9',
+    enable_epel: project.enable_epel || false,
+    build_repositories: project.build_repositories || '',
   });
   const [error, setError] = useState('');
 
@@ -2158,7 +2186,7 @@ function EditConfigModal({ project, onClose, onSuccess }) {
       onSuccess();
     },
     onError: (err) => {
-      setError(err.response?.data?.detail || 'Failed to update configuration');
+      setError(err.response?.data?.build_repositories?.join(' ') || err.response?.data?.detail || 'Failed to update configuration');
     },
   });
 
@@ -2169,7 +2197,7 @@ function EditConfigModal({ project, onClose, onSuccess }) {
 
   return (
     <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-      <div className="bg-gray-800 rounded-lg p-6 max-w-md w-full mx-4 border border-gray-700">
+      <div className="bg-gray-800 rounded-lg p-6 max-w-md max-h-[90vh] overflow-y-auto w-full mx-4 border border-gray-700">
         <h3 className="text-xl font-semibold text-white mb-4">Edit Build Configuration</h3>
 
         {error && (
@@ -2227,6 +2255,34 @@ function EditConfigModal({ project, onClose, onSuccess }) {
             </div>
             <p className="mt-1 text-xs text-gray-400">
               Select RHEL version to build packages for
+            </p>
+          </div>
+
+          <label className="flex items-start gap-2 text-sm text-gray-300">
+            <input
+              type="checkbox"
+              checked={formData.enable_epel}
+              onChange={(e) => setFormData({ ...formData, enable_epel: e.target.checked })}
+              className="mt-1"
+            />
+            <span>Enable EPEL for builds and availability checks</span>
+          </label>
+
+          <div>
+            <label htmlFor="build-repositories" className="block text-sm font-medium text-gray-300 mb-1">
+              Additional signed repositories
+            </label>
+            <textarea
+              id="build-repositories"
+              rows={3}
+              value={formData.build_repositories}
+              onChange={(e) => setFormData({ ...formData, build_repositories: e.target.value })}
+              className="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded text-white font-mono text-sm"
+              placeholder="name|https://example.com/repo/$releasever/$basearch|https://example.com/RPM-GPG-KEY"
+            />
+            <p className="mt-1 text-xs text-gray-400">
+              One repository per line: name, HTTPS base URL and trusted HTTPS signing-key URL, separated by |.
+              Enable only repositories and signing keys you trust.
             </p>
           </div>
 

@@ -1,0 +1,817 @@
+"""
+Release tasks: prepare sources from git, build via the package pipeline and
+assemble a DNF repository with the release RPMs plus all project packages.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+from celery import shared_task
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+
+from backend.apps.releases import spec_templates
+from .vm_tests import start_release_test, stop_release_test  # noqa: F401
+
+logger = logging.getLogger(__name__)
+
+GIT_TIMEOUT = 900
+RECEPTOR_GIT_URL = 'https://github.com/ansible/receptor.git'
+_SPEC_TAG_RE = r'^({tag}:\s*)(.*)$'
+_DEBUG_RPM_RE = re.compile(r'-(debuginfo|debugsource)-')
+
+
+class ReleaseError(Exception):
+    """Raised when a release cannot be prepared."""
+
+
+def _release_root(release) -> Path:
+    return Path(settings.REQPM['BUILD_DIR']) / 'releases' / str(release.id)
+
+
+def _git(args: list[str], cwd: Path | None = None, timeout: int = GIT_TIMEOUT) -> str:
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+    prefix = []
+    if cwd and (Path(cwd) / 'HEAD').is_file() and not (Path(cwd) / '.git').exists():
+        # Bare mirror: be explicit so safe.bareRepository=explicit setups still work.
+        prefix = ['--git-dir', str(cwd)]
+    result = subprocess.run(
+        ['git', *prefix, *args], cwd=str(cwd) if cwd else None, env=env,
+        capture_output=True, text=True, timeout=timeout,
+    )
+    if result.returncode != 0:
+        raise ReleaseError(f"git {' '.join(args[:2])} failed: {(result.stderr or result.stdout).strip()[-2000:]}")
+    return result.stdout
+
+
+def _log(release, level: str, message: str) -> None:
+    from backend.apps.packages.tasks import log_package
+    logger.log(getattr(logging, level.upper(), logging.INFO), f"[release {release.name}] {message}")
+    if release.package_id:
+        try:
+            log_package(release.package_id, level, message)
+        except Exception:
+            logger.debug("Could not write release log to package", exc_info=True)
+
+
+def _notify(release) -> None:
+    if release.package_id:
+        try:
+            from backend.apps.packages.tasks import send_package_update
+            send_package_update(release.package_id)
+        except Exception:
+            logger.debug("Could not send package update", exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# Backing package
+# ---------------------------------------------------------------------------
+
+def ensure_release_package(release):
+    """Create (or update) the Package that carries the release spec, logs and fixes."""
+    from backend.apps.packages.models import Package
+
+    pkg = release.package
+    if pkg is None:
+        pkg = Package.objects.create(
+            project=release.project,
+            name=release.name,
+            version=release.version,
+            package_type=Package.PackageType.RELEASE,
+            summary=(release.description or '').splitlines()[0][:500] if release.description else '',
+            description=release.description,
+            homepage=release.git_url if release.git_url.startswith(('http://', 'https://')) else '',
+            is_direct_dependency=False,
+            status=Package.Status.PENDING,
+        )
+        release.package = pkg
+        release.save(update_fields=['package', 'updated_at'])
+        return pkg
+
+    changed = []
+    fields = [('name', release.name), ('project_id', release.project_id)]
+    if is_version_like(release.version):
+        # Branch refs get their snapshot version when sources are prepared.
+        fields.append(('version', release.version))
+    for field, value in fields:
+        if getattr(pkg, field) != value:
+            setattr(pkg, field, value)
+            changed.append(field)
+    if pkg.package_type != Package.PackageType.RELEASE:
+        pkg.package_type = Package.PackageType.RELEASE
+        changed.append('package_type')
+    if changed:
+        pkg.save(update_fields=changed + ['updated_at'])
+    return pkg
+
+
+# ---------------------------------------------------------------------------
+# Spec handling
+# ---------------------------------------------------------------------------
+
+def _escape_spec_text(text: str) -> str:
+    return (text or '').replace('%', '%%')
+
+
+def is_version_like(value: str) -> bool:
+    """True when ``value`` looks like a real version (``24.6.1``), not a branch name (``devel``)."""
+    return bool(re.match(r'^\d', value or ''))
+
+
+def python_version_for(rpm_version: str) -> str:
+    """PEP 440 version to feed setuptools_scm & co. for an RPM ``Version``."""
+    try:
+        from packaging.version import InvalidVersion, Version
+        try:
+            return str(Version(rpm_version))
+        except InvalidVersion:
+            pass
+    except ImportError:
+        pass
+    m = re.match(r'^(\d+(?:\.\d+)*)', rpm_version or '')
+    return m.group(1) if m else '0'
+
+
+def resolve_build_versions(release, mirror: Path, commit: str) -> tuple[str, str]:
+    """
+    Return ``(rpm_version, python_version)`` for building ``commit``.
+
+    Tags/versions are used as-is. Branch refs (e.g. ``devel``) become a snapshot
+    of the closest tag: ``24.6.1^20261120gitf323b9a`` / ``24.6.1.post992``.
+    """
+    from backend.apps.releases.models import rpm_version_from_ref
+
+    if is_version_like(release.version):
+        return release.version, python_version_for(release.version)
+
+    base, count = '0', None
+    try:
+        tag = _git(['describe', '--tags', '--abbrev=0', commit], cwd=mirror).strip()
+        candidate = rpm_version_from_ref(tag)
+        if is_version_like(candidate):
+            base = candidate
+            count = int(_git(['rev-list', '--count', f'{tag}..{commit}'], cwd=mirror).strip() or 0)
+    except (ReleaseError, ValueError):
+        pass
+    if count is None:
+        try:
+            count = int(_git(['rev-list', '--count', commit], cwd=mirror).strip() or 0)
+        except (ReleaseError, ValueError):
+            count = 0
+    try:
+        date = _git(['show', '-s', '--format=%cd', '--date=format:%Y%m%d', commit], cwd=mirror).strip()
+    except ReleaseError:
+        date = datetime.now().strftime('%Y%m%d')
+    rpm_version = f"{base}^{date}git{commit[:7]}"
+    py_base = python_version_for(base)
+    return rpm_version, (f"{py_base}.post{count}" if count else py_base)
+
+
+def generate_release_spec(release, license_str: str = 'Unknown', version: str | None = None,
+                          python_version: str | None = None) -> str:
+    """Generate a pyproject-based spec with an application and a python3 subpackage."""
+    name = release.name
+    version = version or release.version
+    python_version = python_version or python_version_for(version)
+    summary = _escape_spec_text((release.description or '').strip().splitlines()[0] if release.description else '')
+    summary = summary[:200] or f"{name} application"
+    description = _escape_spec_text((release.description or '').strip()) or f"{name} application built by ReqPM."
+    url = release.git_url if release.git_url.startswith(('http://', 'https://')) else ''
+    date = datetime.now().strftime('%a %b %d %Y')
+    url_line = f"URL:            {url}\n" if url else ''
+    return f"""# PEP 440 version handed to setuptools_scm (the tarball has no .git)
+%global pyversion {python_version}
+
+Name:           {name}
+Version:        {version}
+Release:        1%{{?dist}}
+Summary:        {summary}
+
+License:        {license_str}
+{url_line}Source0:        %{{name}}-%{{version}}.tar.gz
+
+BuildArch:      noarch
+BuildRequires:  python3-devel
+BuildRequires:  pyproject-rpm-macros
+BuildRequires:  python3-pip
+BuildRequires:  python3-setuptools
+BuildRequires:  python3-wheel
+Requires:       python3-{name} = %{{version}}-%{{release}}
+
+%description
+{description}
+
+%package -n python3-{name}
+Summary:        Python modules for {name}
+
+%description -n python3-{name}
+Python modules for {name}.
+
+%prep
+%autosetup -n %{{name}}-%{{version}}
+
+%generate_buildrequires
+export SETUPTOOLS_SCM_PRETEND_VERSION=%{{pyversion}}
+%pyproject_buildrequires
+
+%build
+export SETUPTOOLS_SCM_PRETEND_VERSION=%{{pyversion}}
+%pyproject_wheel
+
+%install
+%pyproject_install
+%pyproject_save_files '*'
+( cd %{{buildroot}} && find .%{{_bindir}} -mindepth 1 2>/dev/null | sed 's|^\\.||' ) > %{{name}}-bin.files || :
+
+%files -f %{{name}}-bin.files
+
+%files -n python3-{name} -f %{{pyproject_files}}
+
+%changelog
+* {date} ReqPM <reqpm@localhost> - {version}-1
+- Release {version} built by ReqPM
+"""
+
+
+def spec_tag(spec: str, tag: str) -> str | None:
+    m = re.search(_SPEC_TAG_RE.format(tag=tag), spec, re.MULTILINE | re.IGNORECASE)
+    return m.group(2).strip() if m else None
+
+
+def set_spec_version(spec: str, version: str, changelog_note: str | None = None,
+                     python_version: str | None = None) -> str:
+    """Set Version (resetting Release to 1) and optionally prepend a changelog entry."""
+    if python_version:
+        spec = re.sub(r'^(%global\s+pyversion\s+)\S+', lambda m: m.group(1) + python_version,
+                      spec, count=1, flags=re.MULTILINE)
+    current = spec_tag(spec, 'Version')
+    if current == version:
+        return spec
+    spec = re.sub(_SPEC_TAG_RE.format(tag='Version'), lambda m: f"{m.group(1)}{version}",
+                  spec, count=1, flags=re.MULTILINE | re.IGNORECASE)
+    if current is not None:
+        spec = re.sub(_SPEC_TAG_RE.format(tag='Release'), lambda m: f"{m.group(1)}1%{{?dist}}",
+                      spec, count=1, flags=re.MULTILINE | re.IGNORECASE)
+    else:
+        spec = f"Version:        {version}\n" + spec
+    if changelog_note and re.search(r'^%changelog\s*$', spec, re.MULTILINE):
+        date = datetime.now().strftime('%a %b %d %Y')
+        entry = f"* {date} ReqPM <reqpm@localhost> - {version}-1\n- {changelog_note}\n\n"
+        spec = re.sub(r'^(%changelog\s*\n)', lambda m: m.group(1) + entry, spec, count=1, flags=re.MULTILINE)
+    return spec
+
+
+def _detect_license(checkout: Path) -> str:
+    """Best-effort license detection from pyproject.toml / setup.cfg."""
+    for candidate in ('pyproject.toml', 'setup.cfg'):
+        path = checkout / candidate
+        if not path.is_file():
+            continue
+        text = path.read_text(errors='ignore')
+        m = re.search(r'^\s*license\s*=\s*["\']?([A-Za-z0-9.+\- ]{2,60})["\']?\s*$', text, re.MULTILINE)
+        if m and m.group(1).strip().lower() not in ('file', '{'):
+            return m.group(1).strip()
+        m = re.search(r'license\s*=\s*\{\s*text\s*=\s*["\']([^"\']+)["\']', text)
+        if m:
+            return m.group(1).strip()
+    return 'Unknown'
+
+
+# ---------------------------------------------------------------------------
+# Source preparation
+# ---------------------------------------------------------------------------
+
+def _update_mirror(url: str, mirror: Path) -> None:
+    if (mirror / 'HEAD').exists():
+        _git(['remote', 'set-url', 'origin', url], cwd=mirror)
+        _git(['remote', 'update', '--prune'], cwd=mirror)
+    else:
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        if mirror.exists():
+            shutil.rmtree(mirror)
+        _git(['clone', '--mirror', url, str(mirror)])
+
+
+def prepare_receptor_source(release, temporary_dir: Path):
+    """Resolve and vendor Receptor before entering the network-isolated build."""
+    mirror = _release_root(release) / 'receptor.git'
+    _update_mirror(RECEPTOR_GIT_URL, mirror)
+    ref = release.receptor_ref.strip()
+    if not ref:
+        tags = _git(['tag', '--list', 'v[0-9]*'], cwd=mirror).splitlines()
+        stable = [(tuple(map(int, match.groups())), tag) for tag in tags
+                  if (match := re.fullmatch(r'v(\d+)\.(\d+)\.(\d+)', tag))]
+        if not stable:
+            raise ReleaseError('No stable Receptor tags found.')
+        ref = max(stable)[1]
+    try:
+        commit = _git(['rev-parse', '--verify', '--end-of-options', f'{ref}^{{commit}}'], cwd=mirror).strip()
+    except ReleaseError as exc:
+        raise ReleaseError(f"Receptor git ref '{ref}' was not found.") from exc
+    version = ref[1:] if re.fullmatch(r'v\d+\.\d+\.\d+', ref) else f'0^git{commit[:12]}'
+    gomod = _git(['show', f'{commit}:go.mod'], cwd=mirror)
+    match = re.search(r'(?m)^go\s+(\d+\.\d+(?:\.\d+)?)\s*$', gomod)
+    if not match:
+        raise ReleaseError('Receptor go.mod does not specify a supported Go version.')
+    go_version = match.group(1)
+    checkout = temporary_dir / 'receptor-src'
+    _git(['clone', '--shared', '--no-checkout', str(mirror), str(checkout)])
+    _git(['checkout', '--detach', commit], cwd=checkout)
+    _log(release, 'info', f'Vendoring Receptor {ref} ({commit[:12]}); this needs host network access.')
+    try:
+        result = subprocess.run(
+            ['go', 'mod', 'vendor'], cwd=checkout,
+            env=dict(os.environ, GOTOOLCHAIN='local'),
+            capture_output=True, text=True, timeout=GIT_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ReleaseError(f'Unable to vendor Receptor Go modules: {exc}') from exc
+    if result.returncode:
+        raise ReleaseError(f"Unable to vendor Receptor Go modules: {(result.stderr or result.stdout).strip()[-2000:]}")
+    archive = temporary_dir / 'receptor-src.tar.gz'
+    with tarfile.open(archive, 'w:gz') as tar:
+        tar.add(checkout, arcname='receptor-src',
+                filter=lambda entry: None if entry.name == 'receptor-src/.git' else entry)
+    return ref, commit, version, go_version, archive
+
+
+def _checkout_spec_repo(release, dest: Path) -> Path:
+    """Clone release resources and return the spec file path."""
+    ref = release.spec_repo_ref
+    try:
+        args = ['clone', '--depth', '1']
+        if ref:
+            args += ['--branch', ref]
+        _git(args + [release.spec_repo_url, str(dest)])
+    except ReleaseError:
+        if not ref:
+            raise
+        # ref may be a commit sha, which --branch does not accept
+        shutil.rmtree(dest, ignore_errors=True)
+        _git(['clone', release.spec_repo_url, str(dest)])
+        _git(['checkout', ref], cwd=dest)
+
+    if release.spec_path:
+        spec = (dest / release.spec_path).resolve()
+        if dest.resolve() not in spec.parents or not spec.is_file():
+            raise ReleaseError(f"Spec file '{release.spec_path}' not found in release resources")
+        return spec
+    named = list(dest.rglob(f'{release.name}.spec'))
+    specs = named or sorted(p for p in dest.rglob('*.spec') if '.git' not in p.parts)
+    if not specs:
+        raise ReleaseError("No .spec file found in release resources")
+    if dest.resolve() not in specs[0].resolve().parents:
+        raise ReleaseError('The release resources spec must stay inside its repository.')
+    return specs[0]
+
+
+def _archive_release_resources(checkout: Path, destination: Path) -> None:
+    """Snapshot resources for specs that need nested assets or build helpers."""
+    entries = sorted(path for path in checkout.rglob('*')
+                     if '.git' not in path.relative_to(checkout).parts)
+    for path in entries:
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ReleaseError(f'Unsupported release resource: {path.relative_to(checkout)}')
+    with tarfile.open(destination, 'w:gz') as archive:
+        for path in entries:
+            archive.add(path, arcname=str(Path('release-resources') / path.relative_to(checkout)),
+                        recursive=False)
+
+
+def prepare_release_sources(release, reseed: bool = False, changelog_note: str | None = None, build=None):
+    """
+    Produce the source tarball (and spec-repo extras) and make sure the latest
+    spec revision targets ``release.version``.
+
+    The latest spec revision is kept between builds so manual and AI fixes
+    survive; it is only replaced by a fresh spec when ``reseed`` is set or no
+    revision exists yet.
+
+    Returns ``(spec_revision, git_commit)``.
+    """
+    from backend.apps.packages.models import SpecFileRevision
+
+    package = ensure_release_package(release)
+    root = _release_root(release)
+    mirror = root / 'source.git'
+    ref = release.effective_git_ref
+
+    _log(release, 'info', f"Fetching {release.git_url} ({ref})...")
+    _update_mirror(release.git_url, mirror)
+    try:
+        commit = _git(['rev-parse', '--verify', f'{ref}^{{commit}}'], cwd=mirror).strip()
+    except ReleaseError as exc:
+        raise ReleaseError(f"Git ref '{ref}' not found in {release.git_url}") from exc
+    version, py_version = resolve_build_versions(release, mirror, commit)
+
+    latest = SpecFileRevision.objects.filter(package=package).order_by('-created_at').first()
+    extra_files: list[Path] = []
+    with tempfile.TemporaryDirectory(prefix='reqpm-release-') as tmp:
+        tmp_path = Path(tmp)
+        receptor = None
+        if not release.spec_repo_url and release.spec_template == spec_templates.TEMPLATE_AWX:
+            receptor = prepare_receptor_source(release, tmp_path)
+        if release.spec_repo_url:
+            resources_dir = tmp_path / 'resources'
+            spec_file = _checkout_spec_repo(release, resources_dir)
+            resources_archive = tmp_path / 'release-resources.tar.gz'
+            _archive_release_resources(resources_dir, resources_archive)
+            extra_files = [p for p in spec_file.parent.iterdir()
+                           if p.is_file() and p.suffix != '.spec' and not p.name.startswith('.')]
+            if any(path.name == resources_archive.name for path in extra_files):
+                raise ReleaseError('release-resources.tar.gz is reserved for the resource repository snapshot.')
+            extra_files.append(resources_archive)
+            seed_spec = spec_file.read_text()
+            resource_commit = _git(['rev-parse', 'HEAD'], cwd=resources_dir).strip()
+            seed_message = f"Release resources from {release.spec_repo_url} ({resource_commit})"
+            _log(release, 'info', seed_message)
+            if (release.spec_template == spec_templates.TEMPLATE_AWX
+                    and '# ReqPM:receptor-integration' in seed_spec):
+                receptor = prepare_receptor_source(release, tmp_path)
+        else:
+            checkout = tmp_path / 'checkout'
+            checkout.mkdir()
+            # Only the metadata files are needed to fill in the generated spec.
+            for meta in ('pyproject.toml', 'setup.cfg'):
+                try:
+                    content = _git(['show', f'{commit}:{meta}'], cwd=mirror)
+                    (checkout / meta).write_text(content)
+                except ReleaseError:
+                    pass
+            license_str = _detect_license(checkout)
+            if release.spec_template == spec_templates.TEMPLATE_AWX:
+                seed_spec = spec_templates.generate_awx_spec(release, license_str, version, py_version)
+                seed_message = 'Generated release spec (AWX template)'
+            else:
+                seed_spec = generate_release_spec(release, license_str, version, py_version)
+                seed_message = 'Generated release spec'
+
+        if latest is None or reseed:
+            content = set_spec_version(seed_spec, version, python_version=py_version)
+            content = spec_templates.apply_managed_blocks(content, release)
+            if receptor:
+                content = spec_templates.apply_receptor_spec(content, receptor[2], receptor[3])
+            if latest is None or latest.content != content:
+                latest = SpecFileRevision.objects.create(
+                    package=package, content=content, commit_message=seed_message,
+                )
+        else:
+            content = set_spec_version(latest.content, version, changelog_note, python_version=py_version)
+            content = spec_templates.apply_managed_blocks(content, release)
+            if receptor:
+                content = spec_templates.apply_receptor_spec(content, receptor[2], receptor[3])
+            if content != latest.content:
+                latest = SpecFileRevision.objects.create(
+                    package=package, content=content,
+                    commit_message=changelog_note or f"Set version to {version}",
+                )
+
+        spec_name = spec_tag(latest.content, 'Name') or release.name
+        if '%' in spec_name:
+            spec_name = release.name
+
+        sources_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / package.name
+        if sources_dir.exists():
+            shutil.rmtree(sources_dir)
+        sources_dir.mkdir(parents=True)
+        prefix = f"{spec_name}-{version}"
+        tarball = sources_dir / f"{prefix}.tar.gz"
+        _git(['archive', '--format=tar.gz', f'--prefix={prefix}/', '-o', str(tarball), commit], cwd=mirror)
+        generated = spec_templates.write_extra_sources(release, sources_dir)
+        if receptor:
+            shutil.copy2(receptor[4], sources_dir / 'receptor-src.tar.gz')
+            if build is not None:
+                build.receptor_ref, build.receptor_commit, build.receptor_version = receptor[:3]
+                build.save(update_fields=['receptor_ref', 'receptor_commit', 'receptor_version'])
+        for extra in extra_files:
+            shutil.copy2(extra, sources_dir / extra.name)
+        extra_files = [*generated, *extra_files]
+
+    package.version = version
+    package.status = package.Status.READY
+    package.sources_fetched_at = timezone.now()
+    package.save(update_fields=['version', 'status', 'sources_fetched_at', 'updated_at'])
+    _log(release, 'info', f"Prepared {tarball.name} from commit {commit[:12]}"
+         + (f" with {len(extra_files)} extra source file(s)" if extra_files else ''))
+    return latest, commit
+
+
+# ---------------------------------------------------------------------------
+# Status bookkeeping
+# ---------------------------------------------------------------------------
+
+def _set_release_status(release, status: str, message: str = '') -> None:
+    release.status = status
+    release.status_message = message
+    release.save(update_fields=['status', 'status_message', 'updated_at'])
+
+
+def sync_release_status(release) -> None:
+    """Mirror the backing package's build outcome onto the release (failure path)."""
+    from backend.apps.releases.models import Release, ReleaseBuild
+
+    build = release.latest_build
+    pkg = release.package
+    if not build or not pkg or build.status not in (ReleaseBuild.Status.BUILDING,):
+        return
+    if pkg.build_status in ('failed', 'missing_packages', 'dep_build_pending'):
+        message = pkg.build_error_message or f"Build {pkg.build_status.replace('_', ' ')}"
+        build.status = ReleaseBuild.Status.FAILED
+        build.status_message = message
+        build.finished_at = pkg.build_completed_at or timezone.now()
+        build.save(update_fields=['status', 'status_message', 'finished_at'])
+        _set_release_status(release, Release.Status.FAILED, message)
+    elif pkg.build_status in ('pending', 'building', 'fixing', 'waiting_for_deps') and release.status != Release.Status.BUILDING:
+        # An AI/rule fix restarted the build after a failure.
+        if build.status != ReleaseBuild.Status.BUILDING:
+            build.status = ReleaseBuild.Status.BUILDING
+            build.save(update_fields=['status'])
+        _set_release_status(release, Release.Status.BUILDING, '')
+
+
+# ---------------------------------------------------------------------------
+# Tasks
+# ---------------------------------------------------------------------------
+
+@shared_task
+def start_release_build_task(release_id: int, reseed: bool = False, changelog_note: str = ''):
+    """Prepare sources for the release and hand the backing package to the build pipeline."""
+    from backend.apps.releases.models import Release, ReleaseBuild
+    from backend.apps.packages.tasks import build_single_package_task
+
+    release = Release.objects.select_related('project', 'package').get(id=release_id)
+    # Only one build of a release runs at a time; close out any unfinished earlier attempts.
+    ReleaseBuild.objects.filter(
+        release=release, status__in=(ReleaseBuild.Status.PREPARING, ReleaseBuild.Status.BUILDING),
+    ).update(status=ReleaseBuild.Status.CANCELLED, status_message='Superseded by a newer build',
+             finished_at=timezone.now())
+    build = ReleaseBuild.objects.create(
+        release=release, version=release.version, git_ref=release.effective_git_ref,
+        rhel_version=str(release.project.rhel_version), status=ReleaseBuild.Status.PREPARING,
+        started_at=timezone.now(),
+    )
+    _set_release_status(release, Release.Status.PREPARING, '')
+    try:
+        revision, commit = prepare_release_sources(release, reseed=reseed, changelog_note=changelog_note or None,
+                                                   build=build)
+    except Exception as exc:
+        message = str(exc)
+        logger.exception(f"Preparing release {release.name} failed")
+        build.status = ReleaseBuild.Status.FAILED
+        build.status_message = message
+        build.finished_at = timezone.now()
+        build.save()
+        _set_release_status(release, Release.Status.FAILED, message)
+        _log(release, 'error', f"Source preparation failed: {message}")
+        _notify(release)
+        return None
+
+    build.git_commit = commit
+    build.version = release.package.version
+    build.spec_revision = revision
+    build.status = ReleaseBuild.Status.BUILDING
+    build.save(update_fields=['git_commit', 'version', 'spec_revision', 'status'])
+    _set_release_status(release, Release.Status.BUILDING, '')
+
+    pkg = release.package
+    # Drop outputs of earlier attempts so stale RPMs (e.g. from another spec
+    # template) are not picked up into the new release repository.
+    from backend.apps.packages.artifact_cleanup import wipe_package_build_artifacts_for_rebuild
+    try:
+        wipe_package_build_artifacts_for_rebuild(pkg, reason='release-build')
+    except Exception:
+        logger.warning(f"Could not clean previous build artifacts of release {release.name}", exc_info=True)
+    pkg.build_status = 'pending'
+    pkg.save(update_fields=['build_status', 'updated_at'])
+    _notify(release)
+    build_single_package_task.delay(pkg.id)
+    return build.id
+
+
+@shared_task
+def prepare_release_sources_task(release_id: int | None = None, package_id: int | None = None,
+                                 auto_build: bool = False):
+    """Source fetch entry point (also used when the package pipeline asks to fetch)."""
+    from backend.apps.releases.models import Release
+
+    qs = Release.objects.select_related('project', 'package')
+    release = qs.filter(id=release_id).first() if release_id else qs.filter(package_id=package_id).first()
+    if release is None:
+        logger.warning(f"No release found for release_id={release_id} package_id={package_id}")
+        return
+    if auto_build:
+        return start_release_build_task(release.id)
+    try:
+        prepare_release_sources(release)
+    except Exception as exc:
+        _log(release, 'error', f"Source preparation failed: {exc}")
+        _set_release_status(release, Release.Status.FAILED, str(exc))
+
+
+def on_release_package_built(package_id: int, rpm_paths: list[str], srpm_path: str | None, rhel_version) -> None:
+    """Called by the build pipeline after the backing package built successfully."""
+    from backend.apps.releases.models import Release, ReleaseBuild
+    from backend.apps.packages.models import SpecFileRevision
+
+    release = Release.objects.select_related('project', 'package').filter(package_id=package_id).first()
+    if release is None:
+        return
+    build = release.latest_build
+    if build is None or build.status in (ReleaseBuild.Status.COMPLETED, ReleaseBuild.Status.CANCELLED):
+        build = ReleaseBuild.objects.create(
+            release=release, version=release.package.version or release.version,
+            git_ref=release.effective_git_ref,
+            rhel_version=str(rhel_version), started_at=release.package.build_started_at,
+        )
+    build.rhel_version = str(rhel_version)
+    build.spec_revision = SpecFileRevision.objects.filter(package_id=package_id).order_by('-created_at').first()
+    build.rpm_files = [str(p) for p in rpm_paths]
+    build.srpm_file = srpm_path or ''
+    build.save()
+
+    try:
+        assemble_release_repo(release, build)
+    except Exception as exc:
+        build.status = ReleaseBuild.Status.FAILED
+        build.status_message = f"Repository assembly failed: {exc}"
+        build.finished_at = timezone.now()
+        build.save()
+        _set_release_status(release, Release.Status.FAILED, build.status_message)
+        raise
+
+    build.status = ReleaseBuild.Status.COMPLETED
+    build.status_message = ''
+    build.finished_at = timezone.now()
+    build.save()
+    message = repository_status_message(build)
+    _set_release_status(release, Release.Status.COMPLETED, message)
+    _log(release, 'info', message)
+
+
+# ---------------------------------------------------------------------------
+# Repository assembly
+# ---------------------------------------------------------------------------
+
+def repository_status_message(build) -> str:
+    message = f"Repository ready with {build.repo_package_count} package(s)"
+    if build.unmet_requires:
+        message += f"; {len(build.unmet_requires)} unmet Python requirement(s)"
+    return message
+
+def _link_or_copy(src: Path, dest: Path) -> None:
+    if dest.exists():
+        dest.unlink()
+    try:
+        os.link(src, dest)
+    except OSError:
+        shutil.copy2(src, dest)
+
+
+def collect_project_rpms(project_id: int, rhel_version) -> list[Path]:
+    """Binary RPMs (no debug, no source) of every completed package in the project.
+
+    The project local repo (``projects/<id>/el<N>``) is the canonical location —
+    it is what release builds resolve against — while ``Package.rpm_path`` often
+    points at per-build scratch dirs that get cleaned up.
+    """
+    from backend.apps.packages.models import Package
+
+    el_re = re.compile(rf'\.el{int(rhel_version)}[._]') if rhel_version else None
+    found: dict[str, Path] = {}
+
+    def _add_from(directory: Path) -> None:
+        for rpm in directory.glob('*.rpm'):
+            if rpm.name.endswith('.src.rpm') or _DEBUG_RPM_RE.search(rpm.name):
+                continue
+            if el_re and not el_re.search(rpm.name):
+                continue
+            found.setdefault(rpm.name, rpm)
+
+    project_root = Path(settings.REQPM['BUILD_DIR']) / 'projects' / str(project_id)
+    local_repo = project_root / (f'el{int(rhel_version)}' if rhel_version else 'common')
+    if local_repo.is_dir():
+        _add_from(local_repo)
+
+    qs = (Package.objects.filter(project_id=project_id, build_status='completed')
+          .exclude_releases().exclude(rpm_path__isnull=True).exclude(rpm_path=''))
+    for pkg in qs.only('rpm_path'):
+        main = Path(pkg.rpm_path)
+        if main.exists():
+            _add_from(main.parent)
+    return sorted(found.values(), key=lambda p: p.name)
+
+
+def _rpm_query(paths: list[Path], query: str) -> set[str]:
+    out: set[str] = set()
+    for i in range(0, len(paths), 200):
+        chunk = [str(p) for p in paths[i:i + 200]]
+        result = subprocess.run(['rpm', '-qp', '--nosignature', '--nodigest', query, *chunk],
+                                capture_output=True, text=True, timeout=300)
+        out.update(line.strip() for line in result.stdout.splitlines() if line.strip())
+    return out
+
+
+_PYDIST_RE = re.compile(r'^python3(?:\.\d+)?dist\(([^)]+)\)')
+
+
+def find_unmet_python_requires(release_rpms: list[Path], all_rpms: list[Path]) -> list[str]:
+    """Python requirements of the release RPMs that no RPM in the repository provides."""
+    if not release_rpms:
+        return []
+    try:
+        requires = _rpm_query(release_rpms, '--requires')
+        provides = _rpm_query(all_rpms, '--provides')
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(f"Could not check release requirements: {exc}")
+        return []
+    provided = {m.group(1).lower() for p in provides if (m := _PYDIST_RE.match(p))}
+    unmet = set()
+    for req in requires:
+        m = _PYDIST_RE.match(req)
+        if m and m.group(1).lower() not in provided:
+            unmet.add(req.split()[0])
+    return sorted(unmet)
+
+
+def release_repo_dir(release, version: str, rhel_version) -> Path:
+    return _release_root(release) / 'repo' / version / f'el{rhel_version}'
+
+
+def assemble_release_repo(release, build) -> Path:
+    """Create <BUILD_DIR>/releases/<id>/repo/<version>/el<N>/ with createrepo_c metadata."""
+    from backend.apps.repositories.models import Repository
+
+    repo_dir = release_repo_dir(release, build.version, build.rhel_version)
+    if repo_dir.exists():
+        shutil.rmtree(repo_dir)
+    (repo_dir / 'Packages').mkdir(parents=True)
+
+    release_rpms: list[Path] = []
+    for path in build.rpm_files:
+        src = Path(path)
+        if src.exists():
+            dest = repo_dir / 'Packages' / src.name
+            _link_or_copy(src, dest)
+            release_rpms.append(dest)
+    if not release_rpms:
+        raise ReleaseError("The release build produced no RPMs")
+    if build.srpm_file and Path(build.srpm_file).exists():
+        (repo_dir / 'SRPMS').mkdir(exist_ok=True)
+        _link_or_copy(Path(build.srpm_file), repo_dir / 'SRPMS' / Path(build.srpm_file).name)
+
+    dep_rpms = []
+    for src in collect_project_rpms(release.project_id, build.rhel_version):
+        dest = repo_dir / 'Packages' / src.name
+        if not dest.exists():
+            _link_or_copy(src, dest)
+            dep_rpms.append(dest)
+
+    result = subprocess.run(['createrepo_c', str(repo_dir)], capture_output=True, text=True, timeout=600)
+    if result.returncode != 0:
+        raise ReleaseError(f"createrepo_c failed: {result.stderr.strip()[-1000:]}")
+
+    build.repo_path = str(repo_dir)
+    build.repo_package_count = len(release_rpms) + len(dep_rpms)
+    build.unmet_requires = find_unmet_python_requires(release_rpms, release_rpms + dep_rpms)
+    build.save(update_fields=['repo_path', 'repo_package_count', 'unmet_requires'])
+
+    latest_link = _release_root(release) / 'repo' / 'latest'
+    try:
+        if latest_link.is_symlink() or latest_link.exists():
+            latest_link.unlink()
+        latest_link.symlink_to(build.version, target_is_directory=True)
+    except OSError:
+        logger.debug("Could not update latest symlink", exc_info=True)
+
+    with transaction.atomic():
+        repo, _ = Repository.objects.update_or_create(
+            project=release.project,
+            name=f"release-{release.name}",
+            rhel_version=str(build.rhel_version),
+            architecture='x86_64',
+            defaults={
+                'description': f"{release.name} {build.version} release repository",
+                'repo_path': str(repo_dir),
+                'baseurl': f"file://{repo_dir}",
+                'gpgcheck': False,
+                'status': Repository.Status.ACTIVE,
+                'status_message': '',
+                'package_count': build.repo_package_count,
+                'last_updated': timezone.now(),
+            },
+        )
+    from backend.apps.releases.models import Release, ReleaseBuild
+    latest = release.latest_build
+    if build.status == ReleaseBuild.Status.COMPLETED and latest and latest.pk == build.pk:
+        _set_release_status(release, Release.Status.COMPLETED, repository_status_message(build))
+    logger.info(f"Assembled release repo {repo_dir} ({build.repo_package_count} RPMs, repository {repo.id})")
+    return repo_dir

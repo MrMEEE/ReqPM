@@ -1,14 +1,17 @@
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Package as PackageIcon, AlertCircle, GitBranch, FileCode, Edit2, Save, X, RefreshCw, Puzzle, Hammer, Download, Terminal, Wrench, ThumbsUp, ThumbsDown, Brain } from 'lucide-react';
-import { packagesAPI } from '../lib/api';
+import { ArrowLeft, Package as PackageIcon, AlertCircle, GitBranch, FileCode, Edit2, Save, X, RefreshCw, Puzzle, Hammer, Download, Terminal, Wrench, ThumbsUp, ThumbsDown, Brain, Trash2 } from 'lucide-react';
+import api, { packagesAPI } from '../lib/api';
 import { useState, useEffect } from 'react';
 import { useToast } from '../contexts/ToastContext';
 import LivePackageBuildLog from '../components/LivePackageBuildLog';
 import AIConversations from '../components/AIConversations';
 import DependencyBlockers, { IgnoredVersionRequirements } from '../components/DependencyBlockers';
 import PackageDependencies from '../components/PackageDependencies';
+import ConfirmDialog from '../components/ConfirmDialog';
 import VersionDropdown from '../components/VersionDropdown';
+import RpmMetadata from '../components/RpmMetadata';
+import DistributionAvailability, { DistributionConversion, DistributionRefreshButton } from '../components/DistributionAvailability';
 
 const StatusBadge = ({ status }) => {
   const statusConfig = {
@@ -141,6 +144,8 @@ export default function PackageDetail() {
   const [regenerating, setRegenerating] = useState(false);
   const [showBuildLog, setShowBuildLog] = useState(false);
   const [sourceFetchQueued, setSourceFetchQueued] = useState(false);
+  const [showRecalculateConfirm, setShowRecalculateConfirm] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [noteModal, setNoteModal] = useState({
     open: false,
     mode: null,
@@ -155,6 +160,7 @@ export default function PackageDetail() {
       const response = await packagesAPI.get(id);
       return response.data;
     },
+    refetchInterval: 15000,
   });
 
   const { data: dependencies } = useQuery({
@@ -251,6 +257,34 @@ export default function PackageDetail() {
     fetchSourceMutation.mutate();
   };
 
+  const recalculateDependenciesMutation = useMutation({
+    mutationFn: async () => (await api.post(`/packages/${id}/recalculate_dependencies/`)).data,
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ['package-dependencies', id] });
+      queryClient.invalidateQueries({ queryKey: ['package', id] });
+      queryClient.invalidateQueries({ queryKey: ['package-logs', id] });
+      toast.success(data.detail);
+    },
+    onError: (error) => {
+      toast.error(`Failed to recalculate dependencies: ${error.response?.data?.detail || error.message}`);
+    },
+  });
+
+  const deletePackageMutation = useMutation({
+    mutationFn: () => packagesAPI.delete(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['packages'] });
+      queryClient.invalidateQueries({ queryKey: ['project-packages'] });
+      queryClient.invalidateQueries({ queryKey: ['project'] });
+      queryClient.invalidateQueries({ queryKey: ['package-dependencies'] });
+      toast.success(`${pkg.name} deleted`);
+      navigate('/packages', { replace: true });
+    },
+    onError: (error) => {
+      toast.error(`Failed to delete package: ${error.response?.data?.detail || error.message}`);
+    },
+  });
+
   const buildPackageMutation = useMutation({
     mutationFn: async () => {
       const response = await packagesAPI.buildPackage(id);
@@ -311,7 +345,7 @@ export default function PackageDetail() {
       queryClient.invalidateQueries(['project-packages']);
     },
     onError: (error) => {
-      toast.error(`Failed to change version: ${error.response?.data?.error || error.message}`);
+      toast.error(`Failed to change version: ${error.response?.data?.error || error.response?.data?.detail || error.message}`);
     },
   });
 
@@ -572,9 +606,9 @@ export default function PackageDetail() {
           {/* Gen Spec */}
           <button
             onClick={handleRegenerateSpec}
-            disabled={regenerating}
+            disabled={regenerating || !!pkg.distribution_selection?.provider}
             className="px-3 py-1.5 bg-purple-600 text-white rounded-lg hover:bg-purple-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 text-sm"
-            title={regenerating ? 'Generating spec…' : 'Generate / refresh SPEC file'}
+            title={pkg.distribution_selection?.provider ? 'Convert to a local package first' : regenerating ? 'Generating spec…' : 'Generate / refresh SPEC file'}
           >
             <FileCode className="h-3.5 w-3.5" />
             {regenerating ? 'Generating…' : 'Gen Spec'}
@@ -583,9 +617,9 @@ export default function PackageDetail() {
           {/* Fetch Source */}
           <button
             onClick={handleFetchSource}
-            disabled={fetchSourceMutation.isPending || sourceFetchQueued || !specFiles || specFiles.length === 0}
+            disabled={!!pkg.distribution_selection?.provider || fetchSourceMutation.isPending || sourceFetchQueued || !specFiles || specFiles.length === 0}
             className="px-3 py-1.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 text-sm"
-            title={!specFiles || specFiles.length === 0 ? 'Generate spec file first' : 'Fetch source files'}
+            title={pkg.distribution_selection?.provider ? 'Convert to a local package first' : !specFiles || specFiles.length === 0 ? 'Generate spec file first' : 'Fetch source files'}
           >
             <Download className={`h-3.5 w-3.5 ${(fetchSourceMutation.isPending || sourceFetchQueued) ? 'animate-spin' : ''}`} />
             {(fetchSourceMutation.isPending || sourceFetchQueued) ? 'Fetching...' : 'Fetch'}
@@ -602,7 +636,7 @@ export default function PackageDetail() {
               <X className="h-3.5 w-3.5" />
               Cancel
             </button>
-          ) : pkg.build_status === 'not_built' ? (
+          ) : pkg.distribution_selection?.provider ? null : pkg.build_status === 'not_built' ? (
             <button
               onClick={() => buildPackageMutation.mutate()}
               disabled={!pkg.source_fetched || !specFiles?.length || buildPackageMutation.isPending}
@@ -625,7 +659,7 @@ export default function PackageDetail() {
           )}
 
           {/* Fix & Rebuild */}
-          {['missing_packages', 'failed'].includes(pkg.build_status) && pkg.source_fetched && specFiles?.length > 0 && (
+          {!pkg.distribution_selection?.provider && ['missing_packages', 'failed'].includes(pkg.build_status) && pkg.source_fetched && specFiles?.length > 0 && (
             <button
               onClick={() => fixAndRebuildMutation.mutate()}
               disabled={fixAndRebuildMutation.isPending}
@@ -636,8 +670,30 @@ export default function PackageDetail() {
               Fix &amp; Rebuild
             </button>
           )}
+
+          <button
+            onClick={() => setShowDeleteConfirm(true)}
+            disabled={deletePackageMutation.isPending || ['building', 'fixing', 'pending', 'waiting_for_deps', 'dep_build_pending'].includes(pkg.build_status)}
+            className="px-3 py-1.5 bg-red-700 text-white rounded-lg hover:bg-red-800 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 text-sm"
+            title={['building', 'fixing', 'pending', 'waiting_for_deps', 'dep_build_pending'].includes(pkg.build_status)
+              ? 'Cancel any active or waiting build before deleting'
+              : 'Delete package'}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            {deletePackageMutation.isPending ? 'Deleting...' : 'Delete'}
+          </button>
         </div>
       </div>
+
+      <ConfirmDialog
+        isOpen={showDeleteConfirm}
+        onClose={() => setShowDeleteConfirm(false)}
+        onConfirm={() => deletePackageMutation.mutate()}
+        title="Delete package"
+        message={`Delete "${pkg.name}"? Its dependency links, spec revisions, and build history will also be removed. This cannot be undone.`}
+        confirmText="Delete"
+        variant="danger"
+      />
 
       <section className="bg-gray-800 rounded-lg p-4 border border-gray-700" aria-label="Build status">
         <h2 className="font-semibold text-white mb-2">Build status</h2>
@@ -667,21 +723,48 @@ export default function PackageDetail() {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Package Information */}
+        <div className="rounded-lg border border-gray-700 bg-gray-800 p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-lg font-semibold text-white">Distribution availability</h2>
+            <DistributionRefreshButton projectId={pkg.project} />
+          </div>
+          <DistributionAvailability pkg={pkg} />
+          <DistributionConversion pkg={pkg} />
+        </div>
         <div className="bg-gray-800 shadow rounded-lg p-6 border border-gray-700">
           <h2 className="text-lg font-semibold text-white mb-4">Package Information</h2>
           <div className="space-y-3">
             <div>
               <label className="text-sm font-medium text-gray-400">Version</label>
               <div className="text-gray-200">
-                <VersionDropdown
-                  packageId={pkg.id}
-                  currentVersion={changeVersionMutation.isPending ? 'Changing...' : (pkg.version || 'Not specified')}
-                  onVersionChange={(_pkgId, version) => changeVersionMutation.mutate(version)}
-                  toast={toast}
-                  disabled={changeVersionMutation.isPending}
-                />
+                {pkg.git_requirement ? (pkg.git_python_version || pkg.version) : (
+                  <VersionDropdown
+                    packageId={pkg.id}
+                    currentVersion={changeVersionMutation.isPending ? 'Changing...' : (pkg.version || 'Not specified')}
+                    onVersionChange={(_pkgId, version) => changeVersionMutation.mutate(version)}
+                    toast={toast}
+                    disabled={changeVersionMutation.isPending}
+                  />
+                )}
               </div>
             </div>
+            {pkg.git_requirement && (
+              <div>
+                <label className="text-sm font-medium text-gray-400">Git source</label>
+                <p className="text-gray-200 break-all">{pkg.git_requirement}</p>
+                <p className="text-gray-400 break-all">Commit: {pkg.git_commit}</p>
+                {pkg.git_build_sources?.length > 0 && (
+                  <details className="mt-2 text-sm text-gray-400">
+                    <summary className="cursor-pointer">Build source history</summary>
+                    {pkg.git_build_sources.map((source, index) => (
+                      <p key={`${source.started_at}-${index}`} className="break-all mt-1">
+                        {source.started_at}: {source.commit}
+                      </p>
+                    ))}
+                  </details>
+                )}
+              </div>
+            )}
             <div>
               <label className="text-sm font-medium text-gray-400">Type</label>
               <p className="text-gray-200">
@@ -949,7 +1032,22 @@ export default function PackageDetail() {
 
       <AIConversations packageId={id} />
 
-      <PackageDependencies dependencies={dependencies} />
+      <PackageDependencies
+        dependencies={dependencies}
+        recalculating={recalculateDependenciesMutation.isPending}
+        canRecalculate={!['building', 'fixing', 'pending'].includes(pkg.build_status)}
+        onRecalculate={() => setShowRecalculateConfirm(true)}
+      />
+      <RpmMetadata rpms={pkg.rpm_metadata} error={pkg.rpm_metadata_error} />
+      <ConfirmDialog
+        isOpen={showRecalculateConfirm}
+        onClose={() => setShowRecalculateConfirm(false)}
+        onConfirm={() => recalculateDependenciesMutation.mutate()}
+        title="Recalculate dependencies"
+        message="Refresh runtime dependencies from PyPI and clear build dependencies? Build dependencies will be rediscovered on the next build. A waiting build will be cancelled."
+        confirmText="Recalculate"
+        variant="warning"
+      />
 
       {/* Package Extras */}
       <div className="bg-gray-800 shadow rounded-lg p-6 border border-gray-700">
@@ -1189,16 +1287,16 @@ export default function PackageDetail() {
           <div className="flex items-center gap-2">
             <button
               onClick={handleFetchSource}
-              disabled={fetchSourceMutation.isPending || sourceFetchQueued || !specFiles || specFiles.length === 0}
+              disabled={!!pkg.distribution_selection?.provider || fetchSourceMutation.isPending || sourceFetchQueued || !specFiles || specFiles.length === 0}
               className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-600 disabled:cursor-not-allowed text-white text-sm rounded-lg transition-colors flex items-center gap-1"
-              title={!specFiles || specFiles.length === 0 ? "Generate spec file first" : "Fetch source files"}
+              title={pkg.distribution_selection?.provider ? 'Convert to a local package first' : !specFiles || specFiles.length === 0 ? "Generate spec file first" : "Fetch source files"}
             >
               <Download className={`h-3 w-3 ${(fetchSourceMutation.isPending || sourceFetchQueued) ? 'animate-spin' : ''}`} />
               {(fetchSourceMutation.isPending || sourceFetchQueued) ? 'Fetching...' : 'Fetch Source'}
             </button>
             <button
               onClick={handleRegenerateSpec}
-              disabled={regenerating}
+              disabled={regenerating || !!pkg.distribution_selection?.provider}
               className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-600 disabled:cursor-not-allowed text-white text-sm rounded-lg transition-colors"
             >
               {regenerating ? 'Regenerating...' : 'Regenerate Spec'}

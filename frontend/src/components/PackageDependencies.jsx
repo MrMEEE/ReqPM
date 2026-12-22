@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { Network, ArrowDownRight, ArrowUpLeft } from 'lucide-react';
+import { Network, ArrowDownRight, ArrowUpLeft, RefreshCw } from 'lucide-react';
 
 const STATUS_STYLES = {
   completed: 'bg-green-900/40 text-green-300 border-green-700',
@@ -58,7 +58,7 @@ function DependencyColumn({ title, icon: Icon, items, emptyText }) {
   );
 }
 
-export default function PackageDependencies({ dependencies }) {
+export default function PackageDependencies({ dependencies, onRecalculate, recalculating, canRecalculate }) {
   const dependsOn = (dependencies?.depends_on || []).map((d) => ({
     key: d.id,
     id: d.depends_on,
@@ -80,10 +80,22 @@ export default function PackageDependencies({ dependencies }) {
 
   return (
     <div className="bg-gray-800 shadow rounded-lg p-6 border border-gray-700">
-      <h2 className="text-lg font-semibold text-white mb-4 flex items-center gap-2">
-        <Network className="h-5 w-5" />
-        Dependencies
-      </h2>
+      <div className="flex items-center justify-between gap-3 mb-4">
+        <h2 className="text-lg font-semibold text-white flex items-center gap-2">
+          <Network className="h-5 w-5" />
+          Dependencies
+        </h2>
+        <button
+          type="button"
+          onClick={onRecalculate}
+          disabled={recalculating || !canRecalculate}
+          title={!canRecalculate ? 'Wait for the active build to finish' : 'Refresh runtime dependencies and clear build dependencies'}
+          className="flex items-center gap-1.5 px-3 py-1.5 text-sm bg-gray-700 hover:bg-gray-600 text-white rounded disabled:opacity-50"
+        >
+          <RefreshCw className={`h-4 w-4 ${recalculating ? 'animate-spin' : ''}`} />
+          {recalculating ? 'Recalculating...' : 'Recalculate dependencies'}
+        </button>
+      </div>
       {!dependencies ? (
         <p className="text-sm text-gray-500">Loading dependencies...</p>
       ) : (

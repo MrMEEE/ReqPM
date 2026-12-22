@@ -15,6 +15,8 @@ import PackageDetail from './pages/PackageDetail';
 import Builds from './pages/Builds';
 import BuildDetail from './pages/BuildDetail';
 import Repositories from './pages/Repositories';
+import Releases from './pages/Releases';
+import ReleaseDetail from './pages/ReleaseDetail';
 import Tasks from './pages/Tasks';
 import Settings from './pages/Settings';
 import AiFixerActivity from './pages/AiFixerActivity';
@@ -135,6 +137,28 @@ function App() {
               }
             />
             
+            <Route
+              path="/releases"
+              element={
+                <ProtectedRoute>
+                  <Layout>
+                    <Releases />
+                  </Layout>
+                </ProtectedRoute>
+              }
+            />
+
+            <Route
+              path="/releases/:id"
+              element={
+                <ProtectedRoute>
+                  <Layout>
+                    <ReleaseDetail />
+                  </Layout>
+                </ProtectedRoute>
+              }
+            />
+
             <Route
               path="/tasks"
               element={

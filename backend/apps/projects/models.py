@@ -88,7 +88,11 @@ class Project(models.Model):
     )
     build_repositories = models.TextField(
         blank=True,
-        help_text=_('Additional YUM/DNF repositories to use during build (one per line)')
+        help_text=_('Signed repositories, one per line: name|HTTPS base URL|HTTPS signing-key URL')
+    )
+    enable_epel = models.BooleanField(
+        default=False,
+        help_text=_('Enable EPEL for builds and distribution availability checks'),
     )
     
     # Timestamps

@@ -834,8 +834,8 @@ export default function Settings() {
           {[
             {
               key: 'ai_fixer_allow_insert_lines',
-              label: 'Allow Line Insertion',
-              description: 'Lets the AI insert up to 40 arbitrary lines before or after one exact spec line, including build/install commands and RPM macros. Name, Version, Release and Epoch cannot be added.',
+              label: 'Allow Line Insertion and Source Patches',
+              description: 'Lets the AI insert up to 40 arbitrary spec lines or make exact text replacements in extracted source files during %prep. Name, Version, Release and Epoch cannot be added.',
             },
             {
               key: 'ai_fixer_allow_spec_rewrite',

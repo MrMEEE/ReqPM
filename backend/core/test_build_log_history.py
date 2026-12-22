@@ -72,3 +72,60 @@ class MockBuilderStateLogTests(SimpleTestCase):
         self.assertIn('compiling', result.log_output)
         self.assertIn('installing deps', result.root_log_output)
         self.assertIn('Start: build phase', result.state_log_output)
+
+
+class MockBuilderLocalRepoTests(SimpleTestCase):
+    def _run(self, **kwargs):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from backend.plugins.builders.mock import MockBuilder
+
+        calls = []
+        wrappers = []
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, 'projects', '19', 'el10')
+            repo.mkdir(parents=True)
+            out = Path(tmp, 'RPMS')
+            out.mkdir()
+
+            def fake_run(args, timeout=None, memory_limit=None):
+                calls.append(list(args))
+                if '--rebuild' in args and args[args.index('-r') + 1].endswith('.cfg'):
+                    wrappers.append(Path(args[args.index('-r') + 1]).read_text())
+                return 1, '', 'failed'
+
+            builder = MockBuilder.__new__(MockBuilder)
+            builder.memory_limit = None
+            with mock.patch.object(builder, '_run_mock_command', side_effect=fake_run, create=True), \
+                    mock.patch.object(builder, '_ensure_gpg_keys_updated', create=True):
+                builder.build_rpm('pkg.src.rpm', 'rhel-10-x86_64', 'x86_64', str(out),
+                                  local_repo_dir=str(repo), project_id=19, **kwargs)
+        rebuild = next(c for c in calls if '--rebuild' in c)
+        return rebuild, (wrappers[0] if wrappers else None), repo
+
+    def test_local_repo_added_with_addrepo_by_default(self):
+        args, wrapper, repo = self._run()
+        self.assertIsNone(wrapper)
+        self.assertEqual(args[args.index('-r') + 1], 'rhel-10-x86_64')
+        self.assertEqual(args[args.index('--addrepo') + 1], f'file://{repo.resolve()}')
+
+    def test_preferred_local_repo_uses_priority_wrapper_config(self):
+        args, wrapper, repo = self._run(prefer_local_repo=True)
+        self.assertNotIn('--addrepo', args)
+        self.assertTrue(args[args.index('-r') + 1].endswith('reqpm-mock.cfg'))
+        self.assertIn("include('rhel-10-x86_64.cfg')", wrapper)
+        self.assertIn(f'baseurl=file://{repo.resolve()}', wrapper)
+        self.assertIn('priority=1', wrapper)
+
+    def test_external_repo_uses_same_signed_wrapper_as_preferred_local_repo(self):
+        args, wrapper, repo = self._run(
+            prefer_local_repo=True,
+            external_repositories='vendor|https://example.com/repo|https://example.com/key',
+        )
+        self.assertNotIn('--addrepo', args)
+        self.assertIn(f'baseurl=file://{repo.resolve()}', wrapper)
+        self.assertIn('[reqpm-extra-vendor]', wrapper)
+        self.assertIn('gpgkey=https://example.com/key', wrapper)
+        self.assertIn('gpgcheck=1', wrapper)

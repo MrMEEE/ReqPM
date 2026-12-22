@@ -202,7 +202,7 @@ class BuildJobCreateSerializer(serializers.Serializer):
         
         # Check if all packages have sources fetched
         packages_without_sources = []
-        packages = Package.objects.filter(project=project)
+        packages = Package.objects.filter(project=project).exclude_releases()
         
         for pkg in packages:
             # Skip packages without specs (they won't be built)

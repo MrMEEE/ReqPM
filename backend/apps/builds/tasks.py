@@ -10,6 +10,7 @@ import logging
 
 from backend.plugins.builders import get_builder
 from backend.plugins.builders.base import BuildResult
+from backend.plugins.builders.mock import mock_target
 from backend.apps.builds.concurrency import limiter
 from backend.apps.builds.websocket_utils import send_build_job_update, send_queue_item_update
 
@@ -139,13 +140,62 @@ def build_package_task(self, build_queue_id: int):
         # Acquire build slot with concurrency limiting
         try:
             with limiter.acquire(f"build_{build_queue_id}", timeout=300):  # Wait up to 5 min for slot
-                # Clear previous build logs and errors
-                queue_item.status = 'building'
-                queue_item.started_at = timezone.now()
-                queue_item.build_log = ''
-                queue_item.error_message = ''
-                queue_item.analyzed_errors = []
-                queue_item.save()
+                from backend.apps.packages.version_invalidation import lock_project_builds
+                with lock_project_builds(queue_item.package.project_id):
+                    queue_item.refresh_from_db()
+                    if queue_item.status not in ('pending', 'queued'):
+                        logger.info("Ignoring obsolete queued build %s (status=%s)", build_queue_id, queue_item.status)
+                        return
+                    package = queue_item.package
+                    package.refresh_from_db()
+                    if package.distribution_selection:
+                        from django.db import transaction
+                        queue_item.status = 'failed'
+                        queue_item.error_message = 'Package is provided by the distribution; create a new build job.'
+                        queue_item.save(update_fields=['status', 'error_message'])
+                        send_queue_item_update(queue_item.id)
+                        send_build_job_update(queue_item.build_job_id)
+                        transaction.on_commit(lambda: check_build_job_completion.delay(queue_item.build_job_id))
+                        return
+                    from backend.apps.packages.distribution_conversion import dependency_satisfied
+                    unavailable = [
+                        relation.depends_on.name
+                        for relation in package.dependencies.select_related('depends_on__project')
+                        if relation.depends_on.distribution_selection and not dependency_satisfied(relation.depends_on)
+                    ]
+                    if unavailable:
+                        from django.db import transaction
+                        queue_item.status = 'failed'
+                        queue_item.error_message = 'Distribution providers require review: ' + ', '.join(unavailable)
+                        queue_item.save(update_fields=['status', 'error_message'])
+                        send_queue_item_update(queue_item.id)
+                        send_build_job_update(queue_item.build_job_id)
+                        transaction.on_commit(lambda: check_build_job_completion.delay(queue_item.build_job_id))
+                        return
+                    if (package.git_requirement or queue_item.git_commit) and (
+                        not package.git_requirement or not queue_item.git_commit
+                        or queue_item.git_commit != package.git_commit
+                        or queue_item.git_archive_sha256 != package.git_archive_sha256
+                    ):
+                        queue_item.status = 'failed'
+                        queue_item.error_message = 'Git source changed after this build was queued; start a new build job.'
+                        queue_item.save(update_fields=['status', 'error_message'])
+                        send_queue_item_update(queue_item.id)
+                        send_build_job_update(queue_item.build_job_id)
+                        return
+                    queue_item.status = 'building'
+                    queue_item.started_at = timezone.now()
+                    queue_item.build_log = ''
+                    queue_item.error_message = ''
+                    queue_item.analyzed_errors = []
+                    queue_item.save()
+                    if package.git_requirement:
+                        from backend.apps.packages.models import GitBuildSource
+                        GitBuildSource.objects.create(
+                            package=package, requirement=package.git_requirement,
+                            commit=queue_item.git_commit, archive_sha256=queue_item.git_archive_sha256,
+                            python_version=package.git_python_version, started_at=queue_item.started_at,
+                        )
                 send_queue_item_update(queue_item.id)
                 send_build_job_update(queue_item.build_job_id)
                 
@@ -183,6 +233,12 @@ def build_package_task(self, build_queue_id: int):
                     send_build_job_update(queue_item.build_job_id)
                     logger.error(f"No spec file for package {package.id}")
                     return
+
+                if package.git_requirement:
+                    from backend.core.git_spec import validate_git_source_spec
+                    validate_git_source_spec(spec_revision.content, package.name, queue_item.git_commit)
+                from backend.apps.packages.tasks import _ensure_dependency_spec_rules
+                spec_revision = _ensure_dependency_spec_rules(package, spec_revision, rhel_version)
                 
                 # Prepare build directory
                 build_dir = Path(settings.REQPM['BUILD_DIR']) / str(build_job.id) / package.name
@@ -196,7 +252,7 @@ def build_package_task(self, build_queue_id: int):
                 # NOTE: Sources must already be fetched at project level before build starts.
                 # Build validation ensures all packages have sources before allowing build creation.
                 import shutil
-                sources_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / package.name
+                sources_dir = package.source_directory
                 
                 if not sources_dir.exists():
                     queue_item.status = 'failed'
@@ -215,7 +271,17 @@ def build_package_task(self, build_queue_id: int):
                 # Copy all source files to build directory
                 logger.info(f"Copying sources for {package.name} from {sources_dir} to {build_dir}")
                 try:
-                    for source_file in sources_dir.glob('*'):
+                    if package.git_requirement:
+                        import hashlib
+                        source = Path(package.source_path)
+                        with source.open('rb') as handle:
+                            checksum = hashlib.file_digest(handle, 'sha256').hexdigest()
+                        if checksum != queue_item.git_archive_sha256:
+                            raise ValueError(f'Git source archive checksum mismatch for {queue_item.git_commit}')
+                        source_files = [source]
+                    else:
+                        source_files = sources_dir.glob('*')
+                    for source_file in source_files:
                         if source_file.is_file():
                             shutil.copy2(source_file, build_dir)
                             logger.debug(f"Copied {source_file.name}")
@@ -234,7 +300,7 @@ def build_package_task(self, build_queue_id: int):
                     return
                 
                 # Auto-derive mock config from RHEL version
-                target = f"rhel-{rhel_version}-x86_64"
+                target = mock_target(rhel_version, package.project.enable_epel)
                 
                 logger.info(f"Building {package.name} with Mock config: {target}")
                 
@@ -279,7 +345,8 @@ def build_package_task(self, build_queue_id: int):
                     output_dir=str(build_dir / 'RPMS'),
                     target=target,
                     arch=arch,
-                    unique_ext=f"build{build_queue_id}"
+                    unique_ext=f"build{build_queue_id}",
+                    external_repositories=package.project.build_repositories,
                 )
                 
                 if not rpm_result.success:
@@ -300,6 +367,12 @@ def build_package_task(self, build_queue_id: int):
                 
                 # Create or update PackageBuild record
                 rpm_file = rpm_result.rpm_paths[0] if rpm_result.rpm_paths else None
+                from backend.apps.packages.rpm_metadata import update_rpm_metadata
+                from backend.apps.packages.tasks import log_package
+                update_rpm_metadata(package, rpm_result.rpm_paths)
+                package.save(update_fields=['rpm_metadata', 'rpm_metadata_error'])
+                if package.rpm_metadata_error:
+                    log_package(package.id, 'error', package.rpm_metadata_error)
                 
                 # Determine mock config from target
                 mock_config = target
@@ -348,7 +421,7 @@ def build_package_task(self, build_queue_id: int):
     except Exception as e:
         from backend.apps.builds.models import BuildQueue
         queue_item = BuildQueue.objects.get(id=build_queue_id)
-        queue_item.status = 'failed'
+        queue_item.status = 'pending' if self.request.retries < self.max_retries else 'failed'
         queue_item.error_message = str(e)
         queue_item.save()
         logger.error(f"Error building package {build_queue_id}: {e}")
@@ -385,33 +458,71 @@ def create_build_job_task(self, project_id: int, rhel_versions: list, triggered_
             triggered_by=triggered_by,
             status='pending'
         )
+
+        from backend.apps.packages.git_sources import refresh_git_source
+        from backend.apps.packages.tasks import prepare_discovered_dependency_task
+        try:
+            for package in Package.objects.filter(project=project).exclude_releases().exclude(git_requirement=''):
+                _, new_dependencies = refresh_git_source(package)
+                if new_dependencies:
+                    for dependency_id in new_dependencies:
+                        prepare_discovered_dependency_task.delay(dependency_id, auto_build=False)
+                    raise ValueError(
+                        f'{package.name}: new dependencies need preparation before this build job can start'
+                    )
+        except Exception as exc:
+            build_job.status = 'failed'
+            build_job.status_message = f'Git source preparation failed: {exc}'
+            build_job.completed_at = timezone.now()
+            build_job.save(update_fields=['status', 'status_message', 'completed_at'])
+            logger.exception('Could not prepare Git sources for build job %s', build_job.id)
+            send_build_job_update(build_job.id)
+            return
         
-        # Get all packages ordered by build_order
-        # NOTE: Only uses existing packages from project - no dependency resolution here.
-        # All packages, dependencies, specs, and sources must be prepared at project level.
-        packages = Package.objects.filter(
-            project=project
-        ).order_by('build_order', 'name')
-        
-        # Create build queue items
-        total_builds = 0
-        for package in packages:
-            for rhel_version in rhel_versions:
-                BuildQueue.objects.create(
-                    build_job=build_job,
-                    package=package,
-                    rhel_version=rhel_version,
-                    status='pending'
-                )
-                total_builds += 1
-        
-        build_job.total_packages = len(packages)
-        build_job.save()
+        from backend.apps.packages.distribution_conversion import dependency_satisfied
+        from backend.apps.packages.version_invalidation import lock_project_builds
+        with lock_project_builds(project_id):
+            project.refresh_from_db()
+            packages = list(Package.objects.filter(
+                project=project,
+            ).exclude_releases().select_related('project').order_by('build_order', 'name'))
+            selected = [package for package in packages if package.distribution_selection]
+            unavailable = [
+                package.name for package in selected
+                if not dependency_satisfied(package)
+                or any(str(version) != project.rhel_version for version in rhel_versions)
+            ]
+            if unavailable:
+                build_job.status = 'failed'
+                build_job.status_message = 'Distribution providers require review for the build targets: ' + ', '.join(unavailable)
+                build_job.completed_at = timezone.now()
+                build_job.save(update_fields=['status', 'status_message', 'completed_at'])
+                send_build_job_update(build_job.id)
+                return
+            packages = [package for package in packages if not package.distribution_selection]
+            total_builds = 0
+            for package in packages:
+                for rhel_version in rhel_versions:
+                    BuildQueue.objects.create(
+                        build_job=build_job, package=package, rhel_version=rhel_version,
+                        git_commit=package.git_commit, git_archive_sha256=package.git_archive_sha256,
+                        status='pending',
+                    )
+                    total_builds += 1
+            build_job.total_packages = len(packages)
+            if not total_builds:
+                build_job.status = 'completed'
+                build_job.status_message = 'All packages are provided by the distribution.'
+                build_job.completed_at = timezone.now()
+            build_job.save()
         
         logger.info(f"Created build job {build_job.id} with {total_builds} builds")
         
         # Start building
-        process_build_queue.delay(build_job.id)
+        if total_builds:
+            process_build_queue.delay(build_job.id)
+        else:
+            send_build_job_update(build_job.id)
     
     except Exception as e:
         logger.error(f"Error creating build job for project {project_id}: {e}")
@@ -668,6 +779,7 @@ def monitor_pending_work():
     This task runs periodically to ensure no work gets stuck in pending state.
     """
     from backend.apps.builds.models import BuildQueue
+    from backend.apps.packages.distribution_conversion import dependency_satisfied
     from backend.apps.packages.models import Package
     from backend.apps.packages.tasks import (
         generate_spec_file_task,
@@ -775,7 +887,7 @@ def monitor_pending_work():
     pending_packages = Package.objects.filter(
         status='pending',
         spec_revisions__isnull=True
-    )[:50]  # Limit to 50
+    ).exclude_releases()[:50]  # Limit to 50
     
     active_spec_ids = active_task_map.get('backend.apps.packages.tasks.generate_spec_file_task', set())
     
@@ -798,7 +910,7 @@ def monitor_pending_work():
         if pkg.id in active_single_build_ids or not pkg.source_fetched:
             continue
         if any(
-            dep.depends_on.build_status not in ('completed', 'not_required')
+            not dependency_satisfied(dep.depends_on)
             for dep in pkg.dependencies.all()
         ):
             continue

@@ -36,6 +36,11 @@ class BuildErrorAnalyzer:
                 'category': 'Missing Dependencies',
                 'suggestion': 'Add missing dependencies to spec file Requires/BuildRequires'
             },
+            'missing_transitive_dependencies': {
+                'pattern': r'nothing provides (?!requested\b)(.+?)(?= needed by |$)',
+                'category': 'Missing Dependencies',
+                'suggestion': 'Build or install the missing dependency',
+            },
             'missing_packages': {
                 'pattern': r'No matching package to install: (.+)',
                 'category': 'Missing Packages',

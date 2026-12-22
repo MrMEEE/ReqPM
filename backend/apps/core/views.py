@@ -287,6 +287,7 @@ class SystemSettingsViewSet(viewsets.ViewSet):
     def ai_learning_stats(self, request):
         """Aggregate AI feedback/teaching metrics and recent example usage."""
         from collections import Counter
+        from backend.apps.core.models import AIKnowledgeEntry
         from backend.apps.packages.models import SpecFileRevision
 
         def _extract_correction_description(commit_message):
@@ -357,6 +358,7 @@ class SystemSettingsViewSet(viewsets.ViewSet):
                 'ai_fixes': total_ai_fixes,
                 'taught_revisions': taught_qs.count(),
                 'recent_ai_fixes_considered': len(recent_ai_fixes),
+                'imported_knowledge': AIKnowledgeEntry.objects.count(),
             },
             'feedback': feedback_counts,
             'top_learned_examples_recent': top_examples,
@@ -402,6 +404,47 @@ class SystemSettingsViewSet(viewsets.ViewSet):
         ])
 
         return Response({'detail': 'Revision unlearned', 'revision_id': revision.id})
+
+    @action(detail=False, methods=['get'])
+    def ai_knowledge_export(self, request):
+        """Download learned AI fixer knowledge as portable JSON."""
+        import json
+        from django.http import HttpResponse
+        from backend.core import ai_fixer
+
+        include_unverified = str(request.query_params.get('include_unverified', '')).lower() in ('1', 'true', 'yes')
+        document = ai_fixer.export_knowledge(include_unverified=include_unverified)
+        response = HttpResponse(
+            json.dumps(document, indent=2, sort_keys=True),
+            content_type='application/json',
+        )
+        stamp = timezone.now().strftime('%Y%m%d-%H%M%S')
+        response['Content-Disposition'] = f'attachment; filename="reqpm-ai-knowledge-{stamp}.json"'
+        return response
+
+    @action(detail=False, methods=['post'])
+    def ai_knowledge_import(self, request):
+        """Load learned AI fixer knowledge from an exported JSON document (admin only)."""
+        import json
+        from backend.core import ai_fixer
+
+        if not request.user.is_staff:
+            return Response(
+                {'detail': 'Only administrators can import AI knowledge'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+        upload = request.FILES.get('file')
+        source = 'api upload'
+        try:
+            if upload:
+                source = upload.name
+                document = json.loads(upload.read().decode('utf-8'))
+            else:
+                document = request.data
+            result = ai_fixer.import_knowledge(document, source=source)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
+            return Response({'detail': f'Invalid knowledge file: {e}'}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'detail': 'AI knowledge imported', **result})
 
     @action(detail=False, methods=['get'])
     def cleanup_status(self, request):

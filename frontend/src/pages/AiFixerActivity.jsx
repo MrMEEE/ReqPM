@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { Bot, AlertCircle, CheckCircle, Clock, Loader, Activity, Brain, ThumbsUp, ThumbsDown, Wrench } from 'lucide-react';
+import { Bot, AlertCircle, CheckCircle, Clock, Loader, Activity, Brain, ThumbsUp, ThumbsDown, Wrench, Download, Upload } from 'lucide-react';
 import { settingsAPI } from '../lib/api';
 import { useAuth } from '../contexts/AuthContext';
 
@@ -110,6 +110,38 @@ export default function AiFixerActivity() {
       window.setTimeout(() => setMessage(null), 3000);
     } catch (err) {
       setActionError(err.response?.data?.detail || 'Failed to unlearn revision');
+    }
+  };
+
+  const handleExportKnowledge = async () => {
+    setActionError(null);
+    try {
+      const res = await settingsAPI.aiKnowledgeExport();
+      const disposition = res.headers?.['content-disposition'] || '';
+      const filename = disposition.match(/filename="([^"]+)"/)?.[1] || 'reqpm-ai-knowledge.json';
+      const url = window.URL.createObjectURL(res.data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.click();
+      window.URL.revokeObjectURL(url);
+    } catch {
+      setActionError('Failed to export AI knowledge');
+    }
+  };
+
+  const handleImportKnowledge = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setActionError(null);
+    try {
+      const { data } = await settingsAPI.aiKnowledgeImport(file);
+      setMessage(`AI knowledge imported: ${data.created} new, ${data.updated} updated, ${data.skipped} skipped`);
+      await refetchLearningStats();
+      window.setTimeout(() => setMessage(null), 5000);
+    } catch (err) {
+      setActionError(err.response?.data?.detail || 'Failed to import AI knowledge');
     }
   };
 
@@ -231,12 +263,32 @@ export default function AiFixerActivity() {
 
       {!isLearningLoading && aiLearningStats && (
         <div className="bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-700">
-          <div className="flex items-center space-x-2 mb-6">
-            <Brain className="text-cyan-400" size={24} />
-            <h2 className="text-xl font-semibold text-white">AI Learning Insights</h2>
+          <div className="flex items-center justify-between mb-6">
+            <div className="flex items-center space-x-2">
+              <Brain className="text-cyan-400" size={24} />
+              <h2 className="text-xl font-semibold text-white">AI Learning Insights</h2>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={handleExportKnowledge}
+                title="Download taught fixes, rated AI fixes and imported knowledge as JSON"
+                className="flex items-center gap-1 px-3 py-1.5 text-sm rounded bg-gray-700 text-gray-200 hover:bg-gray-600"
+              >
+                <Download size={14} /> Export knowledge
+              </button>
+              {isAdmin && (
+                <label
+                  title="Load a knowledge file exported from another ReqPM instance"
+                  className="flex items-center gap-1 px-3 py-1.5 text-sm rounded bg-cyan-900/50 text-cyan-200 hover:bg-cyan-800/60 cursor-pointer"
+                >
+                  <Upload size={14} /> Import knowledge
+                  <input type="file" accept="application/json,.json" className="hidden" onChange={handleImportKnowledge} />
+                </label>
+              )}
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
             <div className="bg-gray-900/50 rounded-lg p-4">
               <div className="text-gray-400 text-sm mb-1">AI Fixes</div>
               <div className="text-3xl font-bold text-white">{aiLearningStats.totals?.ai_fixes ?? 0}</div>
@@ -248,6 +300,10 @@ export default function AiFixerActivity() {
             <div className="bg-gray-900/50 rounded-lg p-4">
               <div className="text-gray-400 text-sm mb-1">Recent AI Fixes Analyzed</div>
               <div className="text-3xl font-bold text-purple-400">{aiLearningStats.totals?.recent_ai_fixes_considered ?? 0}</div>
+            </div>
+            <div className="bg-gray-900/50 rounded-lg p-4">
+              <div className="text-gray-400 text-sm mb-1">Imported Knowledge</div>
+              <div className="text-3xl font-bold text-amber-300">{aiLearningStats.totals?.imported_knowledge ?? 0}</div>
             </div>
           </div>
 

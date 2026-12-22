@@ -1,5 +1,8 @@
+import io
+import tarfile
 import tempfile
-from contextlib import ExitStack, nullcontext
+import zipfile
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -51,7 +54,11 @@ class BuildDependencyRoutingTests(TestCase):
         ))
         sources = Path(build_dir) / 'sources' / self.package.name
         sources.mkdir(parents=True)
-        (sources / 'demo-1.0.tar.gz').write_bytes(b'source archive placeholder')
+        with tarfile.open(sources / 'demo-1.0.tar.gz', 'w:gz') as archive:
+            data = b'[build-system]\n'
+            member = tarfile.TarInfo('demo-1.0/pyproject.toml')
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
 
         self.builder = Mock()
         self.builder.build_srpm.return_value = BuildResult(success=True, srpm_path='demo.src.rpm')
@@ -79,8 +86,265 @@ class BuildDependencyRoutingTests(TestCase):
         self.stack.enter_context(patch('backend.core.ai_fixer.get_config', return_value={'max_attempts': 3}))
 
     def run_build(self):
+        if self.package.build_status == 'not_built':
+            Package.objects.filter(pk=self.package.pk).update(build_status='pending')
         tasks.build_single_package_task.run(self.package.id)
         self.package.refresh_from_db()
+
+    def test_unqueued_build_does_not_restart_invalidated_package(self):
+        tasks.build_single_package_task.run(self.package.id)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'not_built')
+        self.builder.build_srpm.assert_not_called()
+
+    def test_build_does_not_start_if_invalidated_before_claim(self):
+        self.package.build_status = 'pending'
+        self.package.save(update_fields=['build_status'])
+
+        @contextmanager
+        def invalidate_before_claim(project_id):
+            Package.objects.filter(pk=self.package.pk).update(build_status='not_built')
+            yield
+
+        with patch('backend.apps.packages.version_invalidation.lock_project_builds', invalidate_before_claim):
+            self.run_build()
+        self.assertEqual(self.package.build_status, 'not_built')
+        self.builder.build_srpm.assert_not_called()
+
+    def test_empty_source_is_not_reported_as_fetched(self):
+        source_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / self.package.name
+        (source_dir / 'demo-1.0.tar.gz').write_bytes(b'')
+        self.assertFalse(self.package.source_fetched)
+
+    def test_build_replaces_stale_source_alias_with_verified_source(self):
+        source_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / self.package.name
+        source = source_dir / 'demo_1.0.tar.gz'
+        (source_dir / 'demo-1.0.tar.gz').rename(source)
+        build_dir = Path(settings.REQPM['BUILD_DIR']) / 'package_builds' / str(self.package.pk)
+        build_dir.mkdir(parents=True)
+        alias = build_dir / 'demo-1.0.tar.gz'
+        alias.write_bytes(b'')
+        revision = self.package.spec_revisions.first()
+        revision.content += 'Source0: %{pypi_source demo}\n'
+        revision.save(update_fields=['content'])
+        self.builder.build_srpm.return_value = BuildResult(success=False, error_message='test stop')
+
+        self.run_build()
+
+        self.builder.build_srpm.assert_called_once()
+        self.assertEqual(alias.read_bytes(), source.read_bytes())
+
+    def test_build_refuses_invalid_or_wrong_version_sources(self):
+        source_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / self.package.name
+        source = source_dir / 'demo-1.0.tar.gz'
+        source.rename(source_dir / 'demo-1.0.1.tar.gz')
+        source.write_bytes(b'incomplete')
+        revision = self.package.spec_revisions.first()
+        revision.content += 'Source0: %{pypi_source demo}\n'
+        revision.save(update_fields=['content'])
+        self.builder.fetch_sources.return_value = BuildResult(success=True)
+
+        self.run_build()
+
+        self.assertEqual(self.package.build_status, 'failed')
+        self.assertIn('Expected sources not found', self.package.build_error_message)
+        self.builder.build_srpm.assert_not_called()
+
+    def test_build_stages_the_zip_expected_by_pypi_source_macro(self):
+        source_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / self.package.name
+        (source_dir / 'demo-1.0.tar.gz').unlink()
+        with zipfile.ZipFile(source_dir / 'demo-1.0.zip', 'w') as archive:
+            archive.writestr('demo-1.0/setup.py', 'pass')
+        revision = self.package.spec_revisions.first()
+        revision.content += 'Source0: %{pypi_source demo %{version} zip}\n'
+        revision.save(update_fields=['content'])
+        self.builder.build_srpm.return_value = BuildResult(success=False, error_message='test stop')
+
+        self.run_build()
+
+        self.builder.build_srpm.assert_called_once()
+        self.builder.fetch_sources.assert_not_called()
+        staged = Path(settings.REQPM['BUILD_DIR']) / 'package_builds' / str(self.package.pk) / 'demo-1.0.zip'
+        self.assertTrue(staged.exists())
+
+    def test_build_rejects_wrong_version_for_zip_pypi_source_macro(self):
+        source_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / self.package.name
+        (source_dir / 'demo-1.0.tar.gz').unlink()
+        with zipfile.ZipFile(source_dir / 'demo-2.0.zip', 'w') as archive:
+            archive.writestr('demo-2.0/setup.py', 'pass')
+        revision = self.package.spec_revisions.first()
+        revision.content += 'Source0: %{pypi_source demo %{version} zip}\n'
+        revision.save(update_fields=['content'])
+        self.builder.fetch_sources.return_value = BuildResult(success=True)
+
+        self.run_build()
+
+        self.assertIn('demo-1.0.zip', self.package.build_error_message)
+        self.builder.build_srpm.assert_not_called()
+
+    def test_auto_add_preserves_python_prefix_in_distribution_name(self):
+        self.package.analyzed_errors = [{
+            'category': 'Missing Packages',
+            'items': ['python3dist(python-discovery) >= 1.6.1'],
+        }]
+        self.package.save()
+        dependency = Package.objects.create(
+            project=self.project, name='python-discovery', version='1.6.4',
+            build_status='completed',
+        )
+        self.pypi.return_value.get_package_info.return_value = SimpleNamespace(
+            name='discovery', version='0.0.4', summary='', description='',
+            home_page='', license='',
+        )
+
+        with patch.object(tasks.generate_spec_file_task, 'delay'):
+            tasks.auto_add_missing_dependencies(self.package.id)
+
+        self.assertTrue(PackageDependency.objects.filter(
+            package=self.package, depends_on=dependency,
+        ).exists())
+        self.assertFalse(Package.objects.filter(
+            project=self.project, name='discovery',
+        ).exists())
+        self.pypi.return_value.get_package_info.assert_not_called()
+
+    def test_normalize_prefixed_rpm_name_does_not_strip_distribution_prefix_twice(self):
+        candidates = tasks._normalize_dep_names('python3-python-discovery')
+        self.assertIn('python-discovery', candidates)
+        self.assertNotIn('discovery', candidates)
+
+    def test_normalized_rpm_name_includes_original_distribution_name(self):
+        candidates = tasks._normalize_dep_names('python3-discovery')
+        self.assertIn('python-discovery', candidates)
+        self.assertIn('discovery', candidates)
+        self.assertNotIn('python-gitpython', tasks._normalize_dep_names('python3dist(gitpython)'))
+
+    def test_auto_add_does_not_link_existing_unrelated_distribution(self):
+        self.package.analyzed_errors = [{
+            'category': 'Missing Packages',
+            'items': ['python3dist(python-discovery) >= 1.6.1'],
+        }]
+        self.package.save()
+        dependency = Package.objects.create(
+            project=self.project, name='python-discovery', build_status='completed',
+        )
+        unrelated = Package.objects.create(
+            project=self.project, name='discovery', build_status='failed',
+        )
+
+        tasks.auto_add_missing_dependencies(self.package.id)
+
+        self.assertTrue(PackageDependency.objects.filter(
+            package=self.package, depends_on=dependency,
+        ).exists())
+        self.assertFalse(PackageDependency.objects.filter(
+            package=self.package, depends_on=unrelated,
+        ).exists())
+        unrelated.refresh_from_db()
+        self.assertEqual(unrelated.build_status, 'failed')
+        self.queue.assert_not_called()
+
+    def test_auto_add_looks_up_full_distribution_name(self):
+        self.package.analyzed_errors = [{
+            'category': 'Missing Packages',
+            'items': ['python3dist(python3-example) >= 1.0'],
+        }]
+        self.package.save()
+        self.pypi.return_value.get_package_info.return_value = SimpleNamespace(
+            name='python3-example', version='1.0', summary='', description='',
+            home_page='', license='',
+        )
+
+        with patch.object(tasks.generate_spec_file_task, 'delay'):
+            tasks.auto_add_missing_dependencies(self.package.id)
+
+        self.pypi.return_value.get_package_info.assert_called_once_with('python3-example')
+        self.assertTrue(PackageDependency.objects.filter(
+            package=self.package, depends_on__name='python3-example',
+        ).exists())
+
+    def test_auto_add_does_not_requeue_a_dependency_cycle(self):
+        third = Package.objects.create(
+            project=self.project, name='third', build_status='missing_packages',
+        )
+        self.package.build_status = 'dep_build_pending'
+        self.dependency.build_status = 'dep_build_pending'
+        for package, dependency in (
+            (self.package, self.dependency),
+            (self.dependency, third),
+            (third, self.package),
+        ):
+            package.analyzed_errors = [{
+                'category': 'Missing Packages',
+                'items': [f'python3dist({dependency.name})'],
+            }]
+            package.save()
+            PackageDependency.objects.create(package=package, depends_on=dependency)
+
+        for package in (self.package, self.dependency, third):
+            tasks.auto_add_missing_dependencies(package.id)
+
+        self.queue.assert_not_called()
+        self.assertEqual(
+            list(Package.objects.filter(pk__in=[self.package.pk, self.dependency.pk, third.pk])
+                 .order_by('pk').values_list('build_status', flat=True)),
+            ['dep_build_pending', 'dep_build_pending', 'missing_packages'],
+        )
+
+    def test_auto_add_queues_unbuilt_dependency_once(self):
+        self.package.analyzed_errors = [{
+            'category': 'Missing Packages', 'items': ['python3dist(cython)'],
+        }]
+        self.package.save()
+
+        tasks.auto_add_missing_dependencies(self.package.id)
+        tasks.auto_add_missing_dependencies(self.package.id)
+
+        self.dependency.refresh_from_db()
+        self.assertEqual(self.dependency.build_status, 'pending')
+        self.assertTrue(PackageDependency.objects.filter(
+            package=self.package, depends_on=self.dependency,
+        ).exists())
+        self.queue.assert_called_once_with(self.dependency.id)
+
+    def test_auto_add_retries_failed_dependency_only_when_first_linked(self):
+        self.package.analyzed_errors = [{
+            'category': 'Missing Packages', 'items': ['python3dist(cython)'],
+        }]
+        self.package.save()
+        self.dependency.build_status = 'failed'
+        self.dependency.save()
+
+        tasks.auto_add_missing_dependencies(self.package.id)
+        self.dependency.refresh_from_db()
+        self.assertEqual(self.dependency.build_status, 'pending')
+        self.queue.assert_called_once_with(self.dependency.id)
+        self.dependency.build_status = 'failed'
+        self.dependency.save()
+        tasks.auto_add_missing_dependencies(self.package.id)
+        self.dependency.refresh_from_db()
+        self.assertEqual(self.dependency.build_status, 'failed')
+        self.queue.assert_called_once_with(self.dependency.id)
+
+    def test_pypi_alias_does_not_requeue_already_blocked_dependency(self):
+        self.package.analyzed_errors = [{
+            'category': 'Missing Packages', 'items': ['python3dist(cython-alias)'],
+        }]
+        self.package.save()
+        self.dependency.build_status = 'dep_build_pending'
+        self.dependency.save()
+        self.pypi.return_value.get_package_info.return_value = SimpleNamespace(
+            name='cython', version='3.0.12',
+        )
+
+        tasks.auto_add_missing_dependencies(self.package.id)
+
+        self.dependency.refresh_from_db()
+        self.assertEqual(self.dependency.build_status, 'dep_build_pending')
+        self.assertTrue(PackageDependency.objects.filter(
+            package=self.package, depends_on=self.dependency,
+        ).exists())
+        self.queue.assert_not_called()
 
     def test_resolver_selects_shared_compatible_release_and_queues_rebuild(self):
         self.dependency.is_direct_dependency = False
@@ -328,6 +592,19 @@ class BuildDependencyRoutingTests(TestCase):
         self.fixer_round.assert_not_called()
         self.builder.build_rpm.assert_called_once()
 
+    def test_build_uses_epel_mock_target_when_enabled(self):
+        self.project.enable_epel = True
+        self.project.build_repositories = 'vendor|https://example.com/repo|https://example.com/key'
+        self.project.save(update_fields=['enable_epel', 'build_repositories'])
+        self.builder.build_rpm.return_value = BuildResult(
+            success=False, root_log_output=self.missing_log, error_message='builddep failed',
+        )
+        self.run_build()
+        self.assertEqual(self.builder.build_rpm.call_args.kwargs['target'], 'rhel+epel-9-x86_64')
+        self.assertEqual(
+            self.builder.build_rpm.call_args.kwargs['external_repositories'], self.project.build_repositories,
+        )
+
     def test_missing_dependency_in_build_log_bypasses_all_rpm_fixers(self):
         self.builder.build_rpm.return_value = BuildResult(
             success=False, log_output=self.missing_log, error_message='builddep failed',
@@ -574,6 +851,37 @@ class BuildDependencyRoutingTests(TestCase):
                     f'python3dist(cython) {operator} 3.0.12', version,
                 ), expected)
 
+    def test_rpm_exclusion_with_additional_lower_bound(self):
+        item = (
+            '((python3dist(requests-toolbelt) < 0.9 or python3dist(requests-toolbelt) > 0.9)'
+            ' with python3dist(requests-toolbelt) >= 0.8)'
+        )
+        for version, expected in [('0.7', False), ('0.8', True), ('0.9', False), ('1.0.0', True)]:
+            with self.subTest(version=version):
+                self.assertEqual(tasks._satisfies_dep_version_constraint(item, version), expected)
+
+    def test_transitive_versioned_python_dependency_is_detected(self):
+        from backend.core.error_analyzer import BuildErrorAnalyzer
+
+        log = '- nothing provides python3.12dist(msal) >= 1.30 needed by python3-azure-identity'
+        errors = BuildErrorAnalyzer().analyze(log)
+        items = [item for error in errors for item in error.items]
+        self.assertIn('python3.12dist(msal) >= 1.30', items)
+        self.assertIn('msal', tasks._normalize_dep_names(items[0]))
+
+    def test_no_runtime_autofixes_preserve_requested_extras(self):
+        SpecFileRevision.objects.create(
+            package=self.package,
+            content='%generate_buildrequires\n%pyproject_buildrequires -x feature\n',
+            commit_message='Requested extra',
+        )
+        log = '%generate_buildrequires\nThe build backend cannot provide build metadata'
+        self.assertFalse(tasks._detect_and_fix_pyproject_buildrequires_no_runtime(self.package.pk, log))
+        self.assertFalse(tasks._detect_and_fix_extras_in_buildrequires(
+            self.package.pk, 'nothing provides requested python3dist(dep[feature])',
+        ))
+        self.assertNotIn('-R', self.package.spec_revisions.latest('created_at').content)
+
     def known_version_blocker(self):
         self.dependency.version = '3.1.3'
         self.dependency.build_status = 'completed'
@@ -654,14 +962,18 @@ class BuildDependencyRoutingTests(TestCase):
             name='hatch-vcs', version='0.5.0', summary='', description='',
             home_page='', license='MIT',
         )
-        with patch.object(tasks.generate_spec_file_task, 'delay') as generate, \
+        with patch.object(tasks.prepare_discovered_dependency_task, 'delay') as prepare, \
                 patch.object(tasks.refresh_missing_packages_state_task, 'delay'):
             tasks.refresh_missing_packages_state_task(self.project.id)
 
         backend = Package.objects.get(project=self.project, name='hatch-vcs')
         self.assertFalse(backend.is_direct_dependency)
         self.assertEqual(backend.package_type, 'dependency')
-        generate.assert_called_once_with(backend.id, force=False, auto_build=True)
+        prepare.assert_called_once_with(backend.id)
+        self.assertEqual(
+            PackageDependency.objects.get(package=self.package, depends_on=backend).version_constraint,
+            'hatch-vcs>=0.5',
+        )
         self.assertEqual(PackageDependency.objects.filter(depends_on=backend).count(), 2)
         self.package.refresh_from_db()
         self.assertEqual(self.package.build_status, 'dep_build_pending')

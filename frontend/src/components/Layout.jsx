@@ -1,6 +1,6 @@
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { Home, Package, Boxes, Archive, LogOut, List, Settings, Bot } from 'lucide-react';
+import { Home, Package, Boxes, Archive, LogOut, List, Settings, Bot, Rocket } from 'lucide-react';
 
 export default function Layout({ children }) {
   const { user, logout } = useAuth();
@@ -37,6 +37,9 @@ export default function Layout({ children }) {
             </NavLink>
             <NavLink to="/repositories" icon={<Archive size={20} />}>
               Repositories
+            </NavLink>
+            <NavLink to="/releases" icon={<Rocket size={20} />}>
+              Releases
             </NavLink>
             <NavLink to="/tasks" icon={<List size={20} />}>
               Tasks

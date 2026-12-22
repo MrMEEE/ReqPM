@@ -2,13 +2,14 @@
 ViewSets for Projects app
 """
 import logging
-from rest_framework import viewsets, status, filters
+import subprocess
+from rest_framework import viewsets, status, filters, serializers
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from django_filters.rest_framework import DjangoFilterBackend
 from django.shortcuts import get_object_or_404
-from django.db import models
+from django.db import models, transaction
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,19 @@ from backend.apps.projects.tasks import (
 from backend.apps.packages.tasks import (
     generate_all_spec_files_task, check_package_updates_task
 )
+
+
+class ApplyDependencyCycleFixSerializer(serializers.Serializer):
+    package_id = serializers.IntegerField(min_value=1)
+    revision_id = serializers.IntegerField(min_value=1)
+    fix_id = serializers.CharField(max_length=100)
+
+
+class DependencyCleanupSerializer(serializers.Serializer):
+    package_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1), allow_empty=False,
+    )
+    decision = serializers.ChoiceField(choices=('keep', 'remove'))
 
 
 class ProjectViewSet(viewsets.ModelViewSet):
@@ -175,7 +189,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
         project = self.get_object()
         
         # Get all packages with failed builds
-        failed_packages = project.packages.filter(build_status='failed')
+        failed_packages = project.packages.exclude_releases().filter(build_status='failed')
         
         if not failed_packages.exists():
             return Response({
@@ -337,7 +351,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
         
         # Optimize query with annotations, deferred fields, and efficient prefetches
         # Defer large text fields that aren't needed in list view
-        base_queryset = Package.objects.filter(project=project).select_related('project').defer(
+        base_queryset = Package.objects.filter(project=project).exclude_releases().select_related('project').defer(
             'build_log'  # Don't load build logs in list view - can be 100s of KB per package
         ).annotate(
             dependency_count=Count('dependencies', distinct=True),
@@ -354,7 +368,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
                 'id', 'package_id', 'depends_on_id', 'depends_on__name', 'depends_on__build_status'
             )),
             Prefetch('dependents', queryset=PackageDependency.objects.select_related('package').only(
-                'id', 'package_id', 'depends_on_id', 'package__name'
+                'id', 'package_id', 'depends_on_id', 'version_constraint', 'package__name'
             )),
             Prefetch('extras', queryset=PackageExtra.objects.only('id', 'package_id', 'name', 'enabled'))
         ).order_by('name')
@@ -378,6 +392,170 @@ class ProjectViewSet(viewsets.ModelViewSet):
             'direct_count': len(direct_serializer.data),
             'transitive_count': len(transitive_serializer.data),
         })
+
+    @action(detail=True, methods=['get'], url_path='dependency-cycles')
+    def dependency_cycles(self, request, pk=None):
+        from backend.apps.projects.dependency_cycles import project_dependency_cycles
+
+        return Response({'cycles': project_dependency_cycles(self.get_object())})
+
+    @action(detail=True, methods=['get', 'post'], url_path='unused-dependencies')
+    def unused_dependencies(self, request, pk=None):
+        project = self.get_object()
+        if request.method == 'POST':
+            from backend.apps.projects.tasks import scan_unused_dependencies_task
+            scan_unused_dependencies_task.delay(project.pk)
+            return Response({'detail': 'Unused dependency scan queued.'}, status=status.HTTP_202_ACCEPTED)
+        candidates = project.packages.filter(cleanup_candidate=True).order_by('name')
+        return Response({'packages': list(candidates.values('id', 'name', 'version', 'build_status'))})
+
+    @action(detail=True, methods=['post'], url_path='refresh-distribution-availability')
+    def refresh_distribution_availability(self, request, pk=None):
+        from backend.apps.projects.tasks import refresh_distribution_availability_task
+        project = self.get_object()
+        refresh_distribution_availability_task.delay(project.pk, force=True)
+        return Response({'detail': 'Distribution availability refresh queued.'}, status=status.HTTP_202_ACCEPTED)
+
+    @action(detail=True, methods=['post'], url_path='review-unused-dependencies')
+    def review_unused_dependencies(self, request, pk=None):
+        from backend.apps.builds.models import BuildQueue
+        from backend.apps.packages.artifact_cleanup import (
+            reset_package_build_state, wipe_package_build_artifacts_for_rebuild,
+        )
+        from backend.apps.packages.models import Package, PackageDependency
+        from backend.apps.packages.version_invalidation import lock_project_builds
+        from backend.apps.projects.cleanup_review import unused_dependency_ids
+        from backend.apps.projects.tasks import scan_unused_dependencies_task
+
+        serializer = DependencyCleanupSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        project = self.get_object()
+        ids = set(serializer.validated_data['package_ids'])
+        decision = serializer.validated_data['decision']
+        cleanup_error = None
+        cleaned = []
+        with lock_project_builds(project.pk):
+            project.refresh_from_db()
+            if project.status in ('cloning', 'analyzing'):
+                return Response({'detail': 'Wait for project analysis to finish.'}, status=409)
+            candidates = unused_dependency_ids(project)
+            if not ids.issubset(candidates):
+                return Response({'detail': 'The dependency graph changed; rescan before reviewing.'}, status=409)
+            packages = list(Package.objects.select_for_update().filter(project=project, pk__in=ids))
+            if decision == 'keep':
+                Package.objects.filter(pk__in=ids).update(cleanup_keep=True, cleanup_candidate=False)
+                remaining = unused_dependency_ids(project)
+                Package.objects.filter(project=project, cleanup_candidate=True).exclude(
+                    pk__in=remaining,
+                ).update(cleanup_candidate=False)
+            else:
+                busy = list(Package.objects.filter(
+                    project=project,
+                    build_status__in=('building', 'fixing', 'pending', 'waiting_for_deps', 'dep_build_pending'),
+                ).values_list('name', flat=True))
+                busy.extend(BuildQueue.objects.filter(
+                    package__project=project, status__in=('queued', 'building', 'blocked'),
+                ).values_list('package__name', flat=True))
+                if busy:
+                    return Response({'detail': 'Wait for active or queued builds: ' + ', '.join(sorted(set(busy)))}, status=409)
+                if PackageDependency.objects.filter(depends_on_id__in=ids).exclude(package_id__in=ids).exists():
+                    return Response({'detail': 'Other packages still refer to these dependencies; remove them together or keep them.'}, status=409)
+                for package in packages:
+                    try:
+                        wipe_package_build_artifacts_for_rebuild(package, reason='unused-dependency-removal', strict=True)
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        cleanup_error = f'{package.name}: {exc}'
+                        reset_package_build_state(package)
+                        break
+                    cleaned.append(package)
+                if cleanup_error:
+                    for package in cleaned:
+                        reset_package_build_state(package)
+                else:
+                    Package.objects.filter(pk__in=ids).delete()
+            transaction.on_commit(lambda: scan_unused_dependencies_task.delay(project.pk))
+        if cleanup_error:
+            logger.error('Unused dependency cleanup failed: %s', cleanup_error)
+            return Response({'detail': f'Packages were not removed: {cleanup_error}'}, status=500)
+        return Response({'detail': f'{len(ids)} package(s) {"kept" if decision == "keep" else "removed"}.'})
+
+    @action(detail=True, methods=['post'], url_path='apply-dependency-cycle-fix')
+    def apply_dependency_cycle_fix(self, request, pk=None):
+        from backend.apps.packages.artifact_cleanup import (
+            reset_package_build_state, wipe_package_build_artifacts_for_rebuild,
+        )
+        from backend.apps.packages.models import Package, PackageDependency, SpecFileRevision
+        from backend.apps.packages.tasks import (
+            build_single_package_task, log_package, mark_dependents_waiting_for_rebuild,
+            send_package_update,
+        )
+        from backend.apps.projects.dependency_cycles import (
+            SBOM_FLIT_FIX, _patched_spec, project_dependency_cycles,
+        )
+
+        project = self.get_object()
+        serializer = ApplyDependencyCycleFixSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        with transaction.atomic():
+            package = get_object_or_404(
+                Package.objects.select_for_update().exclude_releases(),
+                project=project, pk=data['package_id'],
+            )
+            if package.build_status in {'building', 'fixing', 'pending'}:
+                return Response(
+                    {'detail': 'The package is already building or queued.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            suggestions = (
+                suggestion
+                for cycle in project_dependency_cycles(project)
+                for suggestion in cycle['suggestions']
+            )
+            suggestion = next((
+                item for item in suggestions
+                if item['package_id'] == package.pk and item['revision_id'] == data['revision_id']
+                and item['id'] == data['fix_id']
+            ), None)
+            if not suggestion or suggestion['id'] != SBOM_FLIT_FIX:
+                return Response(
+                    {'detail': 'The cycle or suggestion has changed. Refresh and review it again.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            revision = package.spec_revisions.get(pk=suggestion['revision_id'])
+            new_spec = _patched_spec(revision.content)
+            if not new_spec:
+                return Response({'detail': 'The spec cannot be patched.'}, status=status.HTTP_409_CONFLICT)
+            new_revision = SpecFileRevision.objects.create(
+                package=package, content=new_spec,
+                commit_message='Bootstrap python-sbom-backend with Flit to break dependency cycle',
+                created_by=request.user,
+            )
+            PackageDependency.objects.filter(
+                package=package, depends_on_id=suggestion['dependency_id'], dependency_type='build',
+            ).delete()
+            flit_relation, created = PackageDependency.objects.get_or_create(
+                package=package, depends_on_id=suggestion['flit_package_id'],
+                defaults={'dependency_type': 'build'},
+            )
+            if not created and flit_relation.dependency_type == 'runtime':
+                flit_relation.dependency_type = 'both'
+                flit_relation.save(update_fields=['dependency_type'])
+
+            cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='dependency-cycle-fix')
+            reset_package_build_state(package)
+            mark_dependents_waiting_for_rebuild(package.pk, reason='dependency cycle fix rebuild')
+            package.build_status = 'pending'
+            package.save(update_fields=['build_status'])
+            log_package(package.pk, 'info', 'Applied dependency cycle fix: build with Flit')
+            send_package_update(package.pk)
+            transaction.on_commit(lambda: build_single_package_task.delay(package.pk))
+        return Response({
+            'detail': 'Cycle fix applied and rebuild queued.',
+            'package_id': package.pk,
+            'revision_id': new_revision.pk,
+            'cleanup': cleanup,
+        })
     
     @action(detail=True, methods=['post'], url_path='fetch-all-sources')
     def fetch_all_sources(self, request, pk=None):
@@ -397,7 +575,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
         packages_with_specs = Package.objects.filter(
             project=project,
             id__in=SpecFileRevision.objects.values('package_id').distinct()
-        )
+        ).exclude_releases()
 
         packages_to_fetch = [
             package for package in packages_with_specs
@@ -410,7 +588,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
 
         package_ids = [package.id for package in packages_to_fetch]
         missing_spec_count = (
-            Package.objects.filter(project=project)
+            Package.objects.filter(project=project).exclude_releases()
             .exclude(id__in=SpecFileRevision.objects.values('package_id'))
             .count()
         )
@@ -474,13 +652,15 @@ class ProjectViewSet(viewsets.ModelViewSet):
         from backend.apps.packages.tasks import build_single_package_task, send_package_update
         from backend.apps.packages.models import SpecFileRevision
         from backend.apps.projects.tasks import log_project
+        from backend.apps.packages.distribution_conversion import dependency_satisfied
+        from backend.apps.packages.version_invalidation import lock_project_builds
 
         project = self.get_object()
         
         # Check if we should include transitive dependencies (default: true)
         include_transitive = request.query_params.get('include_transitive', 'true').lower() in ('true', '1', 'yes')
 
-        packages_with_specs = project.packages.filter(
+        packages_with_specs = project.packages.exclude_releases().filter(
             id__in=SpecFileRevision.objects.values('package_id').distinct()
         ).prefetch_related('dependencies__depends_on')
 
@@ -507,29 +687,33 @@ class ProjectViewSet(viewsets.ModelViewSet):
         all_names = []
 
         for package in packages:
-            unbuilt_deps = [
-                dep.depends_on.name
-                for dep in package.dependencies.all()
-                if dep.depends_on and dep.depends_on.build_status not in ('completed', 'not_required')
-            ]
-
-            package.archive_build_logs()
-            package.build_error_message = ''
+            with lock_project_builds(project.id):
+                package.refresh_from_db()
+                if package.distribution_selection or package.build_status not in rebuild_statuses or not package.source_fetched:
+                    continue
+                unbuilt_deps = [
+                    dep.depends_on.name
+                    for dep in package.dependencies.select_related('depends_on__project')
+                    if dep.depends_on and not dependency_satisfied(dep.depends_on)
+                ]
+                package.archive_build_logs()
+                package.build_error_message = ''
+                package.build_status = 'waiting_for_deps' if unbuilt_deps else 'pending'
+                package.save(update_fields=[
+                    'build_status', 'build_error_message', 'build_log', 'build_root_log', 'build_state_log',
+                    'last_build_log', 'last_build_root_log', 'last_build_state_log',
+                ])
             all_names.append(package.name)
-
+            send_package_update(package.id)
             if unbuilt_deps:
-                package.build_status = 'waiting_for_deps'
-                package.save()
-                send_package_update(package.id)
                 waiting_count += 1
             else:
-                package.build_status = 'pending'
-                package.save()
-                send_package_update(package.id)
                 build_single_package_task.delay(package.id)
                 dispatched_count += 1
 
         count = dispatched_count + waiting_count
+        if not count:
+            return Response({'detail': 'No packages are still eligible for rebuilding.'}, status=status.HTTP_409_CONFLICT)
         deps_msg = " (including transitive dependencies)" if include_transitive else ""
         log_project(project.id, 'info',
                     f"Build all{deps_msg}: {dispatched_count} dispatched immediately, {waiting_count} waiting for deps")

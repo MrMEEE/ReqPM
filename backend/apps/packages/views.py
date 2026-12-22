@@ -6,10 +6,11 @@ import os
 from django.db.models import Q
 from django.http import FileResponse, Http404
 from django.utils import timezone
-from rest_framework import viewsets, status, filters
+from rest_framework import viewsets, status, filters, serializers
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.exceptions import APIException
 from django_filters.rest_framework import DjangoFilterBackend
 
 from backend.apps.packages.models import (
@@ -34,6 +35,30 @@ from backend.apps.packages.artifact_cleanup import (
 
 
 logger = logging.getLogger(__name__)
+
+
+class VersionChangeConflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_code = 'version_change_conflict'
+
+
+class VersionInvalidationError(APIException):
+    status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+    default_code = 'version_invalidation_failed'
+
+
+class DistributionConversionSerializer(serializers.Serializer):
+    mode = serializers.ChoiceField(choices=('distribution', 'local'))
+    provider = serializers.DictField(required=False, allow_null=True)
+    force = serializers.BooleanField(default=False)
+    confirm = serializers.BooleanField()
+
+    def validate(self, attrs):
+        if not attrs['confirm']:
+            raise serializers.ValidationError('Confirmation is required.')
+        if attrs['mode'] == 'distribution' and not attrs.get('provider'):
+            raise serializers.ValidationError('Select a distribution provider.')
+        return attrs
 
 
 class PackageViewSet(viewsets.ModelViewSet):
@@ -65,11 +90,14 @@ class PackageViewSet(viewsets.ModelViewSet):
         """Get packages for projects accessible by user"""
         user = self.request.user
         
+        queryset = Package.objects.select_related('project')
+        if self.action in ('list', 'retrieve'):
+            queryset = queryset.prefetch_related('dependents', 'extras')
         if user.is_staff:
-            return Package.objects.all()
-        
+            return queryset
+
         # Users see packages from their projects
-        return Package.objects.filter(
+        return queryset.filter(
             Q(project__owner=user) | Q(project__collaborators__user=user)
         ).distinct()
     
@@ -88,12 +116,9 @@ class PackageViewSet(viewsets.ModelViewSet):
         """Run cleanup/reset pipeline when package version is changed via generic update APIs."""
         package = serializer.instance
         old_version = package.version
-        serializer.save()
-
         new_version = serializer.validated_data.get('version')
         if new_version and new_version != old_version:
-            cleanup = wipe_package_artifacts_for_rebuild(package, reason='generic-version-change')
-            reset_package_build_state(package)
+            cleanup, _ = self._change_version(package, new_version, serializer=serializer)
 
             from backend.apps.projects.tasks import resolve_dependencies_task
 
@@ -107,6 +132,106 @@ class PackageViewSet(viewsets.ModelViewSet):
                 new_version,
                 cleanup,
             )
+        else:
+            serializer.save()
+
+    def _change_version(self, package, new_version, serializer=None):
+        from backend.apps.builds.models import BuildQueue
+        from backend.apps.packages.tasks import log_package, send_package_update
+        from backend.apps.packages.version_invalidation import (
+            dependent_packages, invalidate_built_dependents, lock_project_builds,
+        )
+
+        if package.git_requirement:
+            raise VersionChangeConflict('Git package versions come from their source commit; fetch or rebuild to refresh.')
+        if package.distribution_selection:
+            raise VersionChangeConflict('Convert this package to a local build before changing its version.')
+        invalidated = []
+        errors = []
+        cleanup = None
+        with lock_project_builds(package.project_id):
+            current = Package.objects.select_for_update().get(pk=package.pk)
+            if current.distribution_selection:
+                raise VersionChangeConflict('Convert this package to a local build before changing its version.')
+            if current.version == new_version:
+                if serializer is not None:
+                    serializer.instance = current
+                    serializer.save()
+                package.refresh_from_db()
+                return cleanup, invalidated
+
+            dependents = dependent_packages(current)
+            busy = [
+                item.name for item in [current, *dependents]
+                if item.build_status in ('building', 'fixing', 'pending')
+            ]
+            busy.extend(BuildQueue.objects.filter(
+                package_id__in=[current.pk, *(item.pk for item in dependents)],
+                status__in=('pending', 'queued', 'building', 'blocked'),
+            ).values_list('package__name', flat=True))
+            busy = list(dict.fromkeys(busy))
+            if busy:
+                raise VersionChangeConflict(
+                    'Cannot change version while affected builds are active or queued: '
+                    + ', '.join(busy)
+                )
+            invalidated, errors = invalidate_built_dependents(current, dependents)
+            if not errors:
+                cleanup = wipe_package_artifacts_for_rebuild(current, reason='change-version')
+                if serializer is None:
+                    current.version = new_version
+                    current.save(update_fields=['version'])
+                else:
+                    serializer.instance = current
+                    serializer.save()
+                reset_package_build_state(current)
+                package.refresh_from_db()
+
+        for package_id in invalidated:
+            reason = 'attempted version change' if errors else 'version change'
+            log_package(package_id, 'warning', f'Build invalidated by {reason} of {package.name}')
+            send_package_update(package_id)
+        if errors:
+            logger.error('Failed to invalidate dependents of %s: %s', package.pk, errors)
+            raise VersionInvalidationError(
+                'Version was not changed because dependent artifacts could not be removed: '
+                + '; '.join(errors)
+            )
+        return cleanup, invalidated
+
+    @action(detail=True, methods=['post'], url_path='convert-distribution')
+    def convert_distribution(self, request, pk=None):
+        from backend.apps.packages.distribution_conversion import (
+            DistributionConversionError, convert_distribution,
+        )
+        from backend.apps.packages.tasks import log_package, send_package_update, trigger_waiting_builds
+
+        package = self.get_object()
+        serializer = DistributionConversionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            package, changed, errors = convert_distribution(
+                package.pk,
+                provider=data.get('provider') if data['mode'] == 'distribution' else None,
+                force=data['force'], user=request.user,
+            )
+        except DistributionConversionError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
+        for package_id in changed:
+            log_package(package_id, 'info', f'Build state changed by distribution conversion of {package.name}')
+            send_package_update(package_id)
+        if errors:
+            logger.error('Distribution conversion of %s failed: %s', package.pk, errors)
+            return Response(
+                {'detail': 'Conversion failed while removing build artifacts: ' + '; '.join(errors)},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        if package.distribution_selection:
+            trigger_waiting_builds(package.pk)
+        elif not package.spec_revisions.exists():
+            generate_spec_file_task.delay(package.pk)
+        return Response({'detail': 'Package source changed.', 'invalidated_packages': changed})
     
     @action(detail=True, methods=['post'])
     def generate_spec(self, request, pk=None):
@@ -117,6 +242,8 @@ class PackageViewSet(viewsets.ModelViewSet):
         Body: {"force": true}  # Optional, to regenerate existing spec
         """
         package = self.get_object()
+        if package.distribution_selection:
+            return Response({'detail': 'Convert this package to a local build first.'}, status=status.HTTP_409_CONFLICT)
         force = request.data.get('force', False)
         
         # Trigger spec generation
@@ -154,6 +281,8 @@ class PackageViewSet(viewsets.ModelViewSet):
         from backend.apps.packages.tasks import fetch_package_source_task
         
         package = self.get_object()
+        if package.distribution_selection:
+            return Response({'detail': 'Convert this package to a local build first.'}, status=status.HTTP_409_CONFLICT)
         
         # Trigger source fetching
         fetch_package_source_task.delay(package.id)
@@ -178,6 +307,37 @@ class PackageViewSet(viewsets.ModelViewSet):
         return Response({
             'depends_on': PackageDependencySerializer(depends_on, many=True).data,
             'required_by': PackageDependentSerializer(required_by, many=True).data,
+        })
+
+    @action(detail=True, methods=['post'])
+    def recalculate_dependencies(self, request, pk=None):
+        """Refresh runtime links and clear build links for rediscovery on the next build."""
+        from backend.apps.packages.dependency_resolution import (
+            DependencyRecalculationConflict, DependencyRecalculationError,
+            recalculate_dependencies,
+        )
+        from backend.apps.packages.tasks import log_package, send_package_update, prepare_discovered_dependency_task
+
+        package = self.get_object()
+        if package.build_status in ('building', 'fixing', 'pending'):
+            return Response(
+                {'detail': 'Cannot recalculate dependencies while a build is active or pending.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        try:
+            created_ids = recalculate_dependencies(package)
+        except DependencyRecalculationError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+        except DependencyRecalculationConflict as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
+
+        for dependency_id in created_ids:
+            prepare_discovered_dependency_task.delay(dependency_id, auto_build=False)
+        log_package(package.id, 'info',
+                    'Recalculated runtime dependencies; build dependencies will be rediscovered on the next build')
+        send_package_update(package.id)
+        return Response({
+            'detail': 'Runtime dependencies recalculated. Build dependencies will be rediscovered on the next build.',
         })
     
     @action(detail=True, methods=['get'])
@@ -453,40 +613,40 @@ class PackageViewSet(viewsets.ModelViewSet):
         POST /api/packages/{id}/build_package/
         """
         from backend.apps.packages.tasks import build_single_package_task
+        from backend.apps.packages.distribution_conversion import dependency_satisfied
+        from backend.apps.packages.version_invalidation import lock_project_builds
         
         package = self.get_object()
-        
-        # Validate package has spec file
-        if not package.spec_revisions.exists():
-            return Response(
-                {'detail': 'Package must have a spec file before building'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # Validate package has source
-        if not package.source_fetched:
-            return Response(
-                {'detail': 'Package source must be fetched before building'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # Check dependencies are built
-        unbuilt_deps = []
-        for dep in package.dependencies.all():
-            dep_package = dep.depends_on
-            if dep_package and dep_package.build_status not in ['completed', 'not_required']:
-                unbuilt_deps.append(dep_package.name)
-        
-        if unbuilt_deps:
-            # Set to waiting_for_deps instead of rejecting
+        with lock_project_builds(package.project_id):
+            package.refresh_from_db()
+            if package.distribution_selection:
+                return Response({'detail': 'Convert this package to a local build first.'}, status=status.HTTP_409_CONFLICT)
+            if package.build_status in ('building', 'fixing', 'pending'):
+                return Response({'detail': 'A build or fix is already active or queued.'}, status=status.HTTP_409_CONFLICT)
+            if not package.spec_revisions.exists():
+                return Response(
+                    {'detail': 'Package must have a spec file before building'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            if not package.source_fetched:
+                return Response(
+                    {'detail': 'Package source must be fetched before building'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            unbuilt_deps = [
+                dep.depends_on.name for dep in package.dependencies.select_related('depends_on__project')
+                if dep.depends_on and not dependency_satisfied(dep.depends_on)
+            ]
             package.archive_build_logs()
-            package.build_status = 'waiting_for_deps'
+            package.build_status = 'waiting_for_deps' if unbuilt_deps else 'pending'
             package.build_error_message = ''
-            package.build_log = ''
-            package.save()
-            
-            from backend.apps.packages.tasks import send_package_update
-            send_package_update(package.id)
+            package.save(update_fields=[
+                'build_status', 'build_error_message', 'build_log', 'build_root_log', 'build_state_log',
+                'last_build_log', 'last_build_root_log', 'last_build_state_log',
+            ])
+        from backend.apps.packages.tasks import send_package_update
+        send_package_update(package.id)
+        if unbuilt_deps:
             
             return Response({
                 'detail': f'Package queued, waiting for dependencies: {", ".join(unbuilt_deps)}',
@@ -494,17 +654,6 @@ class PackageViewSet(viewsets.ModelViewSet):
                 'status': 'waiting_for_deps',
                 'unbuilt_dependencies': unbuilt_deps
             })
-        
-        # All deps ready, trigger build immediately
-        # Set status to pending before dispatching task
-        package.archive_build_logs()
-        package.build_status = 'pending'
-        package.build_error_message = ''
-        package.build_log = ''
-        package.save()
-        
-        from backend.apps.packages.tasks import send_package_update
-        send_package_update(package.id)
         
         build_single_package_task.delay(package.id)
         
@@ -524,57 +673,50 @@ class PackageViewSet(viewsets.ModelViewSet):
         For waiting/pending builds: sets status to not_built
         For actively building builds: attempts to revoke the Celery task and marks as failed
         """
+        from backend.apps.packages.version_invalidation import lock_project_builds
         package = self.get_object()
-        
-        if package.build_status not in ['waiting_for_deps', 'dep_build_pending', 'missing_packages', 'pending', 'building', 'fixing']:
-            return Response(
-                {'detail': f'Cannot cancel build in state: {package.build_status}'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # For actively building packages, try to terminate the Celery task
-        if package.build_status == 'building':
-            from celery import current_app
-            from django.utils import timezone
-            
-            # Revoke all running tasks for this package
-            # Note: This requires the worker to have been started with --pool=solo or --pool=threads
-            # and may not immediately stop the build process, but will prevent retry
-            inspect = current_app.control.inspect()
-            active_tasks = inspect.active()
-            
-            if active_tasks:
-                for worker, tasks in active_tasks.items():
-                    for task in tasks:
-                        # Check if this task is building our package
-                        if task.get('name') == 'backend.apps.packages.tasks.build_single_package_task':
-                            args = task.get('args', [])
-                            if args and len(args) > 0 and args[0] == package.id:
-                                # Revoke the task
-                                current_app.control.revoke(task['id'], terminate=True, signal='SIGKILL')
+        with lock_project_builds(package.project_id):
+            package.refresh_from_db()
+            if package.build_status not in ['waiting_for_deps', 'dep_build_pending', 'missing_packages', 'pending', 'building', 'fixing']:
+                return Response(
+                    {'detail': f'Cannot cancel build in state: {package.build_status}'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            if package.build_status == 'building':
+                from celery import current_app
+                from django.utils import timezone
 
-            # A SIGKILLed task never reaches its ``finally`` block, so free its slot here.
-            from backend.apps.builds.concurrency import limiter
-            limiter.force_release(f"build_package_{package.id}")
+                inspect = current_app.control.inspect()
+                active_tasks = inspect.active()
+                if active_tasks:
+                    for tasks in active_tasks.values():
+                        for task in tasks:
+                            if task.get('name') == 'backend.apps.packages.tasks.build_single_package_task':
+                                args = task.get('args', [])
+                                if args and args[0] == package.id:
+                                    current_app.control.revoke(task['id'], terminate=True, signal='SIGKILL')
 
-            package.build_status = 'failed'
-            package.build_completed_at = timezone.now()
-            package.build_error_message = 'Build cancelled by user'
-            if not package.build_log:
-                package.build_log = 'Build cancelled by user'
+                from backend.apps.builds.concurrency import limiter
+                limiter.force_release(f"build_package_{package.id}")
+                package.build_status = 'failed'
+                package.build_completed_at = timezone.now()
+                package.build_error_message = 'Build cancelled by user'
+                if not package.build_log:
+                    package.build_log = 'Build cancelled by user'
+                else:
+                    package.build_log += '\n\n=== Build cancelled by user ==='
             else:
-                package.build_log += '\n\n=== Build cancelled by user ==='
-        else:
-            # For waiting/pending builds, just reset to not_built
-            package.archive_build_logs()
-            package.build_status = 'not_built'
-            package.build_started_at = None
-            package.build_completed_at = None
-            package.build_error_message = ''
-            package.build_log = ''
-        
-        package.autofix_context = {}
-        package.save()
+                package.archive_build_logs()
+                package.build_status = 'not_built'
+                package.build_started_at = None
+                package.build_completed_at = None
+                package.build_error_message = ''
+            package.autofix_context = {}
+            package.save(update_fields=[
+                'build_status', 'build_started_at', 'build_completed_at', 'build_error_message',
+                'build_log', 'build_root_log', 'build_state_log',
+                'last_build_log', 'last_build_root_log', 'last_build_state_log', 'autofix_context',
+            ])
         
         from backend.apps.packages.tasks import send_package_update
         send_package_update(package.id)
@@ -593,34 +735,35 @@ class PackageViewSet(viewsets.ModelViewSet):
         POST /api/packages/{id}/rebuild_package/
         """
         from backend.apps.packages.tasks import build_single_package_task, mark_dependents_waiting_for_rebuild
+        from backend.apps.packages.version_invalidation import lock_project_builds
         
         package = self.get_object()
-        
-        # Validate package has spec file
-        if not package.spec_revisions.exists():
-            return Response(
-                {'detail': 'Package must have a spec file before building'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # Validate package has source
-        if not package.source_fetched:
-            return Response(
-                {'detail': 'Package source must be fetched before building'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='manual-rebuild')
-        reset_package_build_state(package)
-        moved_waiting = mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
-
-        # Trigger build (no dependency check for rebuild)
-        # Set status to pending before dispatching task
-        package.archive_build_logs()
-        package.build_status = 'pending'
-        package.build_error_message = ''
-        package.build_log = ''
-        package.save()
+        with lock_project_builds(package.project_id):
+            package.refresh_from_db()
+            if package.distribution_selection:
+                return Response({'detail': 'Convert this package to a local build first.'}, status=status.HTTP_409_CONFLICT)
+            if package.build_status in ('building', 'fixing', 'pending'):
+                return Response({'detail': 'A build or fix is already active or queued.'}, status=status.HTTP_409_CONFLICT)
+            if not package.spec_revisions.exists():
+                return Response(
+                    {'detail': 'Package must have a spec file before building'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            if not package.source_fetched:
+                return Response(
+                    {'detail': 'Package source must be fetched before building'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='manual-rebuild')
+            reset_package_build_state(package)
+            moved_waiting = mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
+            package.archive_build_logs()
+            package.build_status = 'pending'
+            package.build_error_message = ''
+            package.save(update_fields=[
+                'build_status', 'build_error_message', 'build_log', 'build_root_log', 'build_state_log',
+                'last_build_log', 'last_build_root_log', 'last_build_state_log',
+            ])
         
         from backend.apps.packages.tasks import send_package_update
         send_package_update(package.id)
@@ -648,53 +791,66 @@ class PackageViewSet(viewsets.ModelViewSet):
             build_single_package_task, log_package, mark_dependents_waiting_for_rebuild, send_package_update,
         )
         from backend.apps.packages.version_relax import (
-            add_ignore_version_requirement, remove_ignore_version_requirement,
+            add_ignore_version_requirement, remove_ignore_version_requirement, normalize_dependency_name,
         )
+        from backend.apps.packages.version_invalidation import lock_project_builds
+        from packaging.utils import canonicalize_name
 
         package = self.get_object()
-        latest = package.spec_revisions.order_by('-created_at').first()
-        if not latest:
-            return Response({'detail': 'Package must have a spec file first'}, status=status.HTTP_400_BAD_REQUEST)
-
         removing = request.method == 'DELETE'
         dependency = request.data.get('dependency', '')
-        try:
-            if removing:
-                new_content, changed = remove_ignore_version_requirement(latest.content, dependency)
-            else:
-                new_content, changed = add_ignore_version_requirement(latest.content, dependency)
-        except ValueError as exc:
-            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        with lock_project_builds(package.project_id):
+            package.refresh_from_db()
+            if package.distribution_selection:
+                return Response({'detail': 'Convert this package to a local build first.'}, status=status.HTTP_409_CONFLICT)
+            latest = package.spec_revisions.order_by('-created_at', '-id').first()
+            if not latest:
+                return Response({'detail': 'Package must have a spec file first'}, status=status.HTTP_400_BAD_REQUEST)
+            try:
+                normalized = normalize_dependency_name(dependency)
+                for relation in package.dependencies.select_related('depends_on'):
+                    provider = relation.depends_on
+                    if (
+                        canonicalize_name(provider.python_name or provider.name) == normalized
+                        and str(package.pk) in provider.distribution_selection.get('overrides', {})
+                    ):
+                        return Response(
+                            {'detail': 'This override belongs to a distribution selection; convert that dependency back to local to restore it.'},
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                if removing:
+                    new_content, changed = remove_ignore_version_requirement(latest.content, dependency)
+                else:
+                    new_content, changed = add_ignore_version_requirement(latest.content, dependency)
+            except ValueError as exc:
+                return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        if changed:
-            verb = 'Restore' if removing else 'Ignore'
-            SpecFileRevision.objects.create(
-                package=package,
-                content=new_content,
-                commit_message=f'{verb} upstream version requirements on {dependency}',
-                created_by=request.user if request.user.is_authenticated else None,
+            if changed:
+                verb = 'Restore' if removing else 'Ignore'
+                SpecFileRevision.objects.create(
+                    package=package,
+                    content=new_content,
+                    commit_message=f'{verb} upstream version requirements on {dependency}',
+                    created_by=request.user if request.user.is_authenticated else None,
+                )
+                log_package(
+                    package.id, 'info',
+                    f'Spec patched to {"restore" if removing else "ignore"} version requirements on {dependency}',
+                )
+            rebuild = request.data.get('rebuild', True) not in (False, 'false', '0', 0)
+            rebuilding = bool(
+                changed and rebuild and package.source_fetched
+                and package.build_status not in ('building', 'fixing', 'pending')
             )
-            log_package(
-                package.id, 'info',
-                f'Spec patched to {"restore" if removing else "ignore"} version requirements on {dependency}',
-            )
-
-        rebuild = request.data.get('rebuild', True) not in (False, 'false', '0', 0)
-        if (
-            changed and rebuild and package.source_fetched
-            and package.build_status not in ('building', 'pending')
-        ):
-            wipe_package_build_artifacts_for_rebuild(package, reason='ignore-version-requirement')
-            reset_package_build_state(package)
-            mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
-            package.build_status = 'pending'
-            package.save(update_fields=['build_status'])
-            send_package_update(package.id)
+            if rebuilding:
+                wipe_package_build_artifacts_for_rebuild(package, reason='ignore-version-requirement')
+                reset_package_build_state(package)
+                mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
+                package.build_status = 'pending'
+                package.save(update_fields=['build_status'])
+        send_package_update(package.id)
+        if rebuilding:
             build_single_package_task.delay(package.id)
-            rebuilding = True
-        else:
-            send_package_update(package.id)
-            rebuilding = False
 
         if removing:
             detail = (
@@ -716,24 +872,32 @@ class PackageViewSet(viewsets.ModelViewSet):
         POST /api/packages/{id}/fix_and_rebuild/
         """
         from backend.apps.packages.tasks import fix_and_rebuild_task, mark_dependents_waiting_for_rebuild
+        from backend.apps.packages.version_invalidation import lock_project_builds
 
         package = self.get_object()
-
-        if not package.spec_revisions.exists():
-            return Response(
-                {'detail': 'Package must have a spec file before building'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        if not package.source_fetched:
-            return Response(
-                {'detail': 'Package source must be fetched before building'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='fix-and-rebuild')
-        reset_package_build_state(package)
-        moved_waiting = mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
+        with lock_project_builds(package.project_id):
+            package.refresh_from_db()
+            if package.distribution_selection:
+                return Response({'detail': 'Convert this package to a local build first.'}, status=status.HTTP_409_CONFLICT)
+            if package.build_status in ('building', 'fixing', 'pending'):
+                return Response({'detail': 'A build or fix is already active or queued.'}, status=status.HTTP_409_CONFLICT)
+            if not package.spec_revisions.exists():
+                return Response(
+                    {'detail': 'Package must have a spec file before building'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            if not package.source_fetched:
+                return Response(
+                    {'detail': 'Package source must be fetched before building'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='fix-and-rebuild')
+            analyzed_errors = package.analyzed_errors
+            reset_package_build_state(package)
+            moved_waiting = mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
+            package.build_status = 'pending'
+            package.analyzed_errors = analyzed_errors
+            package.save(update_fields=['build_status', 'analyzed_errors'])
 
         fix_and_rebuild_task.delay(package.id)
 
@@ -815,29 +979,46 @@ class PackageViewSet(viewsets.ModelViewSet):
         
         serializer = PackageExtraSerializer(extra, data=request.data, partial=True)
         if serializer.is_valid():
-            old_enabled = extra.enabled
-            serializer.save()
-            
-            # Trigger spec file regeneration and dependency recalculation if extras changed
-            if 'enabled' in request.data and old_enabled != extra.enabled:
-                from backend.apps.projects.tasks import resolve_dependencies_task
+            from django.db import transaction
+            from backend.apps.packages.version_invalidation import lock_project_builds
+            with lock_project_builds(package.project_id):
+                package.refresh_from_db()
+                extra.refresh_from_db()
+                if package.distribution_selection and (
+                    'enabled' in serializer.validated_data
+                    and serializer.validated_data['enabled'] != extra.enabled
+                ):
+                    return Response(
+                        {'error': 'Convert this package to a local build before changing extras.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if package.git_requirement and serializer.validated_data.get('enabled') is False:
+                    from packaging.utils import canonicalize_name
+                    if canonicalize_name(extra.name) in {
+                        canonicalize_name(name) for name in package.requested_extras
+                    }:
+                        return Response(
+                            {'error': 'This extra is required by the imported Git requirement.'},
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                old_enabled = extra.enabled
+                serializer.save()
 
-                cleanup = wipe_package_artifacts_for_rebuild(package, reason='extra-toggle')
-                reset_package_build_state(package)
+                if 'enabled' in request.data and old_enabled != extra.enabled:
+                    from backend.apps.projects.tasks import resolve_dependencies_task
 
-                # Regenerate spec file with new extras
-                generate_spec_file_task.delay(package.id, force=True)
-
-                # Recalculate dependencies for the entire project since extras affect deps
-                resolve_dependencies_task.delay(package.project.id)
-
-                logger.info(
-                    "Extra toggle for %s (%s=%s) triggered cleanup=%s",
-                    package.name,
-                    extra.name,
-                    extra.enabled,
-                    cleanup,
-                )
+                    cleanup = (
+                        wipe_package_build_artifacts_for_rebuild(package, reason='extra-toggle', strict=True)
+                        if package.git_requirement
+                        else wipe_package_artifacts_for_rebuild(package, reason='extra-toggle')
+                    )
+                    reset_package_build_state(package)
+                    transaction.on_commit(lambda: generate_spec_file_task.delay(package.id, force=True))
+                    transaction.on_commit(lambda: resolve_dependencies_task.delay(package.project_id))
+                    logger.info(
+                        "Extra toggle for %s (%s=%s) triggered cleanup=%s",
+                        package.name, extra.name, extra.enabled, cleanup,
+                    )
             
             return Response(serializer.data)
         
@@ -851,6 +1032,11 @@ class PackageViewSet(viewsets.ModelViewSet):
         GET /api/packages/{id}/versions/
         """
         package = self.get_object()
+        if package.git_requirement:
+            return Response(
+                {'error': 'Git package versions are determined by the selected Git ref.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         
         try:
             from backend.core.pypi_client import PyPIClient
@@ -903,12 +1089,7 @@ class PackageViewSet(viewsets.ModelViewSet):
                 'package': PackageListSerializer(package).data
             })
 
-        cleanup = wipe_package_artifacts_for_rebuild(package, reason='change-version')
-        
-        # Update version
-        package.version = new_version
-        package.save(update_fields=['version'])
-        reset_package_build_state(package)
+        cleanup, invalidated = self._change_version(package, new_version)
         
         # Trigger spec file regeneration with new version
         from backend.apps.packages.tasks import generate_spec_file_task
@@ -927,6 +1108,7 @@ class PackageViewSet(viewsets.ModelViewSet):
         return Response({
             'message': f'Version changed from {old_version} to {new_version}',
             'cleanup': cleanup,
+            'invalidated_dependents': invalidated,
             'package': PackageListSerializer(package).data
         })
 

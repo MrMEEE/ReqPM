@@ -174,3 +174,39 @@ class SystemSettings(models.Model):
             settings, created = cls.objects.get_or_create(pk=1)
             cache.set('system_settings', settings, timeout=300)  # Cache for 5 minutes
         return settings
+
+
+class AIKnowledgeEntry(models.Model):
+    """
+    Portable AI fixer learning example.
+
+    Unlike SpecFileRevision learning data, entries are not tied to a local
+    package, so they can be exported from one ReqPM instance and imported
+    into another.
+    """
+
+    class Feedback(models.TextChoices):
+        UNKNOWN = 'unknown', 'Unknown'
+        CORRECT = 'correct', 'Correct'
+        WRONG = 'wrong', 'Wrong'
+
+    fingerprint = models.CharField(max_length=64, unique=True)
+    package_name = models.CharField(max_length=255, blank=True)
+    error_excerpt = models.TextField(blank=True)
+    error_keywords = models.JSONField(default=list, blank=True)
+    actions = models.JSONField(default=list, blank=True)
+    description = models.TextField(blank=True)
+    feedback = models.CharField(max_length=20, choices=Feedback.choices, default=Feedback.UNKNOWN)
+    note = models.TextField(blank=True)
+    taught = models.BooleanField(default=False)
+    success_after_fix = models.BooleanField(default=False)
+    source = models.CharField(max_length=255, blank=True, help_text='Where this entry was imported from')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'ai_knowledge_entries'
+        ordering = ['-updated_at']
+
+    def __str__(self):
+        return f'{self.package_name or "?"}: {self.description[:60]}'

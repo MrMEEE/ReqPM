@@ -13,17 +13,28 @@ This allows multiple concurrent builds of the same target without conflicts.
 Based on patterns from https://github.com/MrMEEE/awx-rpm-v2
 """
 import os
+import fcntl
 import re
 import subprocess
+import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Dict, List, Optional
 from .base import BaseBuilder, BuildResult
 from backend.core.gpg_key_manager import get_gpg_key_manager
 from backend.core.log_merger import merge_log_file_paths
+from backend.core.source_archives import is_source_archive, parse_pypi_source, valid_source_archive
+from backend.plugins.builders.repositories import (
+    external_repository_config, parse_external_repositories, write_mock_wrapper,
+)
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def mock_target(rhel_version, enable_epel=False):
+    return f"rhel{'+epel' if enable_epel else ''}-{rhel_version}-x86_64"
 
 
 class MockBuilder(BaseBuilder):
@@ -423,22 +434,20 @@ class MockBuilder(BaseBuilder):
                 # Expand %{pypi_source} macro
                 # Format: %{pypi_source package} or %{pypi_source package version}
                 if '%{pypi_source' in source_url and pypi_name and package_version:
-                    # Extract package name from macro if specified
-                    macro_match = re.match(r'%\{pypi_source\s+([\w\-\.]+)(?:\s+[\d.]+)?\}', source_url)
-                    if macro_match:
-                        macro_package = macro_match.group(1)
-                    else:
-                        macro_package = pypi_name
+                    macro_package, macro_version, extension, explicit_extension = parse_pypi_source(
+                        source_url, pypi_name, package_version,
+                    )
                     
                     # Use PyPI JSON API to get the real download URL
                     source_url = self._resolve_pypi_source_url(
-                        macro_package, package_version, log_lines
+                        macro_package, macro_version, log_lines,
+                        **({'extension': extension} if explicit_extension else {}),
                     )
                     
                     if not source_url:
                         # Fallback: try the conventional URL pattern
                         first_letter = macro_package[0].lower()
-                        source_url = f"https://pypi.io/packages/source/{first_letter}/{macro_package}/{macro_package}-{package_version}.tar.gz"
+                        source_url = f"https://pypi.io/packages/source/{first_letter}/{macro_package}/{macro_package}-{macro_version}.{extension}"
                         log_lines.append(f"PyPI API fallback, trying conventional URL: {source_url}")
                     else:
                         log_lines.append(f"Resolved via PyPI API: {original_url} -> {source_url}")
@@ -458,30 +467,42 @@ class MockBuilder(BaseBuilder):
                 
                 output_path = Path(sources_dir) / filename
                 
-                # Skip if already downloaded
-                if output_path.exists():
-                    log_lines.append(f"Already exists: {filename}")
-                    downloaded += 1
-                    continue
-                
-                log_lines.append(f"Downloading {source_type}{source_num}: {source_url}")
-                logger.info(f"Downloading {source_url} -> {output_path}")
-                
                 try:
-                    # Download with requests
-                    response = requests.get(source_url, timeout=300, stream=True)
-                    response.raise_for_status()
-                    
-                    # Write to file
-                    with open(output_path, 'wb') as f:
-                        for chunk in response.iter_content(chunk_size=8192):
-                            f.write(chunk)
-                    
-                    file_size = output_path.stat().st_size
-                    log_lines.append(f"Downloaded: {filename} ({file_size} bytes)")
-                    downloaded += 1
-                    
-                except requests.RequestException as e:
+                    lock_dir = Path(sources_dir) / '.reqpm-downloads'
+                    lock_dir.mkdir(exist_ok=True)
+                    with (lock_dir / f'{filename}.lock').open('a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        if output_path.exists() and (
+                            not is_source_archive(filename) or valid_source_archive(output_path)
+                        ):
+                            log_lines.append(f"Already exists: {filename}")
+                            downloaded += 1
+                            continue
+                        if output_path.exists():
+                            log_lines.append(f"Invalid source archive; downloading again: {filename}")
+                            logger.warning("Invalid source archive; downloading again: %s", output_path)
+
+                        log_lines.append(f"Downloading {source_type}{source_num}: {source_url}")
+                        logger.info(f"Downloading {source_url} -> {output_path}")
+                        temp_path = None
+                        try:
+                            with closing(requests.get(source_url, timeout=300, stream=True)) as response:
+                                response.raise_for_status()
+                                with tempfile.NamedTemporaryFile(dir=lock_dir, prefix='download-', suffix='.part', delete=False) as temp:
+                                    temp_path = Path(temp.name)
+                                    for chunk in response.iter_content(chunk_size=8192):
+                                        temp.write(chunk)
+                            if is_source_archive(filename) and not valid_source_archive(temp_path, filename):
+                                raise ValueError(f"Downloaded source archive is invalid or incomplete: {filename}")
+                            file_size = temp_path.stat().st_size
+                            os.replace(temp_path, output_path)
+                            log_lines.append(f"Downloaded: {filename} ({file_size} bytes)")
+                            downloaded += 1
+                        finally:
+                            if temp_path is not None:
+                                temp_path.unlink(missing_ok=True)
+
+                except (requests.RequestException, OSError, ValueError) as e:
                     error_msg = f"Failed to download {source_url}: {str(e)}"
                     log_lines.append(f"ERROR: {error_msg}")
                     logger.error(error_msg)
@@ -512,7 +533,7 @@ class MockBuilder(BaseBuilder):
                 build_duration=int(time.time() - start_time)
             )
     
-    def _resolve_pypi_source_url(self, package_name: str, version: str, log_lines: list) -> Optional[str]:
+    def _resolve_pypi_source_url(self, package_name: str, version: str, log_lines: list, extension: str = '') -> Optional[str]:
         """
         Query the PyPI JSON API to find the real download URL for a package.
         
@@ -546,9 +567,12 @@ class MockBuilder(BaseBuilder):
                 # Get URLs for the specific version
                 urls = data.get('urls', [])
                 
-                # If we got the non-versioned API, look in releases for the specific version
-                if not urls and 'releases' in data:
+                # The non-versioned endpoint's urls describe the latest release,
+                # not necessarily the requested version.
+                if 'releases' in data:
                     urls = data['releases'].get(version, [])
+                if extension:
+                    urls = [entry for entry in urls if entry.get('filename', '').endswith(f'.{extension}')]
                 
                 if not urls:
                     log_lines.append(f"No download URLs found for {package_name} {version}")
@@ -710,11 +734,18 @@ class MockBuilder(BaseBuilder):
             '-r', target,
             '--arch', arch,
             '--uniqueext', unique_ext,  # Unique build chroot for concurrent builds
-            '--enable-network',
+        ]
+        # Network stays enabled by default; releases can opt out (enable_network=False).
+        if kwargs.get('enable_network', True):
+            args.append('--enable-network')
+        args += [
             '--resultdir', output_dir,
             '--no-clean',  # Reuse bootstrap chroot
             '--rpmbuild-opts=--nocheck',  # Skip tests
         ]
+        repository_config = external_repository_config(
+            parse_external_repositories(kwargs.get('external_repositories', ''))
+        )
 
         # Add project-local repo so already-built packages in this project are
         # available as build dependencies without needing to be in a remote repo.
@@ -735,12 +766,33 @@ class MockBuilder(BaseBuilder):
 
             if allow_repo:
                 repo_url = f'file://{resolved_repo}'
-                args += ['--addrepo', repo_url]
-                logger.info(f"Adding project local repo: {repo_url}")
+                if kwargs.get('prefer_local_repo'):
+                    # --addrepo cannot set a priority, so wrap the target config and add the
+                    # repo with priority=1: dnf then prefers the project's curated versions
+                    # over newer distro packages (e.g. for releases installing the whole set).
+                    repository_config += (
+                        "[reqpm-project-local]\n"
+                        "name=ReqPM project local repository\n"
+                        f"baseurl={repo_url}\n"
+                        "enabled=1\n"
+                        "gpgcheck=0\n"
+                        "priority=1\n"
+                        "module_hotfixes=1\n"
+                        "skip_if_unavailable=False\n"
+                    )
+                    logger.info(f"Adding preferred project local repo: {repo_url}")
+                else:
+                    args += ['--addrepo', repo_url]
+                    logger.info(f"Adding project local repo: {repo_url}")
             else:
                 logger.warning(
                     f"Skipping local repo outside project scope: {resolved_repo} (project_id={project_id})"
                 )
+
+        if repository_config:
+            wrapper = Path(output_dir) / 'reqpm-mock.cfg'
+            write_mock_wrapper(wrapper, target, repository_config)
+            args[args.index('-r') + 1] = str(wrapper)
 
         args += ['--rebuild', srpm_path]
         

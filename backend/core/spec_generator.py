@@ -12,6 +12,7 @@ from typing import Optional
 from datetime import datetime
 import logging
 from pathlib import Path, PurePosixPath
+from backend.core.rpm_naming import normalize_python_rpm_names, python_rpm_name
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,31 @@ _NON_MODULE_DIRS = {
     'benchmark', 'benchmarks', 'script', 'scripts', 'tools', 'build', 'dist',
 }
 _NON_MODULE_FILES = {'setup', 'conftest', 'noxfile', 'tasks', 'fabfile'}
+
+
+def source_declares_no_modules(archive_path: str | Path) -> bool:
+    """Return True when bundled egg-info/dist-info metadata lists no modules.
+
+    Script-only distributions (e.g. uwsgitop) ship an empty ``top_level.txt``.
+    """
+    path = Path(archive_path)
+    try:
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as archive:
+                names = [e.filename for e in archive.infolist() if not e.is_dir()]
+                tops = [n for n in names if n.endswith(('.egg-info/top_level.txt', '.dist-info/top_level.txt'))]
+                contents = [archive.read(n).decode('utf-8', errors='replace') for n in tops]
+        else:
+            with tarfile.open(path, 'r:*') as archive:
+                tops = [m for m in archive.getmembers()
+                        if m.isfile() and m.name.endswith(('.egg-info/top_level.txt', '.dist-info/top_level.txt'))]
+                contents = []
+                for member in tops:
+                    handle = archive.extractfile(member)
+                    contents.append(handle.read().decode('utf-8', errors='replace') if handle else '')
+    except (OSError, KeyError, tarfile.TarError, zipfile.BadZipFile):
+        return False
+    return bool(contents) and not any(c.strip() for c in contents)
 
 
 def get_source_top_level_modules(archive_path: str | Path) -> list[str]:
@@ -233,6 +259,8 @@ class SpecFileGenerator:
         
         # Use python_name for PyPI interactions if provided, otherwise use package_name
         pypi_name = python_name if python_name else package_name
+        metadata = kwargs.get('pypi_metadata') or {}
+        source_url = (metadata.get('info') or {}).get('source_url') or ''
         
         # Build pyp2spec command like awx-rpm-v2:
         # pyp2spec [-p PYTHONVERSION] --license gpl [-v VERSION] PACKAGE
@@ -266,7 +294,7 @@ class SpecFileGenerator:
             
             if result.returncode != 0:
                 logger.error(f"pyp2spec failed for {package_name}: {result.stderr}")
-                fallback_spec = self._generate_fallback_spec(package_name, version, python_version, python_name)
+                fallback_spec = self._generate_fallback_spec(package_name, version, python_version, python_name, source_url)
                 return self._post_process_spec(fallback_spec, package_name, version, build_system, pypi_name)
             
             # pyp2spec prints the spec to stdout by default
@@ -274,7 +302,7 @@ class SpecFileGenerator:
             
             if not spec_content or len(spec_content.strip()) == 0:
                 logger.error(f"pyp2spec returned empty spec for {package_name}")
-                fallback_spec = self._generate_fallback_spec(package_name, version, python_version, python_name)
+                fallback_spec = self._generate_fallback_spec(package_name, version, python_version, python_name, source_url)
                 return self._post_process_spec(fallback_spec, package_name, version, build_system, pypi_name)
             
             logger.info(f"Successfully generated spec for {package_name}")
@@ -286,11 +314,11 @@ class SpecFileGenerator:
             
         except subprocess.TimeoutExpired:
             logger.error(f"pyp2spec timed out for {package_name}")
-            fallback_spec = self._generate_fallback_spec(package_name, version, python_version, python_name)
+            fallback_spec = self._generate_fallback_spec(package_name, version, python_version, python_name, source_url)
             return self._post_process_spec(fallback_spec, package_name, version, build_system, pypi_name)
         except Exception as e:
             logger.error(f"Error generating spec for {package_name}: {e}")
-            fallback_spec = self._generate_fallback_spec(package_name, version, python_version, python_name)
+            fallback_spec = self._generate_fallback_spec(package_name, version, python_version, python_name, source_url)
             return self._post_process_spec(fallback_spec, package_name, version, build_system, pypi_name)
     
     def _post_process_spec(
@@ -537,9 +565,9 @@ REQPM_HV_PYEOF
         # which can break source fetching in mock workflows.
         src_pypi_name = (pypi_name or package_name or '').strip()
         if src_pypi_name:
-            if re.search(r'^Source0:\s+%\{pypi_source\s+[^}]+\}', spec_content, flags=re.MULTILINE):
+            if re.search(r'^Source0:[ \t]+%\{pypi_source[ \t]+[A-Za-z0-9._+-]+\}[ \t]*$', spec_content, flags=re.MULTILINE):
                 spec_content = re.sub(
-                    r'^Source0:\s+%\{pypi_source\s+[^}]+\}',
+                    r'^Source0:[ \t]+%\{pypi_source[ \t]+[A-Za-z0-9._+-]+\}[ \t]*$',
                     f'Source0:        %{{pypi_source {src_pypi_name}}}',
                     spec_content,
                     flags=re.MULTILINE,
@@ -579,9 +607,9 @@ REQPM_HV_PYEOF
                 spec_content
             )
         
-        return spec_content
+        return normalize_python_rpm_names(spec_content)
     
-    def _generate_fallback_spec(self, package_name: str, version: Optional[str] = None, python_version: str = "3.11", python_name: Optional[str] = None) -> str:
+    def _generate_fallback_spec(self, package_name: str, version: Optional[str] = None, python_version: str = "3.11", python_name: Optional[str] = None, source_url: str = '') -> str:
         """
         Generate a basic fallback spec file if pyp2spec fails
         Uses modern pyproject.toml build system
@@ -605,7 +633,13 @@ REQPM_HV_PYEOF
         # Keep Source0 as pypi_source so fetch_sources can consistently resolve
         # and download the source archive from PyPI.
         has_special_chars = '.' in pypi_name or '-' in pypi_name
-        source_line = f"Source0:        %{{pypi_source {pypi_name}}}"
+        is_zip = source_url.split('?', 1)[0].lower().endswith('.zip')
+        source_line = (
+            f"Source0:        %{{pypi_source {pypi_name} %{{version}} zip}}"
+            if is_zip else f"Source0:        %{{pypi_source {pypi_name}}}"
+        )
+        extract_command = 'unzip -q %{SOURCE0}' if is_zip else 'tar -xzf %{SOURCE0}'
+        zip_buildrequires = 'BuildRequires:  unzip\n' if is_zip else ''
         
         version = version or "0.0.1"
         date = datetime.now().strftime("%a %b %d %Y")
@@ -631,7 +665,7 @@ REQPM_HV_PYEOF
             prep_section = f"""# Extract and cd into correct directory (with fallback for naming variations)
 cd %{{_builddir}}
 rm -rf *-%{{version}} 2>/dev/null || true
-tar -xzf %{{SOURCE0}}
+{extract_command}
 # Try underscored directory first (PyPI normalized), then hyphenated, then any match
 if [ -d \"{pypi_source_name}-%{{version}}\" ]; then
     cd \"{pypi_source_name}-%{{version}}\"
@@ -726,6 +760,7 @@ URL:            https://pypi.org/project/{pypi_name}
 BuildArch:      noarch
 BuildRequires:  python{py_suffix}-devel
 BuildRequires:  pyproject-rpm-macros
+{zip_buildrequires}
 
 %description
 Python package {pypi_name}
@@ -752,8 +787,7 @@ Python package {pypi_name}
     
     def _normalize_package_name(self, name: str) -> str:
         """Normalize package name for RPM"""
-        normalized = name.lower().replace('_', '-').replace('.', '-')
-        return f"python3-{normalized}"
+        return python_rpm_name(name)
     
     def update_spec_version(
         self,

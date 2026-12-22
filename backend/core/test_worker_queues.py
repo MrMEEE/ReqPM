@@ -1,12 +1,15 @@
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from backend.apps.builds.concurrency import limiter, task_limiter
 from backend.apps.packages import tasks
-from backend.apps.packages.models import Package
+from backend.apps.packages.models import Package, SpecFileRevision
 from backend.apps.projects.models import Project
 from backend.reqpm import celery as celery_module
 from backend.reqpm.celery import app
@@ -80,6 +83,30 @@ class SeparateSlotTests(TestCase):
             with self.assertRaises(RuntimeError):
                 tasks.fetch_package_source_task.run(package.id)
         acquire.assert_called_once_with(f'fetch_{package.id}')
+
+    def test_auto_build_after_fetch_marks_package_pending_before_dispatch(self):
+        owner = get_user_model().objects.create_user(username='fetch', email='fetch@example.com')
+        project = Project.objects.create(name='fetch', owner=owner)
+        package = Package.objects.create(project=project, name='demo', version='1')
+        SpecFileRevision.objects.create(package=package, content='Name: demo')
+
+        with tempfile.TemporaryDirectory() as root:
+            source_dir = Path(root) / 'sources' / package.name
+            source_dir.mkdir(parents=True)
+            (source_dir / 'demo.tar.gz').write_bytes(b'test')
+            with override_settings(REQPM={**settings.REQPM, 'BUILD_DIR': root}), \
+                    patch.object(task_limiter, 'try_acquire'), \
+                    patch('backend.plugins.builders.mock.MockBuilder') as builder, \
+                    patch('backend.core.source_archives.valid_source_archive', return_value=True), \
+                    patch.object(tasks, '_ensure_spec_source0_macro', side_effect=lambda _p, revision, **_kw: revision), \
+                    patch.object(tasks, 'send_package_update'), \
+                    patch.object(tasks.build_single_package_task, 'delay') as dispatch:
+                builder.return_value.fetch_sources.return_value = SimpleNamespace(success=True)
+                tasks.fetch_package_source_task.run(package.id, auto_build=True)
+
+        package.refresh_from_db()
+        self.assertEqual(package.build_status, 'pending')
+        dispatch.assert_called_once_with(package.id)
 
 
 class WorkerStartupResetTests(TestCase):

@@ -27,6 +27,8 @@ const STATUS_LABELS = {
 };
 
 const isBusy = (attempt) => attempt.status === 'pending' || attempt.status === 'running';
+const isAutomaticFollowup = (attempt) =>
+  Boolean(attempt.parent && (attempt.source === 'autofix' || !attempt.user_message));
 
 function prettyJson(raw) {
   if (!raw) return '';
@@ -61,8 +63,11 @@ function buildThreads(attempts) {
     .sort((x, y) => new Date(y[y.length - 1].created_at) - new Date(x[x.length - 1].created_at));
 }
 
-function AttemptCard({ attempt, isLast, onReply }) {
+function AttemptCard({ attempt, isLast, onReply, automaticFollowup, parentAttempt }) {
   const busy = isBusy(attempt);
+  const label = automaticFollowup && attempt.status === 'invalid_response'
+    ? `Invalid response · ${isBusy(automaticFollowup) ? 'retrying' : 'retried'}`
+    : STATUS_LABELS[attempt.status] || attempt.status;
   return (
     <div className="space-y-2">
       {attempt.user_message && (
@@ -84,23 +89,25 @@ function AttemptCard({ attempt, isLast, onReply }) {
           <div className="flex items-center gap-2 flex-wrap mb-2">
             <span className={`px-2 py-0.5 rounded text-xs font-medium flex items-center gap-1 ${STATUS_STYLES[attempt.status] || 'bg-gray-700 text-gray-200'}`}>
               {busy && <Loader2 className="h-3 w-3 animate-spin" />}
-              {STATUS_LABELS[attempt.status] || attempt.status}
+              {label}
             </span>
             {attempt.error_category && (
               <span className="px-2 py-0.5 rounded text-xs bg-gray-700 text-gray-300">{attempt.error_category}</span>
             )}
             <span className="text-xs text-gray-500">
-              #{attempt.id} · {attempt.source === 'user_reply'
-                ? 'reply'
-                : attempt.parent ? `automatic reconsideration of #${attempt.parent}` : 'autofix'}
+              #{attempt.id} · {isAutomaticFollowup(attempt)
+                ? `automatic reconsideration of #${attempt.parent}`
+                : attempt.source === 'user_reply' ? 'reply' : 'autofix'}
               {attempt.model_name ? ` · ${attempt.model_name}` : ''}
               {` · ${new Date(attempt.completed_at || attempt.created_at).toLocaleString()}`}
             </span>
           </div>
 
-          {attempt.source === 'autofix' && attempt.parent && (
+          {isAutomaticFollowup(attempt) && (
             <p className="text-xs text-gray-400 mb-2">
-              This follow-up was requested after the previous proposal made no changes.
+              {parentAttempt?.status === 'invalid_response'
+                ? 'The previous response was rejected; the AI was asked to answer again.'
+                : 'The previous proposal could not be applied; the AI was asked to reconsider.'}
             </p>
           )}
 
@@ -123,6 +130,14 @@ function AttemptCard({ attempt, isLast, onReply }) {
                               {a.op}: complete spec ({String(a.value || '').split('\n').length} lines)
                             </summary>
                             <pre className="mt-1 max-h-96 overflow-auto whitespace-pre-wrap rounded bg-gray-950 p-2">{a.value}</pre>
+                          </details>
+                        ) : a.op === 'patch_source' && a.value && typeof a.value === 'object' ? (
+                          <details>
+                            <summary className="cursor-pointer">patch_source: {a.value.path}</summary>
+                            <div className="mt-1 text-gray-400">Replace:</div>
+                            <pre className="overflow-auto whitespace-pre-wrap rounded bg-gray-950 p-2">{a.value.old}</pre>
+                            <div className="mt-1 text-gray-400">With:</div>
+                            <pre className="overflow-auto whitespace-pre-wrap rounded bg-gray-950 p-2">{a.value.new}</pre>
                           </details>
                         ) : a.op === 'insert_lines' && a.value && typeof a.value === 'object' ? (
                           <div>
@@ -284,6 +299,8 @@ export default function AIConversations({ packageId }) {
                   key={attempt.id}
                   attempt={attempt}
                   isLast={idx === thread.length - 1}
+                  automaticFollowup={thread.find((item) => item.parent === attempt.id && isAutomaticFollowup(item))}
+                  parentAttempt={thread.find((item) => item.id === attempt.parent)}
                   onReply={setReplyTo}
                 />
               ))}

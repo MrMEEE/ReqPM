@@ -8,7 +8,7 @@ from django.utils import timezone
 import logging
 
 from backend.core.git_manager import GitManager
-from backend.core.requirements_parser import RequirementsParser, DependencyResolver
+from backend.core.requirements_parser import RequirementsParser, DependencyResolver, RequirementsParseError
 from backend.apps.projects.models import Project, ProjectBranch, ProjectLog
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,124 @@ def send_project_update(project_id: int):
         )
     except Exception as e:
         logger.error(f"Failed to send project WS update for {project_id}: {e}")
+
+
+@shared_task
+def scan_unused_dependencies_task(project_id: int):
+    from backend.apps.packages.models import Package
+    from backend.apps.packages.version_invalidation import lock_project_builds
+    from backend.apps.projects.cleanup_review import unused_dependency_ids
+
+    with lock_project_builds(project_id):
+        project = Project.objects.get(pk=project_id)
+        if project.status in ('cloning', 'analyzing'):
+            log_project(project_id, 'warning', 'Skipped unused dependency scan while project is being analyzed')
+            return
+        candidates = unused_dependency_ids(project)
+        packages = Package.objects.filter(project=project)
+        packages.exclude(pk__in=candidates).filter(cleanup_candidate=True).update(cleanup_candidate=False)
+        packages.filter(pk__in=candidates, cleanup_candidate=False).update(cleanup_candidate=True)
+    log_project(project_id, 'info', f'Unused dependency scan found {len(candidates)} package(s) for review')
+    send_project_update(project_id)
+    return len(candidates)
+
+
+@shared_task
+def scan_all_unused_dependencies_task():
+    for project_id in Project.objects.values_list('pk', flat=True).iterator():
+        scan_unused_dependencies_task.delay(project_id)
+
+
+@shared_task
+def refresh_distribution_availability_task(project_id: int, force: bool = False):
+    from packaging.utils import canonicalize_name
+    from backend.apps.packages.distribution import (
+        DistributionQueryError, availability_input_hash, evaluate_providers, query_distribution,
+    )
+    from backend.apps.packages.models import Package, PackageDependency
+    from backend.apps.packages.version_invalidation import lock_project_builds
+
+    project = Project.objects.get(pk=project_id)
+    target = (project.rhel_version, project.python_version, project.build_repositories, project.enable_epel)
+    try:
+        providers = query_distribution(
+            project.rhel_version, enable_epel=project.enable_epel,
+            repositories=project.build_repositories, force=force,
+        )
+        with lock_project_builds(project_id):
+            project.refresh_from_db()
+            if project.status in ('cloning', 'analyzing') or target != (
+                project.rhel_version, project.python_version, project.build_repositories, project.enable_epel,
+            ):
+                raise DistributionQueryError('Project configuration changed during the repository query; retry.')
+            packages = list(Package.objects.filter(project=project).select_related('project').prefetch_related('extras'))
+            incoming = {}
+            for package_id, dependent_id, requirement in PackageDependency.objects.filter(
+                depends_on__project=project,
+            ).values_list('depends_on_id', 'package_id', 'version_constraint'):
+                incoming.setdefault(package_id, []).append((dependent_id, requirement))
+            checked_at = timezone.now()
+            for package in packages:
+                links = incoming.get(package.pk, [])
+                requirements = list(package.direct_requirements) + [requirement for _, requirement in links]
+                missing_direct = package.is_direct_dependency and not package.direct_requirements
+                extras = set(package.requested_extras or [])
+                extras.update(extra.name for extra in package.extras.all() if extra.enabled)
+                name = package.python_name or package.name
+                package.distribution_providers = evaluate_providers(
+                    providers.get(canonicalize_name(name), []),
+                    package_name=name, python_version=project.python_version,
+                    requirements=requirements, extras=extras, git=bool(package.git_requirement),
+                    uncertain=missing_direct,
+                )
+                package.distribution_checked_at = checked_at
+                package.distribution_error = ''
+                package.distribution_config = {
+                    'rhel_version': project.rhel_version,
+                    'python_version': project.python_version,
+                    'build_repositories': project.build_repositories,
+                    'enable_epel': project.enable_epel,
+                }
+                package.distribution_input_hash = availability_input_hash(package, links)
+            Package.objects.bulk_update(packages, [
+                'distribution_providers', 'distribution_checked_at', 'distribution_error', 'distribution_config',
+                'distribution_input_hash',
+            ])
+    except (DistributionQueryError, OSError) as exc:
+        Package.objects.filter(project_id=project_id).update(distribution_error=str(exc)[:2000])
+        log_project(project_id, 'error', f'Distribution availability check failed: {exc}')
+        send_project_update(project_id)
+        raise
+    log_project(project_id, 'info', f'Distribution availability checked for {len(packages)} package(s)')
+    from backend.apps.packages.distribution_conversion import DistributionConversionError, convert_distribution
+    from backend.apps.packages.tasks import send_package_update, trigger_waiting_builds
+    for candidate in packages:
+        if not candidate.distribution_auto_select_pending:
+            continue
+        compatible = next((provider for provider in candidate.distribution_providers if provider.get('compatible') is True), None)
+        if compatible:
+            try:
+                selected, changed, errors = convert_distribution(candidate.pk, provider=compatible, automatic=True)
+                if errors:
+                    log_project(project_id, 'error', f'{candidate.name}: automatic distribution selection failed: {"; ".join(errors)}')
+                else:
+                    log_project(project_id, 'info', f'{candidate.name}: selected {compatible["name"]} from the distribution')
+                    for package_id in changed:
+                        send_package_update(package_id)
+                    trigger_waiting_builds(selected.pk)
+            except DistributionConversionError as exc:
+                log_project(project_id, 'info', f'{candidate.name}: distribution provider needs review: {exc}')
+        Package.objects.filter(pk=candidate.pk, distribution_auto_select_pending=True).update(
+            distribution_auto_select_pending=False,
+        )
+    send_project_update(project_id)
+    return len(packages)
+
+
+@shared_task
+def refresh_all_distribution_availability_task():
+    for project_id in Project.objects.values_list('pk', flat=True).iterator():
+        refresh_distribution_availability_task.delay(project_id)
 
 
 
@@ -173,6 +291,15 @@ def analyze_requirements_task(self, project_id: int, sync: bool = False):
         project_id: ID of the project to analyze
         sync: Called from periodic auto-sync; keep existing spec files.
     """
+    import tempfile
+    from pathlib import Path
+    from backend.apps.packages.git_sources import (
+        GitSourceConflict, apply_git_source, apply_requested_extras,
+    )
+    from backend.core.git_metadata import GitMetadataError
+    from backend.core.git_sources import GitSource, GitSourceError, prepare_git_source
+
+    git_temporary = None
     try:
         project = Project.objects.get(id=project_id)
         
@@ -232,12 +359,48 @@ def analyze_requirements_task(self, project_id: int, sync: bool = False):
         
         log_project(project_id, 'info', f"Total packages found: {len(all_requirements)}")
         logger.info(f"Processed {len(processed_files)} requirements files with {len(all_requirements)} packages")
+
+        imported_extras = {}
+        direct_requirements = {}
+        direct_references = {}
+        direct_source_files = {}
+        for req in all_requirements:
+            name = normalize_package_name(req.name)
+            imported_extras.setdefault(name, set()).update(req.extras)
+            direct_requirements.setdefault(name, []).append(req.original_line)
+            if req.source_url:
+                previous = direct_references.setdefault(name, req.source_url)
+                direct_source_files[name] = getattr(req, 'source_file', '')
+                if previous != req.source_url:
+                    raise GitSourceConflict(f'Conflicting direct source URLs for {name}')
+
+        git_snapshots = {}
+        if direct_references:
+            git_temporary = tempfile.TemporaryDirectory(prefix='reqpm-project-git-')
+            from backend.apps.packages.models import Package
+            for name, url in direct_references.items():
+                existing = Package.objects.filter(project=project, name=name).first()
+                if existing and existing.git_requirement == url and existing.git_commit:
+                    import hashlib
+                    archive = Path(existing.source_path)
+                    if not archive.is_file():
+                        raise GitSourceConflict(f'{name}: stored Git archive is missing; fetch sources to refresh')
+                    with archive.open('rb') as handle:
+                        checksum = hashlib.file_digest(handle, 'sha256').hexdigest()
+                    if checksum != existing.git_archive_sha256:
+                        raise GitSourceConflict(f'{name}: stored Git archive checksum mismatch; fetch sources to refresh')
+                    git_snapshots[name] = GitSource(
+                        existing.git_commit, archive, f'{name}-{existing.git_commit}', existing.git_metadata,
+                    )
+                else:
+                    git_snapshots[name] = prepare_git_source(url, name, Path(git_temporary.name) / name)
         
         # Create or update package records
         from backend.apps.packages.models import Package
         
         log_project(project_id, 'info', "Creating package records...")
         created_count = 0
+        imported_packages = {}
         for req in all_requirements:
             # Normalize package name to prevent duplicates (case-insensitive)
             normalized_name = normalize_package_name(req.name)
@@ -251,6 +414,7 @@ def analyze_requirements_task(self, project_id: int, sync: bool = False):
                     'package_type': 'dependency',
                     'requirements_file': getattr(req, 'source_file', ''),
                     'is_direct_dependency': True,
+                    'distribution_auto_select_pending': True,
                 }
             )
             
@@ -266,8 +430,30 @@ def analyze_requirements_task(self, project_id: int, sync: bool = False):
             if created:
                 created_count += 1
                 logger.info(f"Created package: {normalized_name} for project {project_id}")
+            imported_packages[normalized_name] = package
+
+        for name, package in imported_packages.items():
+            lines = list(dict.fromkeys(direct_requirements[name]))
+            if package.direct_requirements != lines:
+                package.direct_requirements = lines
+                package.save(update_fields=['direct_requirements'])
+            extras = sorted(imported_extras[name])
+            if name in git_snapshots:
+                apply_git_source(package, direct_references[name], git_snapshots[name], extras)
+                if package.requirements_file != direct_source_files[name]:
+                    package.requirements_file = direct_source_files[name]
+                    package.save(update_fields=['requirements_file'])
+                log_project(project_id, 'info', f'{name}: using Git commit {package.git_commit}')
+            else:
+                if package.git_requirement:
+                    raise GitSourceConflict(
+                        f'{name} was previously imported from Git; changing its source requires explicit handling'
+                    )
+                if extras or package.requested_extras:
+                    apply_requested_extras(package, extras)
         
         project.status = 'ready'
+        project.status_message = ''
         project.save()
         
         log_project(project_id, 'info', f"Analysis complete: {created_count} new packages, {len(all_requirements) - created_count} existing")
@@ -288,6 +474,13 @@ def analyze_requirements_task(self, project_id: int, sync: bool = False):
     
     except Project.DoesNotExist:
         logger.error(f"Project {project_id} not found")
+    except (GitSourceConflict, GitSourceError, GitMetadataError, RequirementsParseError) as e:
+        project = Project.objects.get(id=project_id)
+        project.status = 'failed'
+        project.status_message = str(e)
+        project.save(update_fields=['status', 'status_message'])
+        log_project(project_id, 'error', str(e))
+        logger.error('Project %s requirements analysis failed: %s', project_id, e)
     except Exception as e:
         project = Project.objects.get(id=project_id)
         project.status = 'failed'
@@ -295,6 +488,9 @@ def analyze_requirements_task(self, project_id: int, sync: bool = False):
         project.save()
         logger.error(f"Error analyzing requirements for project {project_id}: {e}")
         raise self.retry(exc=e, countdown=60)
+    finally:
+        if git_temporary is not None:
+            git_temporary.cleanup()
 
 
 @shared_task(bind=True, max_retries=3)
@@ -310,7 +506,9 @@ def resolve_dependencies_task(self, project_id: int):
     try:
         from django.db import transaction
         from django.db.models import Count
+        from packaging.requirements import InvalidRequirement, Requirement
         from backend.apps.packages.models import Package, PackageDependency
+        from backend.apps.packages.tasks import _extract_extras_from_pypi_info
         from backend.core.pypi_client import PyPIClient
 
         project = Project.objects.get(id=project_id)
@@ -320,30 +518,39 @@ def resolve_dependencies_task(self, project_id: int):
         pypi_client = PyPIClient()
         resolver = DependencyResolver()
 
-        packages = list(Package.objects.filter(project=project).prefetch_related('extras'))
+        packages = list(Package.objects.filter(project=project).exclude_releases().prefetch_related('extras'))
 
         # ------------------------------------------------------------------
         # Phase 1: collect PyPI data — no DB writes, all network I/O here.
         # pkg_resolved[package]: list of (dep_name, dep_version) tuples
         # ------------------------------------------------------------------
         pkg_resolved: dict = {}
+        packages_by_name = {normalize_package_name(pkg.name): pkg for pkg in packages}
         for package in packages:
-            pkg_info = pypi_client.get_package_info(
-                package.python_name or package.name,
-                package.version or None,
-            )
-            if not pkg_info:
-                continue
-
-            # Mandatory runtime deps + any enabled-extra deps
-            dep_requirements = list(pkg_info.runtime_dependencies)
+            if package.git_requirement:
+                if not package.git_commit or not package.git_metadata:
+                    log_project(project_id, 'error', f'{package.name}: Git source metadata not prepared')
+                    continue
+                dep_requirements = list(package.git_metadata['dependencies'])
+            else:
+                pkg_info = pypi_client.get_package_info(
+                    package.python_name or package.name,
+                    package.version or None,
+                )
+                if not pkg_info:
+                    continue
+                dep_requirements = list(pkg_info.runtime_dependencies)
+                pypi_extras = _extract_extras_from_pypi_info({'requires_dist': pkg_info.requires_dist})
             enabled_extras = [e for e in package.extras.all() if e.enabled]
             for extra in enabled_extras:
-                if extra.dependencies:
-                    for req in extra.dependencies.split(','):
-                        req = req.strip()
-                        if req:
-                            dep_requirements.append(req)
+                if package.git_requirement:
+                    dep_requirements.extend(package.git_metadata['extras'].get(
+                        normalize_package_name(extra.name), [],
+                    ))
+                else:
+                    for name, requirements in pypi_extras.items():
+                        if normalize_package_name(name) == normalize_package_name(extra.name):
+                            dep_requirements.extend(requirements)
 
             if enabled_extras:
                 extra_names = [e.name for e in enabled_extras]
@@ -357,8 +564,21 @@ def resolve_dependencies_task(self, project_id: int):
                 if not dep_name or dep_name in seen:
                     continue
                 seen.add(dep_name)
-                dep_info = pypi_client.get_package_info(dep_name)
-                dep_list.append((dep_name, dep_info.version if dep_info else None, dep_req))
+                existing = packages_by_name.get(normalize_package_name(dep_name))
+                try:
+                    dependency_url = Requirement(dep_req).url
+                except InvalidRequirement:
+                    dependency_url = None
+                if dependency_url and (not existing or existing.git_requirement != dependency_url):
+                    raise ValueError(
+                        f'{package.name}: direct dependency {dep_name} must be imported from its declared source first'
+                    )
+                if existing and (existing.version or existing.git_requirement):
+                    dep_version = existing.version or None
+                else:
+                    dep_info = pypi_client.get_package_info(dep_name)
+                    dep_version = dep_info.version if dep_info else None
+                dep_list.append((dep_name, dep_version, dep_req))
 
             pkg_resolved[package] = dep_list
 
@@ -369,12 +589,13 @@ def resolve_dependencies_task(self, project_id: int):
         new_packages: list = []
         dependency_tree: dict = {}
 
-        with transaction.atomic():
+        from backend.apps.packages.version_invalidation import lock_project_builds
+        with lock_project_builds(project_id):
             # Rebuild only resolver-managed runtime links.
             # Keep build links discovered from failed RPM builds (auto_add_missing_dependencies),
             # otherwise they disappear on every dependency-resolution run.
             PackageDependency.objects.filter(
-                package__project=project,
+                package_id__in=[package.pk for package in pkg_resolved],
                 dependency_type=PackageDependency.DependencyType.RUNTIME,
             ).delete()
 
@@ -393,6 +614,7 @@ def resolve_dependencies_task(self, project_id: int):
                             'version': dep_version or '',
                             'package_type': 'dependency',
                             'is_direct_dependency': False,
+                            'distribution_auto_select_pending': True,
                         }
                     )
                     if created:
@@ -426,18 +648,17 @@ def resolve_dependencies_task(self, project_id: int):
 
                 dependency_tree[package.name] = dep_names
 
-            # Prune transitive packages no longer reachable.
+            # Keep orphaned packages for review rather than silently deleting them.
             orphaned = Package.objects.filter(
                 project=project,
                 is_direct_dependency=False,
-            ).annotate(
+            ).exclude_releases().annotate(
                 parent_count=Count('dependents'),
             ).filter(parent_count=0)
             orphaned_count = orphaned.count()
             if orphaned_count:
                 log_project(project_id, 'info',
-                            f"Pruning {orphaned_count} orphaned transitive package(s) no longer required")
-                orphaned.delete()
+                            f"Found {orphaned_count} orphaned transitive package(s) for review")
 
             # Assign build order.
             build_levels = resolver.calculate_build_order(dependency_tree)
@@ -461,6 +682,8 @@ def resolve_dependencies_task(self, project_id: int):
             refresh_missing_packages_state_task.delay(project_id)
 
         log_project(project_id, 'info', f"Dependency resolution complete: {len(build_levels)} build levels, {len(new_packages)} new packages")
+        transaction.on_commit(lambda: scan_unused_dependencies_task.delay(project_id))
+        transaction.on_commit(lambda: refresh_distribution_availability_task.delay(project_id))
         logger.info(f"Resolved dependencies for project {project_id}: {len(build_levels)} build levels")
     
     except Exception as e:

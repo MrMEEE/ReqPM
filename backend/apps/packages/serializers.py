@@ -4,7 +4,7 @@ Serializers for Packages app
 from rest_framework import serializers
 from backend.apps.packages.models import (
     Package, PackageDependency, PackageBuild, SpecFileRevision, PackageLog, PackageExtra,
-    AIFixAttempt,
+    AIFixAttempt, GitBuildSource,
 )
 from backend.apps.users.serializers import UserSerializer
 
@@ -15,6 +15,7 @@ def _collect_dependency_blockers(package, node_cache):
         _analyze_missing_item_resolution, _normalize_dep_names,
         _is_self_dependency_item, _satisfies_dep_version_constraint, _built_for_rhel,
     )
+    from backend.apps.packages.distribution_conversion import dependency_satisfied
 
     missing_categories = {
         'Missing Packages', 'Missing Dependencies', 'Missing Python Modules',
@@ -55,11 +56,16 @@ def _collect_dependency_blockers(package, node_cache):
             for dep in resolution['matched']:
                 if dep.pk == current.pk or dep.name.lower() not in names:
                     continue
-                if not _satisfies_dep_version_constraint(item, dep.version):
+                if dep.distribution_selection and not dependency_satisfied(dep):
+                    reason = 'Distribution provider requires review'
+                elif not _satisfies_dep_version_constraint(
+                    item, dep.distribution_selection.get('provider', {}).get('version')
+                    or dep.git_python_version or dep.version,
+                ):
                     reason = 'Version conflict'
                 elif not _built_for_rhel(dep, current.project.rhel_version):
                     reason = 'Built for a different RHEL version'
-                elif dep.build_status not in ('completed', 'not_required'):
+                elif not dependency_satisfied(dep):
                     reason = 'Dependency is not built'
                 else:
                     reason = 'Required RPM extras are missing or not enabled'
@@ -75,7 +81,7 @@ def _collect_dependency_blockers(package, node_cache):
         if current.build_status == 'waiting_for_deps':
             for relation in current.dependencies.select_related('depends_on'):
                 dep = relation.depends_on
-                if dep.build_status in ('completed', 'not_required'):
+                if dependency_satisfied(dep):
                     continue
                 blockers.append({
                     'package_id': current.pk, 'package_name': current.name,
@@ -95,6 +101,19 @@ def get_dependency_blockers(package):
 
 
 class PackageStatusSerializer(serializers.ModelSerializer):
+    distribution_stale = serializers.SerializerMethodField()
+    distribution_usable = serializers.SerializerMethodField()
+
+    def get_distribution_stale(self, obj):
+        from backend.apps.packages.distribution_conversion import snapshot_stale
+        return snapshot_stale(obj)
+
+    def get_distribution_usable(self, obj):
+        if not obj.distribution_selection:
+            return None
+        from backend.apps.packages.distribution_conversion import dependency_satisfied
+        return dependency_satisfied(obj)
+
     def get_dependency_blockers(self, obj):
         cache = self.context.setdefault('dependency_blockers', {})
         if obj.pk not in cache:
@@ -238,6 +257,9 @@ class PackageListSerializer(PackageStatusSerializer):
         model = Package
         fields = [
             'id', 'name', 'version', 'package_type',
+            'distribution_providers', 'distribution_checked_at', 'distribution_error', 'distribution_stale',
+            'distribution_selection', 'distribution_usable',
+            'git_requirement', 'git_commit', 'git_python_version',
             'status', 'project', 'project_name',
             'dependency_count', 'spec_files_count', 'requirements_file',
             'is_direct_dependency', 'dependent_packages', 'extras',
@@ -250,6 +272,7 @@ class PackageListSerializer(PackageStatusSerializer):
         ]
         read_only_fields = [
             'id', 'project_name', 'dependency_count', 'spec_files_count',
+            'git_requirement', 'git_commit', 'git_python_version',
             'dependent_packages', 'extras', 'source_fetched', 'source_path',
             'build_status', 'build_started_at', 'build_completed_at',
             'build_dependency_repo_url', 'srpm_path', 'rpm_path', 'created_at', 'updated_at', 'last_built_at'
@@ -269,10 +292,12 @@ class PackageListSerializer(PackageStatusSerializer):
             return []
         # Use prefetched data to avoid additional queries
         if hasattr(obj, '_prefetched_objects_cache') and 'dependencies' in obj._prefetched_objects_cache:
+            from backend.apps.packages.distribution_conversion import dependency_satisfied
             return [
                 dep.depends_on.name
                 for dep in obj.dependencies.all()
-                if dep.depends_on and dep.depends_on.build_status not in ('completed', 'not_required', 'failed')
+                if dep.depends_on and dep.depends_on.build_status != 'failed'
+                and not dependency_satisfied(dep.depends_on)
             ]
         return []
 
@@ -334,6 +359,13 @@ class PackageExtraSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'dependencies', 'created_at', 'updated_at']
 
 
+class GitBuildSourceSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = GitBuildSource
+        fields = ['requirement', 'commit', 'archive_sha256', 'python_version', 'started_at']
+        read_only_fields = fields
+
+
 class PackageDetailSerializer(PackageStatusSerializer):
     """Detailed serializer for package with all related data"""
     
@@ -348,25 +380,30 @@ class PackageDetailSerializer(PackageStatusSerializer):
     dependency_blockers = serializers.SerializerMethodField()
     status_detail = serializers.SerializerMethodField()
     ignored_version_requirements = serializers.SerializerMethodField()
+    git_build_sources = GitBuildSourceSerializer(many=True, read_only=True)
     
     class Meta:
         model = Package
         fields = [
             'id', 'name', 'version', 'package_type',
+            'distribution_providers', 'distribution_checked_at', 'distribution_error', 'distribution_stale',
+            'distribution_selection', 'distribution_usable',
+            'git_requirement', 'git_commit', 'git_python_version', 'git_build_sources',
             'status', 'build_order', 'summary', 'description', 'license', 'homepage',
             'build_system', 'autofix_enabled',
             'build_status', 'build_error_message', 'analyzed_errors',
             'source_fetched', 'has_build_log', 'dependency_blockers', 'status_detail',
-            'ignored_version_requirements',
+            'ignored_version_requirements', 'rpm_metadata', 'rpm_metadata_error',
             'project', 'project_name', 'dependencies', 'builds',
             'spec_files', 'extras', 'latest_spec',
             'created_at', 'updated_at'
         ]
         read_only_fields = [
             'id', 'project_name', 'dependencies', 'builds',
+            'git_requirement', 'git_commit', 'git_python_version', 'git_build_sources',
             'spec_files', 'extras', 'latest_spec', 'created_at', 'updated_at',
             'build_status', 'build_error_message', 'analyzed_errors',
-            'source_fetched', 'has_build_log',
+            'source_fetched', 'has_build_log', 'rpm_metadata', 'rpm_metadata_error',
         ]
     
     def get_has_build_log(self, obj):
@@ -436,7 +473,7 @@ class PackageUpdateSerializer(serializers.ModelSerializer):
         model = Package
         fields = [
             'version', 'package_type', 'description',
-            'license', 'homepage', 'is_active'
+            'license', 'homepage'
         ]
 
 

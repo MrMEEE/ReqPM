@@ -6,7 +6,13 @@ from typing import List, Dict, Tuple, Optional
 from dataclasses import dataclass
 import logging
 
+from packaging.requirements import InvalidRequirement, Requirement as PackagingRequirement
+
 logger = logging.getLogger(__name__)
+
+
+class RequirementsParseError(ValueError):
+    """A requirement cannot be safely interpreted."""
 
 
 @dataclass
@@ -17,11 +23,14 @@ class Requirement:
     extras: List[str]
     markers: Optional[str] = None
     original_line: str = ""
+    source_url: str = ""
     
     def __str__(self):
         spec_str = ','.join([f"{op}{ver}" for op, ver in self.specs])
         extras_str = f"[{','.join(self.extras)}]" if self.extras else ""
-        return f"{self.name}{extras_str}{spec_str}"
+        source_str = f" @ {self.source_url}" if self.source_url else spec_str
+        marker_str = f"; {self.markers}" if self.markers else ""
+        return f"{self.name}{extras_str}{source_str}{marker_str}"
     
     @property
     def version_spec(self):
@@ -34,15 +43,7 @@ class Requirement:
 class RequirementsParser:
     """Parser for Python requirements files"""
     
-    # Regex patterns
-    REQUIREMENT_PATTERN = re.compile(
-        r'^([a-zA-Z0-9][a-zA-Z0-9._-]*)'  # package name
-        r'(?:\[([a-zA-Z0-9,._-]+)\])?'     # optional extras
-        r'((?:[<>=!~]+[0-9a-zA-Z.*+!]+(?:,[<>=!~]+[0-9a-zA-Z.*+!]+)*)?)'  # version specs
-        r'(?:\s*;\s*(.*))?'                 # optional markers
-    )
-    
-    SPEC_PATTERN = re.compile(r'([<>=!~]+)([0-9a-zA-Z.*+!]+)')
+    SPEC_PATTERN = re.compile(r'(===|~=|==|!=|<=|>=|<|>)([^,\s;()]+)')
     
     def parse_file(self, file_path: str) -> List[Requirement]:
         """
@@ -79,9 +80,13 @@ class RequirementsParser:
                     req = self.parse_requirement(line)
                     if req:
                         requirements.append(req)
+                    elif re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]+\])?\s*@', line):
+                        raise RequirementsParseError(f'Invalid direct requirement: {line}')
                     else:
                         logger.warning(f"Could not parse requirement on line {line_num}: {line}")
         
+        except RequirementsParseError:
+            raise
         except Exception as e:
             logger.error(f"Error parsing requirements file {file_path}: {e}")
         
@@ -98,39 +103,19 @@ class RequirementsParser:
             Requirement object or None
         """
         try:
-            # Remove inline comments
-            if '#' in line:
-                line = line.split('#')[0].strip()
-            
-            match = self.REQUIREMENT_PATTERN.match(line)
-            if not match:
-                return None
-            
-            name = match.group(1)
-            extras_str = match.group(2) or ""
-            specs_str = match.group(3) or ""
-            markers = match.group(4)
-            
-            # Parse extras
-            extras = [e.strip() for e in extras_str.split(',')] if extras_str else []
-            
-            # Parse version specs
-            specs = []
-            if specs_str:
-                for spec_match in self.SPEC_PATTERN.finditer(specs_str):
-                    operator = spec_match.group(1)
-                    version = spec_match.group(2)
-                    specs.append((operator, version))
-            
+            line = re.split(r'\s+#', line, maxsplit=1)[0].strip()
+            parsed = PackagingRequirement(line)
+            spec_text = line.split(';', 1)[0] if not parsed.url else ''
             return Requirement(
-                name=name,
-                specs=specs,
-                extras=extras,
-                markers=markers,
-                original_line=line
+                name=parsed.name,
+                specs=self.SPEC_PATTERN.findall(spec_text),
+                extras=sorted(parsed.extras),
+                markers=str(parsed.marker) if parsed.marker else None,
+                original_line=line,
+                source_url=parsed.url or '',
             )
-        
-        except Exception as e:
+
+        except InvalidRequirement as e:
             logger.error(f"Error parsing requirement '{line}': {e}")
             return None
     
@@ -154,6 +139,8 @@ class RequirementsParser:
             req = self.parse_requirement(line)
             if req:
                 requirements.append(req)
+            elif re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]+\])?\s*@', line):
+                raise RequirementsParseError(f'Invalid direct requirement: {line}')
         
         return requirements
 

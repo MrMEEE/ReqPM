@@ -4,6 +4,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useState, useEffect } from 'react';
 import { packagesAPI } from '../lib/api';
 import DependencyBlockers from '../components/DependencyBlockers';
+import DistributionAvailability from '../components/DistributionAvailability';
 
 export default function Packages() {
   const [searchTerm, setSearchTerm] = useState('');
@@ -131,7 +132,10 @@ export default function Packages() {
                     <td className="px-6 py-4 whitespace-nowrap">
                       <div className="flex items-center">
                         <PackageIcon className="h-5 w-5 text-gray-400 mr-3" />
-                        <span className="text-sm font-medium text-gray-200">{pkg.name}</span>
+                        <div>
+                          <span className="text-sm font-medium text-gray-200">{pkg.name}</span>
+                          <DistributionAvailability pkg={pkg} compact />
+                        </div>
                       </div>
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-300">

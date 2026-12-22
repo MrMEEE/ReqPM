@@ -32,6 +32,13 @@ Unsuccessful AI fixes leave the package failed with its original build logs.
 Queued fixes are recovered by the pending-work monitor; cancelled or superseded
 requests cannot queue another build.
 
+OpenAI-compatible requests ask for JSON mode, falling back only when the
+provider explicitly rejects `response_format`. If an automatic fix or user
+reply is malformed, ambiguous, empty, or produces no applicable change, the
+fixer asks the model to reconsider once. Both exchanges remain visible in AI Conversations;
+the retry still uses the normal action and spec validation. If it also fails,
+the failure is reported rather than choosing an ambiguous proposal.
+
 The existing build worker concurrency and maximum simultaneous builds settings
 are unchanged. **AI Fix Worker Concurrency** defaults to **2** and is independently
 configurable in Settings (1-20 processes); reload workers to apply changes.
@@ -52,6 +59,12 @@ newer dependency does not satisfy an older exact pin. Before starting another
 build, ReqPM rechecks known repository-dependency blockers for an unchanged spec
 and defers the build if any remain unresolved, preserving its previous logs.
 A newer spec revision may retry so corrected requirements can be discovered.
+Changing a package version through the package API invalidates previously built
+direct and transitive dependents across build and runtime links. Their local
+RPM/SRPM artifacts and project-repository copies are removed, their state is
+reset to Not Built, and their fetched sources are preserved. Separately published
+repositories are not changed. The version change is rejected while any affected
+package has an active or queued build, including build-job queue entries.
 Every five minutes, dependency discovery revisits projects with missing or
 dependency-pending packages. This also recovers older failures that never ran
 automatic discovery: missing PyPI build backends are added as transitive packages,
@@ -75,6 +88,42 @@ The panel follows waiting dependencies to expose transitive version conflicts.
 Project-list dependency tooltips retain version-conflicting requirements even
 when the matching dependency is already marked completed.
 
+The project overview includes an unused-dependency review. A daily job and the
+manual scan mark transitive packages not reachable through recorded dependency
+links from direct, main, extra, release, or explicitly kept packages. This is
+only a candidate list: dependencies that have not yet been discovered cannot
+be considered. Keeping a package also protects its recorded dependencies.
+Removal requires confirmation, rechecks the graph and build queues, and removes
+local build outputs and history while preserving fetched source archives.
+Separately published repositories are not changed.
+
+Project build configuration includes an EPEL switch, disabled by default.
+When enabled, both builds and provider checks use the corresponding
+`rhel+epel` Mock target and its signed repository configuration. Changing the
+switch marks existing provider results stale until they are refreshed.
+Additional signed repositories can be entered in project build configuration,
+one `name|https://base-url|https://signing-key-url` per line. Only configure
+repositories and signing keys you trust. Mock enables RPM signature checking
+and HTTPS verification, and both builds and provider scans use the same entries.
+Checks are isolated and cached separately for each repository configuration.
+
+Distribution availability is refreshed after dependency resolution, on demand,
+and periodically. Results compare versioned Python RPM capabilities with the
+recorded requirements, extras, architecture and target Python version. Existing
+packages remain local until explicitly converted. Newly imported or discovered
+packages may be selected automatically only when compatibility is verified and
+neither they nor their dependents have builds or build history; otherwise review
+the result manually. Unrecorded requirements and Git sources are not assumed
+compatible.
+
+Package details allow conversion to a verified distribution provider and back.
+Conversion requires confirmation, removes local build artifacts and invalidates
+dependent builds while preserving source archives. An explicit force option
+permits verified version mismatches and records reversible spec overrides; it
+cannot override missing extras, unknown identity, or requirements of another
+distribution RPM. A stale selection or changed override blocks dependent builds
+until reviewed. Separately published repositories are not modified.
+
 When a discovered transitive dependency has an incompatible version, ReqPM
 selects the highest stable PyPI release satisfying all recorded project build
 requirements and linked consumer constraints. Direct dependencies and active
@@ -94,6 +143,11 @@ project package tables and package listings. Package details include the linked
 requirements and current blocker versions inside the Build status section,
 rather than a separate duplicate panel. Resolved dependencies are omitted.
 
+For PyPI releases published as ZIP source distributions, fallback spec generation
+uses the ZIP extension in `%{pypi_source ...}`, extracts it in `%prep`, and adds
+`unzip` as a build requirement. Existing specs must be updated to match their
+source archive; ZIP files are never renamed to `.tar.gz`.
+
 The AI fixer can explicitly request `disable_shebang_check` with the fixed value
 `brp-mangle-shebangs` when targeted shebang repair cannot address the failure.
 This adds `%undefine __brp_mangle_shebangs` to that package's spec only and records
@@ -106,6 +160,14 @@ AI Build Fixer; both are disabled by default:
 - `insert_lines` inserts up to 40 lines before or after one existing spec line.
   The anchor must match exactly one line, inserted lines cannot add Name, Version,
   Release or Epoch, and repeated insertions at the same position are rejected.
+  The same setting enables `patch_source`, which inserts an exact text replacement
+  into `%prep` after source extraction. It requires a relative source path and
+  exactly one match, and refuses paths outside the extracted tree. The original
+  archive is unchanged; the patch is recorded in the spec and AI conversation.
+  If the path or text cannot be established from the available context, the AI
+  should ask for more information rather than guess. Both actions accept their
+  fields inside `value` or alongside `op`, but reject mixed layouts; all existing
+  validation still applies.
 - `rewrite_spec` replaces the complete spec as a last resort. It must be the only
   action, include Name, Version, Release, `%description` and `%files`, keep the
   main package's Name, Version, Release and Epoch unchanged, and stay below 200 KB.

@@ -47,6 +47,7 @@ INSTALLED_APPS = [
     'backend.apps.packages',
     'backend.apps.builds',
     'backend.apps.repositories',
+    'backend.apps.releases',
     'backend.apps.tasks',
 ]
 
@@ -268,6 +269,19 @@ REQPM = {
     # Concurrent non-build jobs (source fetch, spec generation); these use their
     # own slots so they are never blocked by running builds.
     'MAX_CONCURRENT_TASKS': int(os.getenv('MAX_CONCURRENT_TASKS', '2')),
+    'RELEASE_TEST_VM_DIR': os.getenv('RELEASE_TEST_VM_DIR', '/var/tmp/reqpm-release-tests'),
+    'RELEASE_TEST_LIBVIRT_URI': os.getenv('RELEASE_TEST_LIBVIRT_URI', 'qemu:///system'),
+    'RELEASE_TEST_IMAGE_URL': os.getenv(
+        'RELEASE_TEST_IMAGE_URL',
+        'https://cloud.centos.org/centos/10-stream/x86_64/images/CentOS-Stream-GenericCloud-10-20261215.0.x86_64.qcow2',
+    ),
+    'RELEASE_TEST_IMAGE_SHA256': os.getenv(
+        'RELEASE_TEST_IMAGE_SHA256',
+        '85f792e7758a40b5d14736c423e8f4a23a6f261ae718b2d7e512dfa87cd6eb77',
+    ),
+    'RELEASE_TEST_WEB_HOST': os.getenv('RELEASE_TEST_WEB_HOST', ''),
+    'RELEASE_TEST_WEB_BIND': os.getenv('RELEASE_TEST_WEB_BIND', '0.0.0.0'),
+    'RELEASE_TEST_WEB_PORT': int(os.getenv('RELEASE_TEST_WEB_PORT', '18043')),
 
     # Per-build memory limit enforced via systemd-run cgroup (e.g. '8G', '4096M').
     # Set to None / leave unset to apply no limit.

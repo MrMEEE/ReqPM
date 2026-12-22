@@ -7,6 +7,12 @@ from django.utils.translation import gettext_lazy as _
 from backend.apps.projects.models import Project
 
 
+class PackageQuerySet(models.QuerySet):
+    def exclude_releases(self):
+        """Project dependency packages only (hide packages backing a Release)."""
+        return self.exclude(package_type='release')
+
+
 class Package(models.Model):
     """
     Represents an RPM package (from requirements or main project)
@@ -15,6 +21,7 @@ class Package(models.Model):
         DEPENDENCY = 'dependency', _('Dependency')
         MAIN = 'main', _('Main Project')
         EXTRA = 'extra', _('Extra Package')
+        RELEASE = 'release', _('Release')
     
     class Status(models.TextChoices):
         PENDING = 'pending', _('Pending')
@@ -79,6 +86,25 @@ class Package(models.Model):
         default=False,
         help_text=_('True if package is directly listed in requirements files, False if indirect dependency')
     )
+    cleanup_keep = models.BooleanField(default=False)
+    cleanup_candidate = models.BooleanField(default=False)
+    direct_requirements = models.JSONField(default=list, blank=True)
+    distribution_providers = models.JSONField(default=list, blank=True)
+    distribution_checked_at = models.DateTimeField(null=True, blank=True)
+    distribution_error = models.TextField(blank=True)
+    distribution_config = models.JSONField(default=dict, blank=True)
+    distribution_input_hash = models.CharField(max_length=64, blank=True)
+    distribution_selection = models.JSONField(default=dict, blank=True)
+    distribution_auto_select_pending = models.BooleanField(default=False)
+    git_requirement = models.TextField(
+        blank=True,
+        help_text=_('Git source URL, requested ref and optional source subdirectory'),
+    )
+    git_commit = models.CharField(max_length=40, blank=True)
+    git_archive_sha256 = models.CharField(max_length=64, blank=True)
+    git_python_version = models.CharField(max_length=100, blank=True)
+    git_metadata = models.JSONField(default=dict, blank=True)
+    requested_extras = models.JSONField(default=list, blank=True)
     
     # Status
     status = models.CharField(
@@ -116,6 +142,7 @@ class Package(models.Model):
             ('building', 'Building'),
             ('fixing', 'Fixing'),
             ('completed', 'Completed'),
+            ('not_required', 'Provided by distribution'),
             ('failed', 'Failed'),
             ('missing_packages', 'Missing Packages'),
         ],
@@ -148,6 +175,8 @@ class Package(models.Model):
     )
     srpm_path = models.CharField(max_length=500, blank=True, null=True)
     rpm_path = models.CharField(max_length=500, blank=True, null=True)
+    rpm_metadata = models.JSONField(default=list, blank=True)
+    rpm_metadata_error = models.TextField(blank=True)
     
     # Timestamps
     created_at = models.DateTimeField(auto_now_add=True)
@@ -157,6 +186,12 @@ class Package(models.Model):
         null=True, blank=True,
         help_text=_('When sources were last successfully fetched')
     )
+
+    objects = PackageQuerySet.as_manager()
+
+    @property
+    def is_release(self) -> bool:
+        return self.package_type == self.PackageType.RELEASE
 
     def archive_build_logs(self) -> None:
         """Move the current attempt logs to the last-attempt fields and clear them."""
@@ -196,30 +231,53 @@ class Package(models.Model):
     @property
     def source_fetched(self):
         """Check if source file has been downloaded."""
-        # Check the filesystem even when a prior fetch timestamp exists: sources
-        # may have been removed outside the normal artifact-cleanup path.
+        return self._existing_source_path() is not None
+
+    def _existing_source_path(self):
         from pathlib import Path
-        sources_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / self.name
+        from backend.core.source_archives import is_source_archive
+
+        if self.git_requirement:
+            if not self.git_commit:
+                return None
+            source = self.source_directory / f'{self.name}-{self.git_commit}.tar.gz'
+            try:
+                return source if source.is_file() and source.stat().st_size else None
+            except FileNotFoundError:
+                return None
+        sources_dir = self.source_directory
         if not sources_dir.exists():
-            return False
-        archive_extensions = ('.tar.gz', '.tar.bz2', '.zip', '.whl', '.tar.xz')
+            return None
         for f in sources_dir.iterdir():
-            if f.is_file() and any(f.name.endswith(ext) for ext in archive_extensions):
-                return True
-        return False
+            if not is_source_archive(f.name) or not f.is_file():
+                continue
+            try:
+                if f.stat().st_size > 0:
+                    return f
+            except FileNotFoundError:
+                continue
+        return None
     
     @property
     def source_path(self):
         """Get the path to the source file"""
+        source = self._existing_source_path()
+        if source is not None:
+            return str(source)
+        filename = (
+            f'{self.name}-{self.git_commit}.tar.gz'
+            if self.git_requirement and self.git_commit else f'{self.name}-{self.version}.tar.gz'
+        )
+        return str(self.source_directory / filename)
+
+    @property
+    def source_directory(self):
         from pathlib import Path
-        sources_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / self.name
-        if sources_dir.exists():
-            # Find the actual source file
-            archive_extensions = ('.tar.gz', '.tar.bz2', '.zip', '.whl', '.tar.xz')
-            for f in sources_dir.iterdir():
-                if f.is_file() and any(f.name.endswith(ext) for ext in archive_extensions):
-                    return str(f)
-        return str(sources_dir / f"{self.name}-{self.version}.tar.gz")
+
+        root = Path(settings.REQPM['BUILD_DIR'])
+        if self.git_requirement:
+            return root / 'git_sources' / str(self.project_id) / str(self.pk)
+        return root / 'sources' / self.name
 
 
 class PackageDependency(models.Model):
@@ -261,6 +319,20 @@ class PackageDependency(models.Model):
     
     def __str__(self):
         return f"{self.package.name} -> {self.depends_on.name}"
+
+
+class GitBuildSource(models.Model):
+    """Source provenance for one attempted Git-backed package build."""
+    package = models.ForeignKey(Package, on_delete=models.CASCADE, related_name='git_build_sources')
+    requirement = models.TextField()
+    commit = models.CharField(max_length=40)
+    archive_sha256 = models.CharField(max_length=64)
+    python_version = models.CharField(max_length=100)
+    started_at = models.DateTimeField()
+
+    class Meta:
+        db_table = 'git_build_sources'
+        ordering = ['-started_at']
 
 
 class PackageBuild(models.Model):

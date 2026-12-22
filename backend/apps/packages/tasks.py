@@ -9,6 +9,7 @@ import time
 
 from backend.core.spec_generator import SpecFileGenerator
 from backend.core.pypi_client import PyPIClient
+from backend.plugins.builders.mock import mock_target
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +32,15 @@ def _normalize_source0_to_pypi_macro(spec_content: str, package) -> tuple[str, b
 
     source_expr = m.group(1).strip()
     if source_expr.startswith('%{pypi_source'):
+        if not re.fullmatch(r'%\{pypi_source(?:\s+[A-Za-z0-9._+-]+)?\}', source_expr):
+            return content, False
         desired = f'Source0:        %{{pypi_source {pypi_name}}}'
         new_content = re.sub(r'^Source0:\s*.+$', desired, content, flags=re.MULTILINE, count=1)
         return new_content, new_content != content
 
     # Convert only clearly PyPI-style literal source definitions.
+    if source_expr.split('?', 1)[0].endswith('.zip'):
+        return content, False
     is_pypi_literal = (
         ('%{version}' in source_expr and re.search(r'\.tar\.(gz|bz2|xz)|\.zip', source_expr))
         or 'pythonhosted.org' in source_expr
@@ -56,7 +61,7 @@ def _ensure_spec_source0_macro(package, spec_revision, reason: str = 'runtime'):
     """
     from backend.apps.packages.models import SpecFileRevision
 
-    if not spec_revision:
+    if not spec_revision or getattr(package, 'is_release', False) or getattr(package, 'git_requirement', ''):
         return spec_revision
 
     normalized_content, changed = _normalize_source0_to_pypi_macro(spec_revision.content, package)
@@ -71,6 +76,27 @@ def _ensure_spec_source0_macro(package, spec_revision, reason: str = 'runtime'):
     log_package(package.id, 'info', 'Auto-normalized Source0 to pypi_source macro')
     logger.info(f"Auto-normalized Source0 for {package.name} (rev {spec_revision.id} -> {new_rev.id})")
     return new_rev
+
+
+def _ensure_dependency_spec_rules(package, spec_revision, rhel_version=None):
+    """Apply narrowly scoped RPM naming and compatibility rules before building."""
+    if not spec_revision or package.is_release:
+        return spec_revision
+    from backend.apps.packages.models import SpecFileRevision
+    from backend.core.rpm_naming import normalize_python_rpm_names
+    from backend.core.setuptools_scm_compat import fix_setuptools_scm_compat
+
+    content = normalize_python_rpm_names(spec_revision.content)
+    content = fix_setuptools_scm_compat(content, package.python_name or package.name,
+                                         package.version, rhel_version or package.project.rhel_version)
+    if content == spec_revision.content:
+        return spec_revision
+    revision = SpecFileRevision.objects.create(
+        package=package, content=content,
+        commit_message='Auto-fix RPM names and verified compatibility rules',
+    )
+    log_package(package.id, 'info', 'Applied RPM naming and compatibility rules before build')
+    return revision
 
 
 def _extract_extras_from_pypi_info(info: dict) -> dict[str, list[str]]:
@@ -118,6 +144,7 @@ def send_package_update(package_id: int):
         from backend.apps.packages.models import Package
         
         from backend.apps.packages.serializers import PackageStatusSerializer
+        from backend.apps.packages.distribution_conversion import dependency_satisfied
 
         package = Package.objects.get(id=package_id)
         channel_layer = get_channel_layer()
@@ -147,6 +174,12 @@ def send_package_update(package_id: int):
                         'source_fetched': package.source_fetched,
                         'source_path': package.source_path,
                         'build_status': package.build_status,
+                        'distribution_selection': package.distribution_selection,
+                        'distribution_providers': package.distribution_providers,
+                        'distribution_checked_at': package.distribution_checked_at.isoformat() if package.distribution_checked_at else None,
+                        'distribution_error': package.distribution_error,
+                        'distribution_stale': status_serializer.get_distribution_stale(package),
+                        'distribution_usable': status_serializer.get_distribution_usable(package),
                         'build_started_at': package.build_started_at.isoformat() if package.build_started_at else None,
                         'build_completed_at': package.build_completed_at.isoformat() if package.build_completed_at else None,
                         'build_error_message': package.build_error_message,
@@ -157,7 +190,7 @@ def send_package_update(package_id: int):
                             dep.depends_on.name
                             for dep in package.dependencies.select_related('depends_on').all()
                             if dep.depends_on
-                            and dep.depends_on.build_status not in ('completed', 'not_required')
+                            and not dependency_satisfied(dep.depends_on)
                         ] if package.build_status == 'waiting_for_deps' else [],
                         'dependency_blockers': dependency_blockers,
                         'status_detail': status_detail,
@@ -207,13 +240,45 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
         with task_limiter.try_acquire(f"spec_{package_id}"):
             from backend.apps.packages.models import Package, SpecFileRevision
             from backend.apps.projects.tasks import log_project
+            from backend.apps.packages.version_invalidation import lock_project_builds
             
             package = Package.objects.get(id=package_id)
+            initial_version = package.version
+
+            if package.distribution_selection:
+                logger.info("Skipping spec generation for distribution package %s", package_id)
+                return
+            if package.is_release:
+                log_package(package_id, 'info', "Release packages use their own spec; skipping PyPI spec generation")
+                return
             
             # Check if spec file already exists
             if not force and SpecFileRevision.objects.filter(package=package).exists():
                 logger.info(f"Spec file already exists for package {package_id}")
                 log_package(package_id, 'info', "Spec file already exists, skipping generation")
+                return
+
+            if package.git_requirement:
+                from backend.core.git_spec import generate_git_spec
+                if not package.git_commit or not package.git_metadata:
+                    raise ValueError('Git source metadata has not been prepared; fetch sources first')
+                content = generate_git_spec(
+                    package.name, package.git_commit, package.git_metadata, package.enabled_extras,
+                )
+                SpecFileRevision.objects.create(
+                    package=package, content=content,
+                    commit_message=f'Git source {package.git_commit}',
+                )
+                package.status = 'ready'
+                package.status_message = f'Git spec generated for commit {package.git_commit}'
+                package.save(update_fields=['status', 'status_message'])
+                send_package_update(package_id)
+                log_package(package_id, 'info', package.status_message)
+                if auto_fetch and not package.source_fetched:
+                    fetch_package_source_task.delay(package_id, auto_build=auto_build)
+                elif auto_build:
+                    Package.objects.filter(pk=package_id, build_status='not_built').update(build_status='pending')
+                    build_single_package_task.delay(package_id)
                 return
             
             log_project(package.project_id, 'debug', f"Generating spec file for {package.name}...")
@@ -236,35 +301,42 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
                 logger.error(f"Could not fetch metadata for package {package.name}")
                 return
             
-            # Update package information
-            if not package.version and pkg_info.version:
-                package.version = pkg_info.version
-                package.save()
-                log_package(package_id, 'debug', f"Updated package version to {pkg_info.version}")
-            
-            # Store the canonical Python package name from PyPI tarball (may differ from normalized RPM name)
-            # Extract from source tarball filename as PyPI metadata name may use hyphens while tarball uses underscores
-            if not package.python_name and pkg_info.source_url:
-                import os
-                import re
-                tarball_name = os.path.basename(pkg_info.source_url)
-                # Extract package name from tarball: package_name-version.tar.gz
-                match = re.match(r'^(.+?)-(\d+.*?)\.tar\.gz$', tarball_name)
-                if match:
-                    python_name = match.group(1)
-                    package.python_name = python_name
-                    package.save(update_fields=['python_name'])
-                    log_package(package_id, 'debug', f"Stored Python package name from tarball: {python_name}")
-                else:
-                    log_package(package_id, 'warning', f"Could not parse tarball name: {tarball_name}")
+            with lock_project_builds(package.project_id):
+                package.refresh_from_db()
+                if package.distribution_selection or package.version != initial_version:
+                    logger.info("Skipping superseded spec generation for package %s", package_id)
+                    return
+                if not package.version and pkg_info.version:
+                    package.version = pkg_info.version
+                    package.save(update_fields=['version'])
+                    log_package(package_id, 'debug', f"Updated package version to {pkg_info.version}")
+                if not package.python_name and pkg_info.source_url:
+                    import re
+                    tarball_name = os.path.basename(pkg_info.source_url)
+                    match = re.match(r'^(.+?)-(\d+.*?)\.tar\.gz$', tarball_name)
+                    if match:
+                        package.python_name = match.group(1)
+                        package.save(update_fields=['python_name'])
+                        log_package(package_id, 'debug', f"Stored Python package name from tarball: {package.python_name}")
+                    else:
+                        log_package(package_id, 'warning', f"Could not parse tarball name: {tarball_name}")
+                generation_version = package.version
 
             # Detect build system (only if not already set by user)
             build_system = package.build_system if package.build_system != 'unknown' else 'unknown'
             if build_system == 'unknown':
                 log_package(package_id, 'debug', "Detecting build system from PyPI...")
                 build_system = pypi_client.detect_build_system(package.name, pkg_info.version)
-                package.build_system = build_system
-                package.save(update_fields=['build_system'])
+                with lock_project_builds(package.project_id):
+                    package.refresh_from_db()
+                    if package.distribution_selection or package.version != generation_version:
+                        logger.info("Skipping superseded spec generation for package %s", package_id)
+                        return
+                    if package.build_system == 'unknown':
+                        package.build_system = build_system
+                        package.save(update_fields=['build_system'])
+                    else:
+                        build_system = package.build_system
                 log_package(package_id, 'info', f"Detected build system: {build_system}")
             else:
                 log_package(package_id, 'debug', f"Using stored build system: {build_system}")
@@ -288,20 +360,23 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
             
             # Create spec file revision
             from backend.core.spec_generator import ensure_enabled_extras
-            spec_content = ensure_enabled_extras(
-                spec_content, list(package.extras.filter(enabled=True).values_list('name', flat=True)),
-            )
-            SpecFileRevision.objects.create(
-                package=package,
-                content=spec_content,
-                commit_message=f"Initial spec file generated from PyPI metadata for version {pkg_info.version}",
-                created_by=None  # System generated
-            )
-            
-            # Update package status to ready
-            package.status = 'ready'
-            package.status_message = f"Spec file generated for version {pkg_info.version}"
-            package.save()
+            with lock_project_builds(package.project_id):
+                package.refresh_from_db()
+                if package.distribution_selection or package.version != generation_version:
+                    logger.info("Skipping superseded spec generation for package %s", package_id)
+                    return
+                spec_content = ensure_enabled_extras(
+                    spec_content, list(package.extras.filter(enabled=True).values_list('name', flat=True)),
+                )
+                SpecFileRevision.objects.create(
+                    package=package,
+                    content=spec_content,
+                    commit_message=f"Initial spec file generated from PyPI metadata for version {pkg_info.version}",
+                    created_by=None,
+                )
+                package.status = 'ready'
+                package.status_message = f"Spec file generated for version {pkg_info.version}"
+                package.save(update_fields=['status', 'status_message'])
             
             # Send WebSocket update
             send_package_update(package_id)
@@ -330,6 +405,7 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
             elif auto_build:
                 # Sources already fetched — queue build directly
                 try:
+                    Package.objects.filter(pk=package_id, build_status='not_built').update(build_status='pending')
                     build_single_package_task.apply_async(args=[package_id], countdown=5)
                     log_package(package_id, 'info', 'Spec generated; build queued automatically')
                     logger.info(f"Auto-queued build for new dependency package {package_id}")
@@ -361,6 +437,9 @@ def update_package_metadata_task(self, package_id: int):
         from backend.apps.packages.models import Package
         
         package = Package.objects.get(id=package_id)
+        if package.git_requirement:
+            log_package(package_id, 'info', 'Git metadata is pinned to its source commit; fetch sources to refresh')
+            return
         
         # Fetch latest metadata
         pypi_client = PyPIClient()
@@ -375,7 +454,7 @@ def update_package_metadata_task(self, package_id: int):
         package.description = pkg_info.summary
         package.license = pkg_info.license
         package.homepage = pkg_info.home_page
-        package.save()
+        package.save(update_fields=['latest_version', 'description', 'license', 'homepage'])
         
         logger.info(f"Updated metadata for package {package_id}")
     
@@ -400,6 +479,15 @@ def sync_package_extras_task(self, package_id: int):
         import requests
         
         package = Package.objects.get(id=package_id)
+        if package.git_requirement:
+            if not package.git_commit or not package.git_metadata:
+                raise ValueError('Git source metadata has not been prepared')
+            for name, dependencies in package.git_metadata['extras'].items():
+                extra, _ = PackageExtra.objects.get_or_create(package=package, name=name)
+                extra.dependencies = ', '.join(dependencies)
+                extra.save(update_fields=['dependencies'])
+            log_package(package_id, 'info', f'Extras synchronized from Git commit {package.git_commit}')
+            return
         log_package(package_id, 'info', f"Syncing extras from PyPI...")
         
         # Fetch metadata from PyPI JSON API
@@ -414,26 +502,35 @@ def sync_package_extras_task(self, package_id: int):
         # Extract extras from provides_extra and requires_dist markers.
         info = data.get('info', {})
         extras_data = _extract_extras_from_pypi_info(info)
+        from packaging.utils import canonicalize_name
+        normalized_extras = {canonicalize_name(name): dependencies for name, dependencies in extras_data.items()}
+        requested = {canonicalize_name(name) for name in package.requested_extras}
+        missing_requested = requested - set(normalized_extras)
+        if missing_requested:
+            raise ValueError(f"PyPI metadata does not define requested extras: {', '.join(sorted(missing_requested))}")
+        extras_data = normalized_extras
         
         # Create or update PackageExtra records
         created_count = 0
         updated_count = 0
+        existing_by_name = {}
+        for extra in PackageExtra.objects.filter(package=package):
+            name = canonicalize_name(extra.name)
+            if name in existing_by_name:
+                raise ValueError(f'Conflicting existing extras: {name}')
+            existing_by_name[name] = extra
         
         for extra_name, dependencies in extras_data.items():
             deps_str = ', '.join(dependencies) if dependencies else ''
-            
-            extra, created = PackageExtra.objects.get_or_create(
-                package=package,
-                name=extra_name,
-                defaults={'dependencies': deps_str}
-            )
-            
-            if created:
+            extra = existing_by_name.get(extra_name)
+            if extra is None:
+                PackageExtra.objects.create(package=package, name=extra_name, dependencies=deps_str)
                 created_count += 1
                 log_package(package_id, 'debug', f"Created extra: {extra_name}")
             else:
                 # Update dependencies if changed
-                if extra.dependencies != deps_str:
+                if extra.dependencies != deps_str or extra.name != extra_name:
+                    extra.name = extra_name
                     extra.dependencies = deps_str
                     extra.save()
                     updated_count += 1
@@ -443,7 +540,7 @@ def sync_package_extras_task(self, package_id: int):
         existing_extras = PackageExtra.objects.filter(package=package)
         deleted_count = 0
         for extra in existing_extras:
-            if extra.name not in extras_data:
+            if canonicalize_name(extra.name) not in extras_data:
                 extra.delete()
                 deleted_count += 1
                 log_package(package_id, 'debug', f"Removed extra: {extra.name}")
@@ -456,11 +553,13 @@ def sync_package_extras_task(self, package_id: int):
             )
             from backend.apps.projects.tasks import resolve_dependencies_task
 
-            cleanup = wipe_package_artifacts_for_rebuild(package, reason='sync-extras-added-removed')
-            reset_package_build_state(package)
-
-            # Regenerate spec and re-resolve project dependencies when extra set changes.
-            generate_spec_file_task.delay(package.id, force=True)
+            from backend.apps.packages.version_invalidation import lock_project_builds
+            with lock_project_builds(package.project_id):
+                package.refresh_from_db()
+                if not package.distribution_selection:
+                    cleanup = wipe_package_artifacts_for_rebuild(package, reason='sync-extras-added-removed')
+                    reset_package_build_state(package)
+                    generate_spec_file_task.delay(package.id, force=True)
             resolve_dependencies_task.delay(package.project.id)
         
         log_message = f"Synced extras: {created_count} created, {updated_count} updated, {deleted_count} removed"
@@ -500,7 +599,7 @@ def scan_packages_for_missing_extras_task(self, project_id: int | None = None):
     timeout = int(settings.REQPM.get('EXTRAS_SCAN_REQUEST_TIMEOUT', 8))
     max_requeues = int(settings.REQPM.get('EXTRAS_SCAN_MAX_REQUEUES', 0))
 
-    packages_qs = Package.objects.all().only('id', 'name', 'version', 'project_id')
+    packages_qs = Package.objects.exclude_releases().filter(git_requirement='').only('id', 'name', 'version', 'project_id')
     if project_id is not None:
         packages_qs = packages_qs.filter(project_id=project_id)
 
@@ -595,7 +694,7 @@ def generate_all_spec_files_task(project_id: int, only_missing: bool = False):
     from backend.apps.packages.models import Package
     from backend.apps.projects.models import ProjectLog
     
-    packages = Package.objects.filter(project_id=project_id)
+    packages = Package.objects.filter(project_id=project_id).exclude_releases()
     if only_missing:
         packages = packages.filter(spec_revisions__isnull=True).distinct()
     
@@ -622,7 +721,7 @@ def check_package_updates_task(project_id: int):
     """
     from backend.apps.packages.models import Package
     
-    packages = Package.objects.filter(project_id=project_id)
+    packages = Package.objects.filter(project_id=project_id).exclude_releases().filter(git_requirement='')
     
     pypi_client = PyPIClient()
     updates_found = 0
@@ -660,6 +759,26 @@ def fetch_package_source_task(self, package_id: int, auto_build: bool = False):
         # Acquire job slot with concurrency limiting
         with task_limiter.try_acquire(f"fetch_{package_id}"):
             package = Package.objects.get(id=package_id)
+
+            if package.distribution_selection:
+                logger.info("Skipping source fetch for distribution package %s", package_id)
+                return
+            if package.is_release:
+                from backend.apps.releases.tasks import prepare_release_sources_task
+                prepare_release_sources_task.delay(package_id=package_id, auto_build=auto_build)
+                return
+
+            if package.git_requirement:
+                from backend.apps.packages.git_sources import refresh_git_source
+                _, new_dependencies = refresh_git_source(package)
+                for dependency_id in new_dependencies:
+                    prepare_discovered_dependency_task.delay(dependency_id, auto_build=False)
+                log_package(package_id, 'info', f'Fetched Git commit {package.git_commit}')
+                send_package_update(package_id)
+                if auto_build:
+                    Package.objects.filter(pk=package_id, build_status='not_built').update(build_status='pending')
+                    build_single_package_task.delay(package_id)
+                return
             
             # Check if spec file exists
             spec_revision = SpecFileRevision.objects.filter(
@@ -693,9 +812,10 @@ def fetch_package_source_task(self, package_id: int, auto_build: bool = False):
                 sources_dir=str(sources_dir)
             )
             
-            archive_extensions = ('.tar.gz', '.tar.bz2', '.tar.xz', '.tgz', '.zip', '.whl')
+            from backend.core.source_archives import is_source_archive, valid_source_archive
+
             has_source_archive = any(
-                path.is_file() and path.name.lower().endswith(archive_extensions)
+                path.is_file() and is_source_archive(path.name) and valid_source_archive(path)
                 for path in sources_dir.iterdir()
             )
             if fetch_result.success and has_source_archive:
@@ -713,6 +833,7 @@ def fetch_package_source_task(self, package_id: int, auto_build: bool = False):
 
                 if auto_build:
                     try:
+                        Package.objects.filter(pk=package_id, build_status='not_built').update(build_status='pending')
                         build_single_package_task.delay(package_id)
                         log_package(package_id, 'info', 'Sources fetched; build queued automatically')
                         logger.info(f"Auto-queued build after fetch for package {package_id}")
@@ -720,7 +841,7 @@ def fetch_package_source_task(self, package_id: int, auto_build: bool = False):
                         logger.warning(f"Failed to auto-queue build after fetch for package {package_id}: {build_err}")
             else:
                 error_message = fetch_result.error_message or (
-                    'Source fetch completed without producing a source archive'
+                    'Source fetch completed without producing a valid source archive'
                     if fetch_result.success
                     else 'Unknown source fetch error'
                 )
@@ -799,6 +920,12 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             from backend.apps.projects.tasks import log_project
             
             package = Package.objects.get(id=package_id)
+            if package.distribution_selection:
+                logger.info("Ignoring build for distribution-provided package %s", package_id)
+                return
+            if package.build_status == 'not_built':
+                logger.info("Ignoring unqueued build for package %s", package_id)
+                return
             continuation = package.autofix_context
             if autofix_token and (
                 continuation.get('token') != autofix_token
@@ -813,29 +940,73 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             project = package.project
             rhel_version = project.rhel_version
 
+            if package.git_requirement:
+                from backend.apps.packages.git_sources import refresh_git_source
+                changed, new_dependencies = refresh_git_source(package, allow_queued_package=True)
+                for dependency_id in new_dependencies:
+                    prepare_discovered_dependency_task.delay(dependency_id, auto_build=False)
+                if changed:
+                    autofix_token = ''
+                    continuation = {}
+                log_package(package_id, 'info', f'Building Git commit {package.git_commit}')
+
             if _defer_known_dependency_blockers(package):
                 return
-            
-            # Preserve the previous attempt while preparing a clean build log.
-            package.archive_build_logs()
-            # Update status to pending
-            package.build_status = 'pending'
-            package.build_started_at = None
-            package.build_completed_at = None
-            package.build_error_message = ''
-            package.build_dependency_repo_url = ''
-            package.srpm_path = ''
-            package.rpm_path = ''
-            package.save()
-            send_package_update(package_id)
-            
+
+            from backend.apps.packages.version_invalidation import lock_project_builds
+            previous_version = package.version
+            previous_git_commit = package.git_commit
+            with lock_project_builds(project.id):
+                package.refresh_from_db()
+                if (
+                    package.version != previous_version
+                    or package.git_commit != previous_git_commit
+                    or package.distribution_selection
+                    or package.build_status == 'not_built'
+                    or (package.git_requirement and package.build_status in ('building', 'fixing', 'completed'))
+                    or (autofix_token and (
+                        package.build_status != 'pending'
+                        or package.autofix_context.get('token') != autofix_token
+                        or package.autofix_context.get('phase') != 'rebuild'
+                    ))
+                ):
+                    logger.info("Ignoring superseded build for package %s", package_id)
+                    return
+                from backend.apps.packages.distribution_conversion import dependency_satisfied
+                unavailable = [
+                    relation.depends_on.name
+                    for relation in package.dependencies.select_related('depends_on__project')
+                    if relation.depends_on.distribution_selection
+                    and not dependency_satisfied(relation.depends_on)
+                ]
+                if unavailable:
+                    package.build_status = 'waiting_for_deps'
+                    package.build_error_message = 'Distribution provider requires review: ' + ', '.join(unavailable)
+                    package.save(update_fields=['build_status', 'build_error_message'])
+                    send_package_update(package_id)
+                    return
+                package.archive_build_logs()
+                package.autofix_context = {}
+                package.build_status = 'building'
+                package.build_started_at = timezone.now()
+                package.build_completed_at = None
+                package.build_error_message = ''
+                package.build_dependency_repo_url = ''
+                package.srpm_path = ''
+                package.rpm_path = ''
+                package.rpm_metadata = []
+                package.rpm_metadata_error = ''
+                package.save()
+                if package.git_requirement:
+                    from backend.apps.packages.models import GitBuildSource
+                    GitBuildSource.objects.create(
+                        package=package, requirement=package.git_requirement,
+                        commit=package.git_commit, archive_sha256=package.git_archive_sha256,
+                        python_version=package.git_python_version, started_at=package.build_started_at,
+                    )
+
             log_project(project.id, 'info', f"Starting build for {package.name} (RHEL {rhel_version})...")
             log_package(package_id, 'info', f"Starting build for RHEL {rhel_version}...")
-            
-            # Update status to building
-            package.build_status = 'building'
-            package.build_started_at = timezone.now()
-            package.save()
             send_package_update(package_id)
             
             # Get builder
@@ -874,7 +1045,11 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                 generate_spec_file_task.delay(package_id, force=True, auto_fetch=False, auto_build=True)
                 return
 
+            if package.git_requirement:
+                from backend.core.git_spec import validate_git_source_spec
+                validate_git_source_spec(spec_revision.content, package.name, package.git_commit)
             spec_revision = _ensure_spec_source0_macro(package, spec_revision, reason='build-start')
+            spec_revision = _ensure_dependency_spec_rules(package, spec_revision)
             
             # Prepare build directory
             build_dir = Path(settings.REQPM['BUILD_DIR']) / 'package_builds' / str(package_id)
@@ -889,7 +1064,34 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             # Copy sources from project source directory to build directory
             # NOTE: skip .spec files — the authoritative spec comes from SpecFileRevision,
             # and any stale .spec in the sources dir must not overwrite it.
-            sources_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / package.name
+            sources_dir = package.source_directory
+
+            if package.git_requirement:
+                import hashlib
+                source_path = Path(package.source_path)
+                if not source_path.is_file():
+                    raise ValueError(f'Git source archive is missing for commit {package.git_commit}')
+                with source_path.open('rb') as source_file:
+                    checksum = hashlib.file_digest(source_file, 'sha256').hexdigest()
+                if checksum != package.git_archive_sha256:
+                    raise ValueError(f'Git source archive checksum mismatch for commit {package.git_commit}')
+
+            if package.is_release and not package.source_fetched:
+                from backend.apps.releases.models import Release
+                from backend.apps.releases.tasks import prepare_release_sources
+                _release = Release.objects.filter(package_id=package.id).first()
+                if _release is not None:
+                    log_package(package_id, 'info', "Release sources missing; preparing them from git")
+                    try:
+                        prepare_release_sources(_release)
+                    except Exception as prep_exc:
+                        package.build_status = 'failed'
+                        package.build_completed_at = timezone.now()
+                        package.build_error_message = f"Release source preparation failed: {prep_exc}"
+                        package.save()
+                        send_package_update(package_id)
+                        log_package(package_id, 'error', package.build_error_message)
+                        return
             
             if not sources_dir.exists():
                 logger.warning(f"Sources not found for {package.name} at {sources_dir}; creating and fetching")
@@ -931,13 +1133,16 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             # differ from the tarball name referenced by Source0 in the spec.
             logger.info(f"Copying sources for {package.name} from {sources_dir} to {build_dir}")
             import re
+            from backend.core.source_archives import ARCHIVE_SUFFIXES, is_source_archive, parse_pypi_source, valid_source_archive
             try:
-                archive_suffixes = ('.tar.gz', '.tar.bz2', '.tar.xz', '.zip', '.tgz', '.whl')
-
-                def _copy_sources_and_create_aliases() -> list[Path]:
+                def _copy_sources_and_create_aliases() -> tuple[list[Path], list[str]]:
                     copied = []
                     for source_file in sources_dir.glob('*'):
                         if source_file.is_file() and source_file.suffix != '.spec':
+                            if is_source_archive(source_file.name) and not valid_source_archive(source_file):
+                                log_package(package_id, 'warning', f"Invalid source archive: {source_file.name}")
+                                logger.warning("Skipping invalid source archive: %s", source_file)
+                                continue
                             dest_path = build_dir / source_file.name
                             shutil.copy2(source_file, dest_path)
                             copied.append(dest_path)
@@ -951,11 +1156,11 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                             continue
                         source_expr = m.group(1).strip()
 
-                        # Handle %{pypi_source pkg-name}
-                        pypi_m = re.search(r'%\{pypi_source\s+([^}\s]+)\}', source_expr)
-                        if pypi_m:
-                            pypi_name = pypi_m.group(1).strip()
-                            expected_source_names.append(f"{pypi_name}-{package.version}.tar.gz")
+                        if source_expr.startswith('%{pypi_source'):
+                            pypi_name, source_version, extension, _ = parse_pypi_source(
+                                source_expr, package.python_name or package.name, package.version,
+                            )
+                            expected_source_names.append(f"{pypi_name}-{source_version}.{extension}")
                             continue
 
                         # Ignore unsupported macros we cannot expand reliably.
@@ -969,20 +1174,27 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
 
                     # Ensure expected source filenames exist by creating aliases when needed.
                     if expected_source_names:
-                        tar_candidates = [p for p in copied if p.name.endswith(archive_suffixes)]
+                        tar_candidates = [p for p in copied if is_source_archive(p.name)]
+                        copied_names = {p.name for p in copied}
+
+                        def normalized_archive_name(name):
+                            lower = name.lower()
+                            suffix = next((ext for ext in ARCHIVE_SUFFIXES if lower.endswith(ext)), None)
+                            if not suffix:
+                                return None
+                            return re.sub(r'[-_.]+', '-', lower[:-len(suffix)]), suffix
+
                         for expected in dict.fromkeys(expected_source_names):
                             expected_path = build_dir / expected
-                            if expected_path.exists():
+                            if expected in copied_names:
                                 continue
-
-                            # Only alias archives whose filename contains the current package
-                            # version.  Using a wrong-version archive as an alias would create
-                            # a mismatched tarball (e.g. docutils-0.22.4 aliased as
-                            # docutils-0.23.tar.gz) causing %setup to fail because the
-                            # extracted directory name won't match what the spec expects.
-                            preferred = [p for p in tar_candidates if package.version in p.name]
-                            candidate = preferred[0] if preferred else None
-                            if candidate:
+                            normalized = normalized_archive_name(expected)
+                            candidates = [
+                                p for p in tar_candidates
+                                if normalized and normalized_archive_name(p.name) == normalized
+                            ]
+                            if len(candidates) == 1:
+                                candidate = candidates[0]
                                 shutil.copy2(candidate, expected_path)
                                 logger.info(f"Created source alias: {candidate.name} -> {expected}")
                                 log_package(package_id, 'debug', f"Created source alias: {candidate.name} -> {expected}")
@@ -990,9 +1202,13 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
 
                     return copied, list(dict.fromkeys(expected_source_names))
 
+                def _missing_expected(copied, expected):
+                    copied_names = {path.name for path in copied}
+                    return [name for name in expected if name not in copied_names]
+
                 copied_sources, expected_names = _copy_sources_and_create_aliases()
-                missing_expected = [n for n in expected_names if not (build_dir / n).exists()]
-                if missing_expected or not any(p.name.endswith(archive_suffixes) for p in copied_sources):
+                missing_expected = _missing_expected(copied_sources, expected_names)
+                if missing_expected or not any(is_source_archive(p.name) for p in copied_sources):
                     # Some failed packages have an existing sources directory but no
                     # source archives in it (or only stale wrong-version archives);
                     # fetch the correct version directly from SourceN spec entries.
@@ -1007,8 +1223,11 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                     if not fetch_result.success:
                         raise RuntimeError(fetch_result.error_message or "Source fetch failed")
 
-                    copied_sources, _ = _copy_sources_and_create_aliases()
-                    if not any(p.name.endswith(archive_suffixes) for p in copied_sources):
+                    copied_sources, expected_names = _copy_sources_and_create_aliases()
+                    missing_expected = _missing_expected(copied_sources, expected_names)
+                    if missing_expected:
+                        raise RuntimeError(f"Expected sources not found after source fetch: {', '.join(missing_expected)}")
+                    if not any(is_source_archive(p.name) for p in copied_sources):
                         raise RuntimeError("No source archives found after source fetch")
 
             except Exception as e:
@@ -1028,7 +1247,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             logger.info(f"Wrote spec file: {spec_file} (revision {spec_revision.id})")
             
             # Auto-derive mock config from RHEL version
-            target = f"rhel-{rhel_version}-x86_64"
+            target = mock_target(rhel_version, project.enable_epel)
             
             logger.info(f"Building {package.name} with Mock config: {target}")
             
@@ -1136,7 +1355,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                             logger.warning(f"Error auto-adding dependencies for {package.name}: {auto_add_err}")
                     else:
                         package.build_status = 'failed'
-                    package.save()
+                        package.save()
                     send_package_update(package_id)
                     log_project(project.id, 'error', f"Build failed for {package.name}: SRPM build failed")
                     log_package(package_id, 'error', f"SRPM build failed: {srpm_result.error_message}")
@@ -1163,6 +1382,10 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             send_package_update(package_id)
 
             arch = 'x86_64'
+            _release_network = True
+            if package.is_release:
+                _release = getattr(package, 'owning_release', None)
+                _release_network = bool(_release and _release.enable_network)
             build_unique_ext = f"pkg{package_id}-{int(time.time() * 1000)}"
             rpm_result = builder.build_rpm(
                 srpm_path=srpm_result.srpm_path,
@@ -1172,6 +1395,9 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                 unique_ext=build_unique_ext,
                 local_repo_dir=local_repo_dir,
                 project_id=project.id,
+                enable_network=_release_network,
+                prefer_local_repo=package.is_release,
+                external_repositories=project.build_repositories,
             )
             
             # Fixer loop — keep applying rule-based and AI fixes until the build
@@ -1228,6 +1454,8 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                     ('missing_files_section_paths', lambda: _detect_and_fix_missing_files_section_paths(package_id, _log)),
                     ('invalid_buildrequires', lambda: _detect_and_fix_invalid_buildrequires(package_id, _both)),
                     ('missing_distinfo_glob', lambda: _detect_and_fix_missing_distinfo_glob(package_id, _log)),
+                    ('standard_rpath', lambda: _detect_and_fix_standard_rpath(package_id, _log)),
+                    ('poetry_union_requirement', lambda: _detect_and_fix_poetry_union_requirement(package_id, _log)),
                     ('pyproject_save_files_invalid_m', lambda: _detect_and_fix_pyproject_save_files_invalid_m_option(package_id, _log)),
                     ('wrong_module_glob', lambda: _detect_and_fix_wrong_module_glob(package_id, _log)),
                     ('missing_header_files', lambda: _detect_and_fix_missing_header_files(package_id, _log)),
@@ -1328,6 +1556,9 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                     unique_ext=build_unique_ext,
                     local_repo_dir=local_repo_dir,
                     project_id=project.id,
+                    enable_network=_release_network,
+                    prefer_local_repo=package.is_release,
+                    external_repositories=project.build_repositories,
                 )
                 if not rpm_result.success:
                     logger.warning(f"RPM build still failed after auto-fix attempt {_fix_attempt} for {package.name}")
@@ -1363,7 +1594,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                         logger.warning(f"Error auto-adding dependencies for {package.name}: {auto_add_err}")
                 else:
                     package.build_status = 'failed'
-                package.save()
+                    package.save()
                 send_package_update(package_id)
                 log_project(project.id, 'error', f"Build failed for {package.name}: RPM build failed")
                 log_package(package_id, 'error', f"RPM build failed: {rpm_result.error_message}")
@@ -1389,6 +1620,10 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             package.build_state_log = rpm_result.state_log_output or ''
             package.srpm_path = srpm_result.srpm_path
             package.rpm_path = rpm_file
+            from backend.apps.packages.rpm_metadata import update_rpm_metadata
+            update_rpm_metadata(package, rpm_result.rpm_paths)
+            if package.rpm_metadata_error:
+                log_package(package_id, 'error', package.rpm_metadata_error)
             # Analyze build log for warnings/issues even on success
             try:
                 analyzer = BuildErrorAnalyzer()
@@ -1409,13 +1644,22 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                 )
             send_package_update(package_id)
 
-            # Add newly built RPMs to the project-local repo so subsequent
-            # builds in the same project can depend on them.
-            try:
-                _update_project_local_repo(project.id, rpm_result.rpm_paths or [], rhel_version=rhel_version)
-                log_package(package_id, 'info', "RPMs added to project local repo")
-            except Exception as e:
-                logger.warning(f"Could not update project local repo after build of {package.name}: {e}")
+            if package.is_release:
+                # Release RPMs go into the release repository, never the project repo.
+                try:
+                    from backend.apps.releases.tasks import on_release_package_built
+                    on_release_package_built(package_id, rpm_result.rpm_paths or [], srpm_result.srpm_path, rhel_version)
+                except Exception as e:
+                    logger.exception(f"Could not record release build for {package.name}: {e}")
+                    log_package(package_id, 'error', f"Release repository assembly failed: {e}")
+            else:
+                # Add newly built RPMs to the project-local repo so subsequent
+                # builds in the same project can depend on them.
+                try:
+                    _update_project_local_repo(project.id, rpm_result.rpm_paths or [], rhel_version=rhel_version)
+                    log_package(package_id, 'info', "RPMs added to project local repo")
+                except Exception as e:
+                    logger.warning(f"Could not update project local repo after build of {package.name}: {e}")
 
             log_project(project.id, 'info', f"Build completed for {package.name}")
             log_package(package_id, 'info', f"Build completed successfully")
@@ -1686,7 +1930,7 @@ def _find_package_source_archives(package) -> list:
     from pathlib import Path
 
     build_dir = Path(settings.REQPM['BUILD_DIR']) / 'package_builds' / str(package.id)
-    source_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / package.name
+    source_dir = package.source_directory
     archive_suffixes = ('.tar.gz', '.tar.bz2', '.tar.xz', '.tgz', '.zip')
     archives = []
     for directory in (build_dir, source_dir):
@@ -1695,7 +1939,7 @@ def _find_package_source_archives(package) -> list:
         archives.extend(
             path for path in sorted(directory.iterdir())
             if path.is_file()
-            and package.version in path.name
+            and (package.git_commit if package.git_requirement else package.version) in path.name
             and path.name.lower().endswith(archive_suffixes)
         )
     return list(dict.fromkeys(archives))
@@ -2215,6 +2459,39 @@ def _detect_and_fix_wrong_module_glob(package_id: int, build_log: str) -> bool:
         if not current_spec:
             logger.warning(f"No spec file found for package {package_id}")
             return False
+
+        # Script-only distributions have no importable module at all; '*'
+        # tolerates that and +auto keeps their scripts/metadata in %files.
+        try:
+            from backend.core.spec_generator import source_declares_no_modules
+            no_modules = any(
+                source_declares_no_modules(a) for a in _find_package_source_archives(package)
+            )
+        except Exception as e:
+            logger.warning(f"Could not inspect source archive for {package.name}: {e}")
+            no_modules = False
+        if no_modules:
+            script_only_spec, n = re.subn(
+                r'^\s*%pyproject_save_files\b[^\n]*$',
+                "%pyproject_save_files '*' +auto",
+                current_spec.content,
+                flags=re.MULTILINE,
+                count=1,
+            )
+            if n and script_only_spec != current_spec.content:
+                SpecFileRevision.objects.create(
+                    package=package,
+                    content=script_only_spec,
+                    commit_message=(
+                        "Auto-fixed: corrected %pyproject_save_files module glob "
+                        "(source ships no Python modules; using '*' +auto)"
+                    ),
+                )
+                log_package(
+                    package_id, 'info',
+                    "Auto-fixed spec: source ships no Python modules; using %pyproject_save_files '*' +auto",
+                )
+                return True
 
         # Common broken shape produced by previous fix attempts:
         #   %pyproject_save_files +auto <module>
@@ -2744,14 +3021,13 @@ def _detect_and_fix_invalid_buildrequires(package_id: int, build_log: str) -> bo
 
 def _detect_and_fix_missing_distinfo_glob(package_id: int, build_log: str) -> bool:
     """
-    Detect failures where the pyproject_save_files helper script attempts to
-        touch a non-expanded *.dist-info/INSTALLER path and normalize save-files
-        behavior.
+    Fix ``%pyproject_install`` failing on a literal ``*.dist-info/INSTALLER``.
 
-        Strategy:
-        - If spec is using explicit module glob, switch to +auto.
-        - If spec is already +auto and still failing, force an explicit module
-            candidate derived from package naming.
+    Platform wheels can install pure modules into an otherwise empty
+    %{python3_sitelib} while their dist-info lands in %{python3_sitearch}.
+    The RHEL macro loops over ``$site_dir/*.dist-info`` without nullglob, so
+    the unmatched pattern is processed literally.  Enabling nullglob around
+    %pyproject_install skips the dist-info-less site dir.
     """
     import re
     from backend.apps.packages.models import Package, SpecFileRevision
@@ -2766,47 +3042,200 @@ def _detect_and_fix_missing_distinfo_glob(package_id: int, build_log: str) -> bo
             return False
 
         content = current_spec.content
-        if re.search(r'^\s*%pyproject_save_files\s+\+auto\s*$', content, flags=re.MULTILINE):
-            raw_name = (package.python_name or package.name or '').strip()
-            forced_module = re.sub(r'[-.]', '_', raw_name).lower()
-            forced_module = re.sub(r'^python3?_', '', forced_module)
-            forced_module = re.sub(r'^python_', '', forced_module)
-            if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', forced_module):
-                return False
+        if re.search(r'^\s*shopt\s+-s\s+nullglob\s*$', content, flags=re.MULTILINE):
+            return False
 
-            new_spec, count = re.subn(
-                r'^\s*%pyproject_save_files\s+\+auto\s*$',
-                f'%pyproject_save_files {forced_module}',
-                content,
-                flags=re.MULTILINE,
-                count=1,
-            )
-            commit_message = f'Auto-fixed: switched %pyproject_save_files +auto to explicit module {forced_module} after missing dist-info glob failure'
-            log_message = f'Auto-fixed spec: switched %pyproject_save_files +auto to explicit module {forced_module}'
-        else:
-            new_spec, count = re.subn(
-                r'^%pyproject_save_files\s+(?!\+auto)([^\n]+)$',
-                '%pyproject_save_files +auto',
-                content,
-                flags=re.MULTILINE,
-                count=1,
-            )
-            commit_message = 'Auto-fixed: switched %pyproject_save_files to +auto after missing dist-info glob failure'
-            log_message = 'Auto-fixed spec: switched %pyproject_save_files to +auto'
-
+        new_spec, count = re.subn(
+            r'^(\s*)%pyproject_install\s*$',
+            r'\1shopt -s nullglob\n\1%pyproject_install\n\1shopt -u nullglob',
+            content,
+            flags=re.MULTILINE,
+            count=1,
+        )
         if not count or new_spec == content:
             return False
 
         SpecFileRevision.objects.create(
             package=package,
             content=new_spec,
-            commit_message=commit_message,
+            commit_message='Auto-fixed: enabled nullglob around %pyproject_install for site dir without dist-info',
         )
-        log_package(package_id, 'info', log_message)
+        log_package(
+            package_id, 'info',
+            'Auto-fixed spec: enabled nullglob around %pyproject_install (site dir without dist-info)',
+        )
         return True
 
     except Exception as e:
         logger.error(f"Error in missing_distinfo_glob fix for package {package_id}: {e}")
+        return False
+
+
+_QA_RPATHS_LINE = 'export QA_RPATHS=$(( 0x0001|0x0010 ))'
+
+
+def _detect_and_fix_standard_rpath(package_id: int, build_log: str) -> bool:
+    """
+    Allow standard/empty RPATHs (e.g. /usr/lib64 baked into a binary by the
+    upstream build system) that make check-rpaths fail %install.  Only applied
+    when every reported problem is of the benign 0x0001/0x0010 kinds.
+    """
+    import re
+    from backend.apps.packages.models import Package, SpecFileRevision
+
+    codes = re.findall(r'ERROR\s+(0x)?(\d{4}): file \S+ contains', build_log or '')
+    if 'check-rpaths' not in (build_log or '') or not codes:
+        return False
+    if any(code not in ('0001', '0010') for _, code in codes):
+        return False
+
+    try:
+        package = Package.objects.get(id=package_id)
+        current_spec = SpecFileRevision.objects.filter(package=package).order_by('-created_at').first()
+        if not current_spec or _QA_RPATHS_LINE in current_spec.content:
+            return False
+        lines = current_spec.content.split('\n')
+        try:
+            install_idx = next(i for i, l in enumerate(lines) if l.strip() == '%install')
+        except StopIteration:
+            return False
+        lines.insert(install_idx + 1, _QA_RPATHS_LINE)
+        SpecFileRevision.objects.create(
+            package=package,
+            content='\n'.join(lines),
+            commit_message='Auto-fixed: allowed standard RPATHs reported by check-rpaths',
+        )
+        log_package(package_id, 'info', 'Auto-fixed spec: allowed standard/empty RPATHs (QA_RPATHS) in %install')
+        return True
+    except Exception as e:
+        logger.error(f'Error in standard_rpath fix for package {package_id}: {e}')
+        return False
+
+
+_POETRY_UNION_MARKER = '# ReqPM: collapse invalid Poetry union constraint for '
+
+
+def _collapse_version_union(spec: str) -> str | None:
+    """Collapse ``>=4.0,<5.0 || >=5.0,<6.0`` into its hull ``>=4.0,<6.0``."""
+    import re
+    from packaging.version import InvalidVersion, Version
+
+    lowers, uppers = [], []
+    for alternative in spec.split('||'):
+        lower = upper = None
+        for clause in (c.strip() for c in alternative.split(',')):
+            if not clause:
+                continue
+            m = re.match(r'^(>=|<=|==|>|<)\s*([0-9][0-9A-Za-z.!+-]*)$', clause)
+            if not m:
+                return None
+            op, raw = m.groups()
+            try:
+                version = Version(raw)
+            except InvalidVersion:
+                return None
+            if op in ('>=', '>', '=='):
+                lower = (version, '>' if op == '>' else '>=')
+            if op in ('<', '<=', '=='):
+                upper = (version, '<' if op == '<' else '<=')
+        lowers.append(lower)
+        uppers.append(upper)
+    if not lowers:
+        return None
+    parts = []
+    if all(lowers):
+        parts.append('{}{}'.format(min(lowers)[1], min(lowers)[0]))
+    if all(uppers):
+        parts.append('{}{}'.format(max(uppers)[1], max(uppers)[0]))
+    return ','.join(parts) or None
+
+
+def _detect_and_fix_poetry_union_requirement(package_id: int, build_log: str) -> bool:
+    """
+    Fix Poetry metadata with ``||`` unions (invalid PEP 508) that make
+    %pyproject_buildrequires fail, e.g. django = "^4.0 | ^5.0" becoming
+    ``django (>=4.0,<5.0 || >=5.0,<6.0)``.  Rewrites the dependency's union
+    constraints in pyproject.toml during %prep to their contiguous hull.
+    """
+    import re
+    from backend.apps.packages.models import Package, SpecFileRevision
+
+    match = re.search(
+        r"Requirement '([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*\|\|[^)]*)\)[^']*' "
+        r"from [^\n]*is invalid",
+        build_log or '',
+    )
+    if not match:
+        return False
+    name, union = match.group(1), match.group(2)
+    hull = _collapse_version_union(union)
+    if not hull:
+        return False
+
+    try:
+        package = Package.objects.get(id=package_id)
+        current_spec = SpecFileRevision.objects.filter(package=package).order_by('-created_at').first()
+        if not current_spec:
+            return False
+        content = current_spec.content
+        marker = f'{_POETRY_UNION_MARKER}{name}'
+        if marker in content:
+            return False
+
+        lines = content.split('\n')
+        try:
+            prep_idx = next(i for i, l in enumerate(lines) if l.strip() == '%prep')
+        except StopIteration:
+            return False
+        end_idx = next(
+            (i for i in range(prep_idx + 1, len(lines))
+             if re.match(r'^%(generate_buildrequires|build|install|check|files|package|description|changelog)\b',
+                         lines[i])),
+            len(lines),
+        )
+        while end_idx > prep_idx + 1 and not lines[end_idx - 1].strip():
+            end_idx -= 1
+
+        snippet = [
+            '',
+            marker,
+            "%{__python3} - <<'REQPM_POETRY_UNION'",
+            'import pathlib, re',
+            f'name, spec = {name!r}, {hull!r}',
+            "path = pathlib.Path('pyproject.toml')",
+            'if path.exists():',
+            '    norm = lambda s: re.sub(r"[-_.]+", "-", s.strip().strip(\'"\')).lower()',
+            '    out, in_deps, in_dep = [], False, False',
+            '    for line in path.read_text().splitlines(keepends=True):',
+            r'        header = re.match(r"^\[([^\]]+)\]\s*$", line)',
+            '        if header:',
+            '            in_deps = header.group(1).strip() == "tool.poetry.dependencies"',
+            '            in_dep = False',
+            '        elif in_deps:',
+            r'            key = re.match(r"^([A-Za-z0-9_.\"-]+)\s*=", line)',
+            '            if key:',
+            '                in_dep = norm(key.group(1)) == norm(name)',
+            '            if in_dep:',
+            r'                line = re.sub(r"\"[^\"\n]*\|[^\"\n]*\"", "\"" + spec + "\"", line)',
+            '        out.append(line)',
+            '    path.write_text("".join(out))',
+            'REQPM_POETRY_UNION',
+        ]
+        lines[end_idx:end_idx] = snippet
+        new_spec = '\n'.join(lines)
+
+        SpecFileRevision.objects.create(
+            package=package,
+            content=new_spec,
+            commit_message=f'Auto-fixed: collapsed invalid Poetry union constraint for {name} to {hull}',
+        )
+        log_package(
+            package_id, 'info',
+            f'Auto-fixed spec: Poetry metadata had invalid "||" constraint for {name}; using {hull}',
+        )
+        return True
+    except Exception as e:
+        logger.error(f'Error in poetry_union_requirement fix for package {package_id}: {e}')
         return False
 
 
@@ -2951,7 +3380,7 @@ def _detect_and_fix_missing_header_files(package_id: int, build_log: str) -> boo
 
         # For items not in the static map, try a live mock lookup
         if unknown:
-            target = f"rhel-{package.project.rhel_version}-x86_64"
+            target = mock_target(package.project.rhel_version, package.project.enable_epel)
             for item in unknown:
                 pkg = _lookup_devel_package_via_mock(target, item)
                 if pkg:
@@ -3232,7 +3661,9 @@ def _detect_and_fix_pyproject_buildrequires_no_runtime(package_id: int, build_lo
             stripped = line.strip()
             if stripped.startswith('#') or '%pyproject_buildrequires' not in stripped:
                 continue
-            if re.search(r'(^|\s)-R(\s|$)', line):
+            if re.search(r'(^|\s)(?:-R|--no-runtime)(\s|$)', line):
+                continue
+            if re.search(r'(^|\s)(?:-x\S*|--extras(?:=\S*)?)(?=\s|$)', line):
                 continue
             lines[i] = f"{line.rstrip()} -R"
             changed = True
@@ -3364,7 +3795,9 @@ def _detect_and_fix_extras_in_buildrequires(package_id: int, build_log: str, roo
                 stripped = line.strip()
                 if stripped.startswith('#') or '%pyproject_buildrequires' not in stripped:
                     continue
-                if re.search(r'(^|\s)-R(\s|$)', line):
+                if re.search(r'(^|\s)(?:-R|--no-runtime)(\s|$)', line):
+                    continue
+                if re.search(r'(^|\s)(?:-x\S*|--extras(?:=\S*)?)(?=\s|$)', line):
                     continue
                 lines[i] = f"{line.rstrip()} -R"
                 changed_runtime = True
@@ -3459,7 +3892,7 @@ def _detect_and_fix_dependency_runtime_requires(package_id: int, build_log: str,
 
     fixed_any = False
     for offender_name, data in offenders.items():
-        dep_pkg = Package.objects.filter(project=blocked_pkg.project, name__iexact=offender_name).first()
+        dep_pkg = Package.objects.filter(project=blocked_pkg.project, name__iexact=offender_name).exclude_releases().first()
         if not dep_pkg:
             continue
 
@@ -3535,6 +3968,7 @@ def _detect_and_fix_dependency_runtime_requires(package_id: int, build_log: str,
         logger.info(
             f'Patched dependency package {dep_pkg.name} (rev {new_rev.id}) for unsatisfiable runtime requires; source package={blocked_pkg.name}'
         )
+        Package.objects.filter(pk=dep_pkg.pk, build_status='not_built').update(build_status='pending')
         build_single_package_task.delay(dep_pkg.id)
         fixed_any = True
 
@@ -4227,15 +4661,17 @@ def ai_fixer_reply_task(attempt_id: int):
     package_id = attempt.package_id
     log_package(package_id, 'info', 'Sending user reply to AI fixer...')
     try:
-        applied = reply_to_attempt(attempt_id)
+        final_attempt = reply_to_attempt(attempt_id)
+        applied = final_attempt.status == 'applied'
     except Exception as e:
         logger.exception(f'AI fixer reply failed for attempt {attempt_id}')
         AIFixAttempt.objects.filter(id=attempt_id, status__in=['pending', 'running']).update(
             status='error', error_message=str(e)[:2000], completed_at=timezone.now())
         applied = False
+        final_attempt = attempt
 
-    attempt.refresh_from_db()
-    log_package(package_id, 'info' if applied else 'warning', f'AI reply: {summarize_attempt(attempt)}')
+    final_attempt.refresh_from_db()
+    log_package(package_id, 'info' if applied else 'warning', f'AI reply: {summarize_attempt(final_attempt)}')
     send_package_update(package_id)
 
     if applied and attempt.rebuild_requested:
@@ -4337,7 +4773,7 @@ def _system_tool_for_dep_item(package, item: str):
     if not distro_package:
         return None
     from backend.apps.packages.models import Package
-    if Package.objects.filter(project_id=package.project_id, name__iexact=tool).exists():
+    if Package.objects.filter(project_id=package.project_id, name__iexact=tool).exclude_releases().exists():
         return None
     return distro_package
 
@@ -4421,6 +4857,13 @@ def _has_fixable_build_signals(build_log: str, root_log: str) -> bool:
 
 
 def _update_project_local_repo(project_id: int, rpm_paths: list, rhel_version: int = None) -> str:
+    from backend.apps.packages.version_invalidation import lock_project_builds
+
+    with lock_project_builds(project_id):
+        return _update_project_local_repo_locked(project_id, rpm_paths, rhel_version)
+
+
+def _update_project_local_repo_locked(project_id: int, rpm_paths: list, rhel_version: int = None) -> str:
     """
     Copy newly built RPMs into a per-project, per-RHEL-version local DNF repo
     and run createrepo_c so subsequent builds within the same project can depend
@@ -4466,7 +4909,7 @@ def _update_project_local_repo(project_id: int, rpm_paths: list, rhel_version: i
     # Always include all completed project package RPMs so dependency resolution
     # is stable across restarts/cleanups and not tied only to the latest build.
     hydrated_rpm_paths = []
-    completed_qs = Package.objects.filter(project_id=project_id, build_status='completed').exclude(rpm_path__isnull=True).exclude(rpm_path='')
+    completed_qs = Package.objects.filter(project_id=project_id, build_status='completed').exclude_releases().exclude(rpm_path__isnull=True).exclude(rpm_path='')
     for pkg in completed_qs.only('rpm_path'):
         if pkg.rpm_path and Path(pkg.rpm_path).exists():
             if rhel_version is None or re.search(rf'\.el{int(rhel_version)}[._]', Path(pkg.rpm_path).name):
@@ -4598,7 +5041,7 @@ def _normalize_dep_names(item: str):
     # item string, e.g. "python3dist(yarl) python3dist(frozenlist)".
     # Split these cases early and normalize each atom independently.
     dep_atoms = re.findall(
-        r"python3?dist\([^)]+\)(?:\s*(?:<=|>=|==|!=|<|>|~=|=)\s*[A-Za-z0-9_.+-]+)?"
+        r"python(?:3(?:\.\d+)?)?dist\([^)]+\)(?:\s*(?:<=|>=|==|!=|<|>|~=|=)\s*[A-Za-z0-9_.+-]+)?"
         r"|python3?-[A-Za-z0-9._+\-]+(?:\s*(?:<=|>=|==|!=|<|>|~=|=)\s*[A-Za-z0-9_.+-]+)?",
         item,
         flags=re.IGNORECASE,
@@ -4674,7 +5117,7 @@ def _normalize_dep_names(item: str):
         'coherent_licensed': 'coherent.licensed',
     }
     # python3dist(foo-bar) or python3dist(foo_bar)
-    m = re.match(r'python3?dist\(([^)]+)\)', item, re.IGNORECASE)
+    m = re.match(r'python(?:3(?:\.\d+)?)?dist\(([^)]+)\)', item, re.IGNORECASE)
     if m:
         raw = m.group(1).strip().lower()
         raw = direct_dep_aliases.get(raw, raw)
@@ -4715,12 +5158,18 @@ def _normalize_dep_names(item: str):
     plain = extras_alias_map.get(plain_raw, _strip_extras(plain_raw))
     # Treat distro-style python package names as aliases for the base project
     # name so mixed-case tokens like python3-PyJWT map to pyjwt.
-    if plain.startswith('python3-'):
+    rpm_prefixed = plain.startswith('python3-')
+    if rpm_prefixed:
         plain = plain[8:]
     elif plain.startswith('python-'):
         plain = plain[7:]
     plain_dash = plain.replace('_', '-').lower()
     aliases = [plain_dash]
+    # A distribution named python-foo is built as python3-foo, but its
+    # project identity remains python-foo. Do not strip another prefix from
+    # the legacy python3-python-foo spelling.
+    if rpm_prefixed and not plain_dash.startswith(('python-', 'python3-')):
+        aliases.append(f'python-{plain_dash}')
     if plain_dash in alias_map:
         aliases.append(alias_map[plain_dash])
     out = []
@@ -4730,19 +5179,6 @@ def _normalize_dep_names(item: str):
             if cand and cand not in seen:
                 seen.add(cand)
                 out.append(cand)
-    # Plain package tokens can include distro prefixes (e.g. python3-maturin).
-    # Add de-prefixed variants so they match project package names (maturin).
-    deprefixed = []
-    for cand in list(out):
-        if cand.startswith('python3-'):
-            deprefixed.append(cand[8:])
-        elif cand.startswith('python-'):
-            deprefixed.append(cand[7:])
-    for cand in deprefixed:
-        for variant in (cand, cand.replace('-', '_')):
-            if variant and variant not in seen:
-                seen.add(variant)
-                out.append(variant)
     # For dotted module paths (e.g. 'platformdirs.version'), also add the
     # top-level module name as a candidate package name so that completing
     # 'python3-platformdirs' resolves a blocker of 'platformdirs.version'.
@@ -4799,7 +5235,7 @@ def _find_project_packages_for_items(project, missing_items):
     q = Q()
     for name in candidate_names:
         q |= Q(name__iexact=name)
-    return list(Package.objects.filter(project=project).filter(q))
+    return list(Package.objects.filter(project=project).exclude_releases().filter(q))
 
 
 def _defer_known_dependency_blockers(package) -> bool:
@@ -4849,6 +5285,17 @@ def _satisfies_dep_version_constraint(item: str, package_version: str) -> bool:
     """
     import re
 
+    # RPM expresses "!= version" as "(name < version or name > version)".
+    exclusion = re.compile(
+        r'\(\s*(?P<name>[A-Za-z0-9_.+-]+(?:\([^()]+\))?)\s*<\s*'
+        r'(?P<version>[A-Za-z0-9][A-Za-z0-9_.+-]*)\s+or\s+'
+        r'(?P=name)\s*>\s*(?P=version)\s*\)',
+        re.IGNORECASE,
+    )
+    item = exclusion.sub(lambda match: f"{match.group('name')} != {match.group('version')}", item or '')
+    if re.search(r'\bor\b', item, re.IGNORECASE):
+        return False
+
     # No explicit comparator means no version constraint.
     spec_parts = re.findall(r'(<=|>=|==|!=|=|<|>)\s*([A-Za-z0-9][A-Za-z0-9_.+-]*)', item or '')
     if not spec_parts:
@@ -4879,7 +5326,7 @@ def _extract_required_extras(item: str) -> set[str]:
     if not text:
         return set()
 
-    m = re.search(r'python3?dist\(([^)]+)\)', text, re.IGNORECASE)
+    m = re.search(r'python(?:3(?:\.\d+)?)?dist\(([^)]+)\)', text, re.IGNORECASE)
     if m:
         text = m.group(1)
     else:
@@ -4902,6 +5349,10 @@ def _has_required_extras_enabled(pkg, required_extras: set[str], cache: dict[int
     """Return True when pkg has all required extras enabled."""
     if not required_extras:
         return True
+    if pkg.distribution_selection:
+        from packaging.utils import canonicalize_name
+        provided = pkg.distribution_selection['provider'].get('extras', [])
+        return {canonicalize_name(value) for value in required_extras}.issubset(provided)
 
     enabled = None
     if cache is not None:
@@ -5087,6 +5538,7 @@ def _analyze_missing_item_resolution(package, project, missing_items):
     unresolved_with_project_match = []
     unresolved_without_project_match = []
     enabled_extras_cache: dict[int, set[str]] = {}
+    from backend.apps.packages.distribution_conversion import dependency_satisfied
 
     for item in missing_items:
         candidates = {n.lower() for n in _normalize_dep_names(item)}
@@ -5100,9 +5552,18 @@ def _analyze_missing_item_resolution(package, project, missing_items):
             continue
 
         satisfied = any(
-            p.build_status in ('completed', 'not_required')
+            dependency_satisfied(p)
             and _built_for_rhel(p, project.rhel_version)
-            and _satisfies_dep_version_constraint(item, p.version)
+            and (
+                _satisfies_dep_version_constraint(
+                    item, p.distribution_selection.get('provider', {}).get('version')
+                    or p.git_python_version or p.version,
+                )
+                or (
+                    p.distribution_selection.get('forced')
+                    and str(package.pk) in p.distribution_selection.get('overrides', {})
+                )
+            )
             and _has_required_extras_enabled(p, _extract_required_extras(item), enabled_extras_cache)
             for p in item_matches
         )
@@ -5151,11 +5612,11 @@ def _reconcile_dependency_versions(blocked_package, unresolved_items, matched_pa
         relevant = [
             item for item in unresolved_items
             if dep.name.lower() in {n.lower() for n in _normalize_dep_names(item)}
-            and not _satisfies_dep_version_constraint(item, dep.version)
+            and not _satisfies_dep_version_constraint(item, dep.git_python_version or dep.version)
         ]
         if not relevant or dep.pk == blocked_package.pk:
             continue
-        if dep.is_direct_dependency or dep.build_status in ('building', 'fixing', 'pending'):
+        if dep.is_direct_dependency or dep.git_requirement or dep.build_status in ('building', 'fixing', 'pending'):
             continue
         key = f'dependency-version-reconciliation:{dep.pk}'
         if not cache.add(key, True, timeout=300):
@@ -5267,7 +5728,8 @@ def _resolve_missing_dep_status(package, project):
         package, resolution['unresolved_with_project_match'], matched,
     )
     # If any of the missing deps exist in the project as unbuilt packages → dep_build_pending
-    unbuilt_matches = [p for p in matched if p.build_status not in ('completed', 'not_required') and p.id != package.id]
+    from backend.apps.packages.distribution_conversion import dependency_satisfied
+    unbuilt_matches = [p for p in matched if not dependency_satisfied(p) and p.id != package.id]
 
     # Packages marked 'completed' but built for a different RHEL version are
     # stale (e.g. project switched from RHEL 9 to 10) — requeue them.
@@ -5324,6 +5786,85 @@ def _resolve_missing_dep_status(package, project):
     return 'missing_packages'
 
 
+def _link_and_queue_missing_dependency(package, dependency, requirement=''):
+    from backend.apps.packages.models import Package, PackageDependency
+    from backend.apps.packages.version_invalidation import lock_project_builds
+
+    if dependency.pk == package.pk:
+        return
+    with lock_project_builds(package.project_id):
+        dependency.refresh_from_db()
+        _, created = PackageDependency.objects.get_or_create(
+            package=package,
+            depends_on=dependency,
+            defaults={'dependency_type': PackageDependency.DependencyType.BUILD, 'version_constraint': requirement},
+        )
+        if dependency.distribution_auto_select_pending or dependency.distribution_selection:
+            return
+        queueable = ['not_built']
+        if created:
+            queueable.append('failed')
+        queued = Package.objects.filter(pk=dependency.pk, build_status__in=queueable).update(build_status='pending')
+    if queued:
+        send_package_update(dependency.pk)
+        build_single_package_task.delay(dependency.pk)
+        log_package(package.pk, 'info', f"Queued existing dependency for build: {dependency.name}")
+
+
+def _discovered_python_requirement(name, missing_items, python_version):
+    import re
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.utils import canonicalize_name
+
+    constraints = []
+    extras = set()
+    found = False
+    for item in missing_items:
+        if canonicalize_name(name) not in {canonicalize_name(value) for value in _normalize_dep_names(item)}:
+            continue
+        match = re.fullmatch(
+            r'\s*python(3(?:\.\d+)?)dist\(([A-Za-z0-9._-]+(?:\[[A-Za-z0-9._,-]+\])?)\)'
+            r'\s*(?:(==|=|!=|<=|>=|<|>|~=)\s*([^\s,]+))?\s*',
+            item, flags=re.IGNORECASE,
+        )
+        if not match:
+            return ''
+        python, base, operator, version = match.groups()
+        if python != '3' and python != python_version:
+            return ''
+        if canonicalize_name(base.split('[', 1)[0]) != canonicalize_name(name):
+            return ''
+        if '[' in base:
+            extras.update(canonicalize_name(extra) for extra in base.split('[', 1)[1][:-1].split(','))
+        found = True
+        if operator:
+            constraints.append(('==' if operator == '=' else operator) + version)
+    if not found:
+        return ''
+    raw = name + (f'[{",".join(sorted(extras))}]' if extras else '') + ','.join(constraints)
+    try:
+        return str(Requirement(raw))
+    except InvalidRequirement:
+        return ''
+
+
+@shared_task
+def prepare_discovered_dependency_task(package_id, auto_build=True):
+    from backend.apps.packages.distribution import DistributionQueryError
+    from backend.apps.packages.models import Package
+    from backend.apps.projects.tasks import refresh_distribution_availability_task
+
+    package = Package.objects.select_related('project').get(pk=package_id)
+    try:
+        refresh_distribution_availability_task.run(package.project_id)
+    except (DistributionQueryError, OSError) as exc:
+        log_package(package_id, 'warning', f'Distribution check failed; proceeding with a local build: {exc}')
+        Package.objects.filter(pk=package_id).update(distribution_auto_select_pending=False)
+    package.refresh_from_db()
+    if not package.distribution_selection:
+        generate_spec_file_task.delay(package_id, force=False, auto_build=auto_build)
+
+
 def auto_add_missing_dependencies(package_id: int):
     """
     Automatically add missing dependencies to the project's transitive dependency list.
@@ -5377,12 +5918,13 @@ def auto_add_missing_dependencies(package_id: int):
         for item in missing_items:
             normalized_names = _normalize_dep_names(item)
             for name in normalized_names:
-                # Extract base package name (remove python3- prefix, handle special cases)
+                # The python3- candidates are RPM aliases for the adjacent
+                # distribution names, which may themselves start with python3-.
                 clean_name = name.lower()
-                if clean_name.startswith('python3-'):
-                    clean_name = clean_name[8:]  # Remove 'python3-' prefix
-                elif clean_name.startswith('python-'):
-                    clean_name = clean_name[7:]  # Remove 'python-' prefix
+                if f'python3-{clean_name}' in normalized_names:
+                    continue
+                if clean_name.startswith('python3-') and clean_name[8:] in normalized_names:
+                    clean_name = clean_name[8:]
                 
                 # Skip system packages that aren't Python packages
                 skip_packages = {
@@ -5431,26 +5973,11 @@ def auto_add_missing_dependencies(package_id: int):
                     ).first()
                 
                 if existing_pkg:
-                    # Create dependency relationship if it doesn't exist
-                    PackageDependency.objects.get_or_create(
-                        package=package,
-                        depends_on=existing_pkg,
-                        defaults={'dependency_type': PackageDependency.DependencyType.BUILD}
+                    _link_and_queue_missing_dependency(
+                        package, existing_pkg, _discovered_python_requirement(
+                            existing_pkg.name, missing_items, project.python_version,
+                        ),
                     )
-                    # If the dependency exists but has not been built yet,
-                    # queue it so the blocked package can progress.
-                    if existing_pkg.id != package.id and existing_pkg.build_status in {
-                        'not_built', 'failed', 'missing_packages', 'dep_build_pending'
-                    }:
-                        existing_pkg.build_status = 'pending'
-                        existing_pkg.save(update_fields=['build_status'])
-                        send_package_update(existing_pkg.id)
-                        build_single_package_task.delay(existing_pkg.id)
-                        log_package(
-                            package_id,
-                            'info',
-                            f"Queued existing dependency for build: {existing_pkg.name}"
-                        )
                     logger.debug(f"Package {pkg_name} already exists, created dependency relationship")
                 continue
             
@@ -5480,62 +6007,45 @@ def auto_add_missing_dependencies(package_id: int):
                         )
                         continue
                     
-                    # Check if package already exists (case-insensitive check)
-                    existing = Package.objects.filter(
-                        project=project,
-                        name=normalized_name
-                    ).first()
-                    
-                    if existing:
-                        # Package exists - create dependency relationship
-                        PackageDependency.objects.get_or_create(
-                            package=package,
-                            depends_on=existing,
-                            defaults={'dependency_type': PackageDependency.DependencyType.BUILD}
-                        )
-                        if existing.id != package.id and existing.build_status in {
-                            'not_built', 'failed', 'missing_packages', 'dep_build_pending'
-                        }:
-                            existing.build_status = 'pending'
-                            existing.save(update_fields=['build_status'])
-                            send_package_update(existing.id)
-                            build_single_package_task.delay(existing.id)
-                            log_package(
-                                package_id,
-                                'info',
-                                f"Queued existing dependency for build: {existing.name}"
+                    from backend.apps.packages.version_invalidation import lock_project_builds
+                    with lock_project_builds(project.id):
+                        existing = Package.objects.filter(project=project, name=normalized_name).first()
+                        if not existing:
+                            new_package = Package.objects.create(
+                                project=project,
+                                name=normalized_name,
+                                python_name=pkg_info.name,
+                                version=pkg_info.version,
+                                package_type='dependency',
+                                is_direct_dependency=False,
+                                distribution_auto_select_pending=True,
+                                summary=pkg_info.summary[:500] if pkg_info.summary else '',
+                                description=pkg_info.description[:1000] if pkg_info.description else '',
+                                homepage=pkg_info.home_page[:500] if pkg_info.home_page else '',
+                                license=pkg_info.license[:100] if pkg_info.license else '',
                             )
+                            PackageDependency.objects.create(
+                                package=package,
+                                depends_on=new_package,
+                                dependency_type=PackageDependency.DependencyType.BUILD,
+                                version_constraint=_discovered_python_requirement(
+                                    new_package.name, missing_items, project.python_version,
+                                ),
+                            )
+                    if existing:
+                        _link_and_queue_missing_dependency(
+                            package, existing, _discovered_python_requirement(
+                                existing.name, missing_items, project.python_version,
+                            ),
+                        )
                         logger.debug(f"Package {normalized_name} already exists, created dependency relationship")
                         continue
-                    
-                    # Create new transitive dependency
-                    new_package = Package.objects.create(
-                        project=project,
-                        name=normalized_name,
-                        python_name=pkg_info.name,
-                        version=pkg_info.version,
-                        package_type='dependency',
-                        is_direct_dependency=False,
-                        summary=pkg_info.summary[:500] if pkg_info.summary else '',
-                        description=pkg_info.description[:1000] if pkg_info.description else '',
-                        homepage=pkg_info.home_page[:500] if pkg_info.home_page else '',
-                        license=pkg_info.license[:100] if pkg_info.license else '',
-                    )
-                    
-                    # Record dependency relationship (package depends on new_package)
-                    PackageDependency.objects.get_or_create(
-                        package=package,
-                        depends_on=new_package,
-                        defaults={'dependency_type': PackageDependency.DependencyType.BUILD}
-                    )
                     
                     added_count += 1
                     logger.info(f"Auto-added transitive dependency: {normalized_name} v{pkg_info.version} for {package.name}")
                     log_package(package_id, 'info', f"Auto-added missing dependency: {normalized_name}")
                     
-                    # Trigger spec generation for the new package, then auto-build it
-                    from backend.apps.packages.tasks import generate_spec_file_task
-                    generate_spec_file_task.delay(new_package.id, force=False, auto_build=True)
+                    prepare_discovered_dependency_task.delay(new_package.id)
                 else:
                     failed_count += 1
                     logger.warning(f"Could not find package {pkg_name} on PyPI")
@@ -5567,6 +6077,7 @@ def trigger_waiting_builds(completed_package_id: int):
     or dep_build_pending state now have all their dependencies satisfied and can be built.
     """
     from backend.apps.packages.models import Package
+    from backend.apps.packages.distribution_conversion import dependency_satisfied
     
     try:
         completed_pkg = Package.objects.get(id=completed_package_id)
@@ -5582,7 +6093,7 @@ def trigger_waiting_builds(completed_package_id: int):
             unbuilt = []
             for dep in pkg.dependencies.all():
                 dep_pkg = dep.depends_on
-                if dep_pkg and dep_pkg.build_status not in ['completed', 'not_required']:
+                if dep_pkg and not dependency_satisfied(dep_pkg):
                     unbuilt.append(dep_pkg.name)
             
             if not unbuilt:
@@ -5737,7 +6248,7 @@ def refresh_missing_packages_state_task(project_id: int):
         invalid_generated = Package.objects.filter(
             project=project,
             is_direct_dependency=False,
-        )
+        ).exclude_releases()
         removed_invalid = 0
         for bad_pkg in invalid_generated:
             if _is_valid_python_dep_candidate(bad_pkg.name):
@@ -5867,22 +6378,34 @@ def fix_and_rebuild_task(self, package_id: int):
         wipe_package_build_artifacts_for_rebuild,
         reset_package_build_state,
     )
+    from backend.apps.packages.version_invalidation import lock_project_builds
     from backend.core.spec_fixer import SpecFixer, has_auto_fix
 
+    package = None
     try:
         package = Package.objects.select_related('project').get(id=package_id)
 
-        spec_revision = SpecFileRevision.objects.filter(
-            package=package
-        ).order_by('-created_at').first()
-
-        if not spec_revision:
-            log_package(package_id, 'error', 'No spec file found — cannot apply fixes')
-            return
-
-        cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='fix-and-rebuild-task')
-        reset_package_build_state(package)
-        moved_waiting = mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
+        with lock_project_builds(package.project_id):
+            package.refresh_from_db()
+            if package.distribution_selection or package.build_status != 'pending':
+                logger.info('Skipping cancelled or superseded fix for package %s', package_id)
+                return
+            spec_revision = SpecFileRevision.objects.filter(
+                package=package,
+            ).order_by('-created_at', '-id').first()
+            if not spec_revision:
+                package.build_status = 'failed'
+                package.build_error_message = 'No spec file found; cannot apply fixes'
+                package.save(update_fields=['build_status', 'build_error_message'])
+                log_package(package_id, 'error', package.build_error_message)
+                send_package_update(package_id)
+                return
+            errors = package.analyzed_errors or []
+            cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='fix-and-rebuild-task')
+            reset_package_build_state(package)
+            moved_waiting = mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
+            package.build_status = 'fixing'
+            package.save(update_fields=['build_status'])
         log_package(
             package_id,
             'info',
@@ -5890,38 +6413,57 @@ def fix_and_rebuild_task(self, package_id: int):
         )
 
         send_package_update(package_id)
-        errors = package.analyzed_errors or []
+        new_content = None
+        fixes_applied = []
 
         if has_auto_fix(errors):
             fixer = SpecFixer()
             new_content, fixes_applied = fixer.apply_fixes(spec_revision.content, errors)
 
-            if fixes_applied:
-                SpecFileRevision.objects.create(package=package, content=new_content)
-                for fix in fixes_applied:
-                    log_package(package_id, 'info', f'Auto-fix applied: {fix}')
-                log_package(package_id, 'info',
-                    f'{len(fixes_applied)} fix(es) applied — triggering rebuild')
-            else:
+            if not fixes_applied:
                 log_package(package_id, 'info',
                     'Auto-fix ran but made no changes — triggering rebuild anyway')
         else:
             log_package(package_id, 'info',
                 'No auto-fixable errors found — triggering rebuild')
 
-        # Always finish by triggering the actual build
+        with lock_project_builds(package.project_id):
+            package.refresh_from_db()
+            if package.distribution_selection or package.build_status != 'fixing':
+                logger.info('Ignoring cancelled or superseded fix for package %s', package_id)
+                return
+            latest = package.spec_revisions.order_by('-created_at', '-id').first()
+            if not latest or latest.pk != spec_revision.pk:
+                package.build_status = 'failed'
+                package.build_error_message = 'Spec changed while applying fixes; retry against the latest revision.'
+                package.save(update_fields=['build_status', 'build_error_message'])
+                log_package(package_id, 'warning', package.build_error_message)
+                send_package_update(package_id)
+                return
+            if fixes_applied:
+                SpecFileRevision.objects.create(package=package, content=new_content)
+            package.build_status = 'pending'
+            package.save(update_fields=['build_status'])
+        for fix in fixes_applied:
+            log_package(package_id, 'info', f'Auto-fix applied: {fix}')
+        if fixes_applied:
+            log_package(package_id, 'info', f'{len(fixes_applied)} fix(es) applied — triggering rebuild')
         build_single_package_task.delay(package_id)
 
     except Package.DoesNotExist:
         logger.error(f'Package {package_id} not found in fix_and_rebuild_task')
     except Exception as e:
         logger.exception(f'Error in fix_and_rebuild_task for {package_id}: {e}')
-        try:
+        if package is None:
+            raise
+        with lock_project_builds(package.project_id):
             pkg = Package.objects.get(id=package_id)
-            pkg.build_status = 'failed'
-            pkg.build_completed_at = timezone.now()
-            pkg.build_error_message = f'Fix & rebuild error: {e}'
-            pkg.save()
+            if not pkg.distribution_selection and pkg.build_status in ('pending', 'fixing'):
+                pkg.build_status = 'failed'
+                pkg.build_completed_at = timezone.now()
+                pkg.build_error_message = f'Fix & rebuild error: {e}'
+                pkg.save(update_fields=['build_status', 'build_completed_at', 'build_error_message'])
+            else:
+                raise
+        if pkg.build_status == 'failed':
             send_package_update(package_id)
-        except Exception:
-            pass

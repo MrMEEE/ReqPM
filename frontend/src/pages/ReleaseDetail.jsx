@@ -1,0 +1,491 @@
+import { useState } from 'react';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import {
+  Rocket, Loader, Play, RefreshCw, Trash2, Download, ExternalLink, AlertTriangle, ArrowUpCircle, GitBranch,
+} from 'lucide-react';
+import { releasesAPI } from '../lib/api';
+import { useToast } from '../contexts/ToastContext';
+import { ReleaseStatusBadge } from '../components/ReleaseStatusBadge';
+import { apiErrorMessage } from '../lib/apiError';
+import ReleaseSpecPackages from '../components/ReleaseSpecPackages';
+import ReleaseTestPanel from '../components/ReleaseTestPanel';
+
+const ACTIVE = ['preparing', 'building'];
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000/api';
+
+function formatDate(value) {
+  return value ? new Date(value).toLocaleString() : '—';
+}
+
+function InfoRow({ label, children }) {
+  return (
+    <div>
+      <dt className="text-xs uppercase text-gray-500">{label}</dt>
+      <dd className="text-sm text-gray-200 break-all">{children || '—'}</dd>
+    </div>
+  );
+}
+
+function ReceptorSettings({ release, busy, onSaved }) {
+  const [ref, setRef] = useState(release.receptor_ref || '');
+  const toast = useToast();
+  const mutation = useMutation({
+    mutationFn: () => releasesAPI.update(release.id, { receptor_ref: ref.trim() }),
+    onSuccess: () => { toast.success('Receptor ref saved for the next build'); onSaved(); },
+    onError: (err) => toast.error(apiErrorMessage(err)),
+  });
+  return (
+    <form onSubmit={(event) => { event.preventDefault(); mutation.mutate(); }} className="space-y-1">
+      <label htmlFor="receptor-ref" className="text-xs uppercase text-gray-500">Receptor ref</label>
+      <div className="flex gap-2">
+        <input id="receptor-ref" value={ref} onChange={(event) => setRef(event.target.value)}
+          placeholder="Latest stable" disabled={busy || mutation.isPending}
+          className="min-w-0 bg-gray-900 border border-gray-600 rounded px-2 py-1 text-sm text-gray-200" />
+        <button type="submit" disabled={busy || mutation.isPending || ref.trim() === (release.receptor_ref || '')}
+          className="bg-gray-700 rounded px-2 py-1 text-sm text-gray-200 disabled:opacity-40">Save</button>
+      </div>
+      <p className="text-xs text-gray-500">Tag, branch or commit; blank selects the latest stable release.</p>
+    </form>
+  );
+}
+
+function ReleaseResourcesSettings({ release, busy, onSaved }) {
+  const [form, setForm] = useState({
+    spec_repo_url: release.spec_repo_url || '',
+    spec_repo_ref: release.spec_repo_ref || '',
+    spec_path: release.spec_path || '',
+  });
+  const toast = useToast();
+  const mutation = useMutation({
+    mutationFn: () => releasesAPI.update(release.id,
+      Object.fromEntries(Object.entries(form).map(([key, value]) => [key, value.trim()]))),
+    onSuccess: () => {
+      toast.success('Release resources saved; use Fresh spec build to load the repository spec');
+      onSaved();
+    },
+    onError: (err) => toast.error(apiErrorMessage(err)),
+  });
+  const fields = [
+    ['spec_repo_url', 'Repository', 'Git URL or worker-local Git repository'],
+    ['spec_repo_ref', 'Ref', 'Default branch'],
+    ['spec_path', 'Spec path', 'Auto-detect .spec'],
+  ];
+  return (
+    <form onSubmit={(event) => { event.preventDefault(); mutation.mutate(); }} className="space-y-2">
+      <h3 className="text-xs uppercase text-gray-500">Release resources</h3>
+      {fields.map(([name, label, placeholder]) => (
+        <label key={name} className="block text-xs text-gray-400">
+          {label}
+          <input value={form[name]} placeholder={placeholder}
+            disabled={busy || mutation.isPending}
+            onChange={(event) => setForm((old) => ({ ...old, [name]: event.target.value }))}
+            className="block w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-sm text-gray-200" />
+        </label>
+      ))}
+      <p className="text-xs text-gray-500">
+        Spec, logos, configs and build helpers. Commit resources before building.
+        Fresh spec build replaces the current spec; normal builds preserve its fixes.
+      </p>
+      <button type="submit" disabled={busy || mutation.isPending
+        || Object.entries(form).every(([key, value]) => value.trim() === (release[key] || ''))}
+        className="bg-gray-700 rounded px-2 py-1 text-sm text-gray-200 disabled:opacity-40">
+        Save resources
+      </button>
+    </form>
+  );
+}
+
+export default function ReleaseDetail() {
+  const { id } = useParams();
+  const toast = useToast();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [showNewVersion, setShowNewVersion] = useState(false);
+  const [newVersion, setNewVersion] = useState({ version: '', git_ref: '' });
+
+  const { data: release, isLoading, error } = useQuery({
+    queryKey: ['release', id],
+    queryFn: async () => (await releasesAPI.get(id)).data,
+    refetchInterval: (query) => (ACTIVE.includes(query.state.data?.status)
+      || query.state.data?.latest_test?.active ? 4000 : 15000),
+  });
+
+  const { data: builds } = useQuery({
+    queryKey: ['release-builds', id, release?.status, release?.latest_build?.status],
+    queryFn: async () => (await releasesAPI.builds(id)).data,
+    enabled: !!release,
+  });
+
+  const refresh = () => {
+    queryClient.invalidateQueries({ queryKey: ['release', id] });
+    queryClient.invalidateQueries({ queryKey: ['release-builds', id] });
+  };
+
+  const buildMutation = useMutation({
+    mutationFn: (reseed) => releasesAPI.build(id, { reseed }),
+    onSuccess: () => {
+      toast.success('Release build queued');
+      refresh();
+    },
+    onError: (err) => toast.error(apiErrorMessage(err)),
+  });
+
+  const testMutation = useMutation({
+    mutationFn: (stop) => stop ? releasesAPI.stopTest(id) : releasesAPI.test(id),
+    onSuccess: () => refresh(),
+    onError: (err) => toast.error(apiErrorMessage(err)),
+  });
+
+  const newVersionMutation = useMutation({
+    mutationFn: (data) => releasesAPI.newVersion(id, data),
+    onSuccess: (response) => {
+      toast.success(`Building version ${response.data.version}`);
+      setShowNewVersion(false);
+      setNewVersion({ version: '', git_ref: '' });
+      refresh();
+    },
+    onError: (err) => toast.error(apiErrorMessage(err)),
+  });
+
+  const templateMutation = useMutation({
+    mutationFn: (specTemplate) => releasesAPI.update(id, { spec_template: specTemplate }),
+    onSuccess: () => {
+      toast.success('Spec template changed; use "Fresh spec build" to regenerate the spec');
+      refresh();
+    },
+    onError: (err) => toast.error(apiErrorMessage(err)),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: () => releasesAPI.delete(id),
+    onSuccess: () => {
+      toast.success('Release deleted');
+      queryClient.invalidateQueries({ queryKey: ['releases'] });
+      navigate('/releases');
+    },
+    onError: (err) => toast.error(apiErrorMessage(err)),
+  });
+
+  const downloadRepoFile = async () => {
+    try {
+      const response = await releasesAPI.repoFile(id);
+      const blob = new Blob([response.data], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `reqpm-release-${release.name}.repo`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    }
+  };
+
+  if (isLoading) {
+    return (
+      <div className="flex justify-center py-24">
+        <Loader className="h-8 w-8 text-indigo-400 animate-spin" />
+      </div>
+    );
+  }
+  if (error || !release) {
+    return <div className="text-center py-24 text-gray-400">{apiErrorMessage(error)}</div>;
+  }
+
+  const busy = ACTIVE.includes(release.status);
+  const testActive = !!release.latest_test?.active;
+  const latest = release.latest_build;
+  const lastCompleted = (builds || []).find((b) => b.status === 'completed');
+  const repoUrl = lastCompleted
+    ? `${API_BASE_URL}/releases/${release.id}/repo/latest/el${lastCompleted.rhel_version}/`
+    : null;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <Link to="/releases" className="text-sm text-gray-400 hover:text-gray-200">
+            ← Releases
+          </Link>
+          <h1 className="text-2xl font-bold text-white flex items-center gap-3 mt-1">
+            <Rocket className="h-7 w-7" />
+            {release.name} <span className="text-gray-400 font-normal">{release.version}</span>
+            <ReleaseStatusBadge status={release.status} />
+          </h1>
+          {release.status_message && <p className="text-sm text-gray-400 mt-1">{release.status_message}</p>}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => buildMutation.mutate(false)}
+            disabled={busy || testActive || buildMutation.isPending}
+            className="flex items-center gap-2 px-3 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50"
+          >
+            <Play className="h-4 w-4" /> Build
+          </button>
+          <button
+            onClick={() => testMutation.mutate(testActive)}
+            disabled={testMutation.isPending || release.latest_test?.status === 'stopping'
+              || (!testActive && (busy || !lastCompleted || lastCompleted.rhel_version !== '10'))}
+            title="Start a CentOS Stream 10 VM, install the release and check AWX services"
+            className="flex items-center gap-2 px-3 py-2 rounded-lg bg-teal-700 text-white hover:bg-teal-600 disabled:opacity-50"
+          >
+            {testActive ? <Trash2 className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+            {testActive ? 'Stop Test' : 'Test'}
+          </button>
+          <button
+            onClick={() => {
+              if (window.confirm('Discard the current spec (including fixes) and start from a fresh spec?')) {
+                buildMutation.mutate(true);
+              }
+            }}
+            disabled={busy || testActive || buildMutation.isPending}
+            title="Regenerate the spec (or re-read it from the spec repository) before building"
+            className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50"
+          >
+            <RefreshCw className="h-4 w-4" /> Fresh spec build
+          </button>
+          <button
+            onClick={() => setShowNewVersion((v) => !v)}
+            disabled={busy || testActive}
+            className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50"
+          >
+            <ArrowUpCircle className="h-4 w-4" /> New version
+          </button>
+          {release.package && (
+            <Link
+              to={`/packages/${release.package}`}
+              className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-700 text-gray-200 hover:bg-gray-600"
+            >
+              <ExternalLink className="h-4 w-4" /> Spec, logs &amp; fixes
+            </Link>
+          )}
+          <button
+            onClick={() => {
+              if (window.confirm(`Delete release ${release.name} and its repository?`)) deleteMutation.mutate();
+            }}
+            disabled={busy || testActive}
+            className="flex items-center gap-2 px-3 py-2 rounded-lg bg-red-700/80 text-white hover:bg-red-600 disabled:opacity-50"
+          >
+            <Trash2 className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {showNewVersion && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            newVersionMutation.mutate(newVersion);
+          }}
+          className="bg-gray-800 rounded-lg p-4 border border-gray-700 flex flex-wrap items-end gap-4"
+        >
+          <label className="block">
+            <span className="block text-sm text-gray-300 mb-1">Version</span>
+            <input
+              value={newVersion.version}
+              onChange={(e) => setNewVersion((v) => ({ ...v, version: e.target.value }))}
+              placeholder="e.g. 24.6.2"
+              className="px-3 py-2 bg-gray-900 border border-gray-600 rounded-lg text-gray-200"
+            />
+          </label>
+          <label className="block">
+            <span className="block text-sm text-gray-300 mb-1">Git ref (optional)</span>
+            <input
+              value={newVersion.git_ref}
+              onChange={(e) => setNewVersion((v) => ({ ...v, git_ref: e.target.value }))}
+              placeholder="defaults to the version"
+              className="px-3 py-2 bg-gray-900 border border-gray-600 rounded-lg text-gray-200"
+            />
+          </label>
+          <button
+            type="submit"
+            disabled={newVersionMutation.isPending}
+            className="px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50"
+          >
+            Build new version
+          </button>
+          <p className="text-xs text-gray-500 w-full">
+            The current spec, including any fixes, is kept; only Version/Release and the changelog are updated.
+          </p>
+        </form>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="bg-gray-800 rounded-lg p-5 border border-gray-700 lg:col-span-1">
+          <h2 className="text-lg font-semibold text-white mb-4">Configuration</h2>
+          <dl className="space-y-3">
+            <InfoRow label="Dependency project">
+              <Link to={`/projects/${release.project}`} className="text-indigo-300 hover:text-indigo-200">
+                {release.project_name}
+              </Link>
+            </InfoRow>
+            <InfoRow label="Source">
+              <span className="flex items-center gap-1">
+                <GitBranch className="h-3 w-3" /> {release.git_url}
+              </span>
+            </InfoRow>
+            <InfoRow label="Git ref">{release.git_ref || `${release.version} (version)`}</InfoRow>
+            <InfoRow label="Release resources">
+              {release.spec_repo_url
+                ? `${release.spec_repo_url}${release.spec_repo_ref ? ` @ ${release.spec_repo_ref}` : ''}${release.spec_path ? ` : ${release.spec_path}` : ''}`
+                : 'Generated'}
+            </InfoRow>
+            <ReleaseResourcesSettings
+              key={JSON.stringify([release.spec_repo_url, release.spec_repo_ref, release.spec_path])}
+              release={release} busy={busy} onSaved={refresh} />
+            {!release.spec_repo_url && (
+              <InfoRow label="Spec template">
+                <select
+                  className="bg-gray-900 border border-gray-600 rounded px-2 py-1 text-sm text-gray-200"
+                  value={release.spec_template}
+                  disabled={templateMutation.isPending}
+                  onChange={(e) => templateMutation.mutate(e.target.value)}
+                >
+                  <option value="python">Generic Python application</option>
+                  <option value="awx">AWX (awx-core, awx-ui, services, config)</option>
+                </select>
+              </InfoRow>
+            )}
+            {release.spec_template === 'awx' && (
+              <ReceptorSettings key={release.receptor_ref} release={release} busy={busy} onSaved={refresh} />
+            )}
+            <InfoRow label="Network during build">{release.enable_network ? 'Enabled' : 'Disabled'}</InfoRow>
+            <InfoRow label="Repository access">{release.public_repo ? 'Public' : 'Authenticated'}</InfoRow>
+            <InfoRow label="Package build status">{release.package_build_status?.replace(/_/g, ' ')}</InfoRow>
+            {release.description && <InfoRow label="Description">{release.description}</InfoRow>}
+          </dl>
+        </div>
+
+        <div className="bg-gray-800 rounded-lg p-5 border border-gray-700 lg:col-span-2 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-semibold text-white">Repository</h2>
+            {lastCompleted && (
+              <button
+                onClick={downloadRepoFile}
+                className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-gray-700 text-gray-200 hover:bg-gray-600 text-sm"
+              >
+                <Download className="h-4 w-4" /> .repo file
+              </button>
+            )}
+          </div>
+          {lastCompleted ? (
+            <>
+              <p className="text-sm text-gray-300">
+                Version <strong>{lastCompleted.version}</strong> for EL{lastCompleted.rhel_version} with{' '}
+                <strong>{lastCompleted.repo_package_count}</strong> packages (release RPMs plus all completed packages
+                of {release.project_name}).
+              </p>
+              <div className="text-xs text-gray-400 space-y-1">
+                <div>
+                  Base URL: <code className="text-gray-200">{repoUrl}</code>
+                </div>
+                <div>
+                  On disk: <code className="text-gray-200">{lastCompleted.repo_path}</code>
+                </div>
+                {!release.public_repo && (
+                  <div className="text-yellow-300/80">
+                    The repository requires authentication; enable public access on the release (or copy the
+                    directory) to use it with dnf.
+                  </div>
+                )}
+              </div>
+              {lastCompleted.rpm_names?.length > 0 && (
+                <div>
+                  <h3 className="text-sm font-medium text-gray-300 mb-1">Release RPMs</h3>
+                  <ul className="text-xs text-gray-400 font-mono space-y-0.5">
+                    {lastCompleted.rpm_names.map((name) => (
+                      <li key={name}>{name}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {lastCompleted.unmet_requires?.length > 0 && (
+                <div className="bg-yellow-900/30 border border-yellow-700/60 rounded-lg p-3">
+                  <div className="flex items-center gap-2 text-yellow-200 text-sm font-medium mb-1">
+                    <AlertTriangle className="h-4 w-4" /> Requirements not provided by the repository
+                  </div>
+                  <p className="text-xs text-yellow-100/70 mb-2">
+                    Add these to the dependency project so the release can be installed from this repository alone.
+                  </p>
+                  <ul className="text-xs font-mono text-yellow-100 flex flex-wrap gap-2">
+                    {lastCompleted.unmet_requires.map((req) => (
+                      <li key={req} className="bg-yellow-900/40 px-2 py-0.5 rounded">
+                        {req}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          ) : (
+            <p className="text-sm text-gray-400">
+              No completed build yet.{' '}
+              {latest?.status === 'failed' && release.package && (
+                <>
+                  The last build failed —{' '}
+                  <Link to={`/packages/${release.package}`} className="text-indigo-300 hover:text-indigo-200">
+                    inspect the log and fixes
+                  </Link>
+                  .
+                </>
+              )}
+            </p>
+          )}
+        </div>
+      </div>
+
+      {release.package && <ReleaseSpecPackages release={release} />}
+      <ReleaseTestPanel key={release.latest_test?.id} test={release.latest_test} />
+
+      <div className="bg-gray-800 rounded-lg border border-gray-700 overflow-hidden">
+        <h2 className="text-lg font-semibold text-white px-5 pt-5 pb-3">Build history</h2>
+        <table className="min-w-full divide-y divide-gray-700">
+          <thead className="bg-gray-900/50">
+            <tr className="text-left text-xs font-medium text-gray-400 uppercase">
+              <th className="px-4 py-2">Version</th>
+              <th className="px-4 py-2">Ref / commit</th>
+              <th className="px-4 py-2">Target</th>
+              <th className="px-4 py-2">Status</th>
+              <th className="px-4 py-2">Started</th>
+              <th className="px-4 py-2">Finished</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-700 text-sm">
+            {(builds || []).length === 0 ? (
+              <tr>
+                <td colSpan={6} className="px-4 py-6 text-center text-gray-500">
+                  No builds yet
+                </td>
+              </tr>
+            ) : (
+              builds.map((build) => (
+                <tr key={build.id}>
+                  <td className="px-4 py-2 text-gray-200">{build.version}</td>
+                  <td className="px-4 py-2 text-gray-400 font-mono text-xs">
+                    {build.git_ref}
+                    {build.git_commit && ` (${build.git_commit.slice(0, 10)})`}
+                    {build.receptor_commit && (
+                      <div>Receptor {build.receptor_version}: {build.receptor_ref} ({build.receptor_commit.slice(0, 10)})</div>
+                    )}
+                  </td>
+                  <td className="px-4 py-2 text-gray-300">EL{build.rhel_version}</td>
+                  <td className="px-4 py-2">
+                    <ReleaseStatusBadge status={build.status} />
+                    {build.status_message && (
+                      <div className="text-xs text-gray-500 mt-1 max-w-md truncate" title={build.status_message}>
+                        {build.status_message}
+                      </div>
+                    )}
+                  </td>
+                  <td className="px-4 py-2 text-gray-400">{formatDate(build.started_at)}</td>
+                  <td className="px-4 py-2 text-gray-400">{formatDate(build.finished_at)}</td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

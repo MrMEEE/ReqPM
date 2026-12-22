@@ -1,0 +1,190 @@
+"""Read Python RPM capabilities from an isolated Mock repository query."""
+
+import fcntl
+import hashlib
+import json
+import re
+import tempfile
+from pathlib import Path
+
+from django.conf import settings
+from django.core.cache import cache
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
+
+from backend.plugins.builders.mock import MockBuilder, mock_target
+from backend.plugins.builders.repositories import (
+    external_repository_config, parse_external_repositories, write_mock_wrapper,
+)
+
+class DistributionQueryError(Exception):
+    pass
+
+
+_OUTPUT_LINE = re.compile(r'^DEBUG util\.py:\d+:\s{2}(.*)$')
+_CAPABILITY = re.compile(
+    r'^python(?P<python>3(?:\.\d+)?)dist\((?P<name>[A-Za-z0-9._-]+)'
+    r'(?:\[(?P<extras>[A-Za-z0-9._,-]+)\])?\)\s*=\s*(?P<version>\S+)$',
+    re.IGNORECASE,
+)
+
+
+def parse_mock_repoquery(log):
+    """Return providers keyed by normalized Python distribution name."""
+    records = {}
+    current = None
+    header_count = 0
+    for line in log.splitlines():
+        match = _OUTPUT_LINE.match(line)
+        if not match:
+            current = None
+            continue
+        value = match.group(1).strip()
+        if value.startswith('REQPM|'):
+            parts = value.split('|', 5)
+            if len(parts) != 6 or not all(parts[1:5]):
+                raise DistributionQueryError('Malformed package record in Mock output')
+            header_count += 1
+            current = {
+                'name': parts[1], 'arch': parts[2], 'evr': parts[3],
+                'repository': parts[4],
+            }
+            value = parts[5]
+        capability = _CAPABILITY.fullmatch(value) if current else None
+        if not capability:
+            continue
+        try:
+            Version(capability['version'])
+        except InvalidVersion:
+            continue
+        name = canonicalize_name(capability['name'])
+        provider = {
+            **current,
+            'python': capability['python'],
+            'version': capability['version'],
+            'extras': sorted(canonicalize_name(extra) for extra in (
+                capability['extras'].split(',') if capability['extras'] else []
+            )),
+        }
+        if provider not in records.setdefault(name, []):
+            records[name].append(provider)
+    if not header_count or not records:
+        raise DistributionQueryError('Mock returned no recognizable Python RPM capabilities')
+    return records
+
+
+def evaluate_providers(providers, *, package_name, python_version, requirements, extras=(), git=False, uncertain=False):
+    """Assess explicit requirements conservatively against versioned RPM provides."""
+    constraints = []
+    wanted_extras = {canonicalize_name(extra) for extra in extras}
+    uncertain = uncertain or not requirements or git
+    expected_name = canonicalize_name(package_name)
+    for raw in requirements:
+        raw = (raw or '').strip()
+        if raw and raw[0] in '<>=!~(':
+            raw = f'{package_name}{raw}'
+        try:
+            requirement = Requirement(raw)
+        except InvalidRequirement:
+            uncertain = True
+            continue
+        if canonicalize_name(requirement.name) != expected_name or requirement.url or requirement.marker:
+            uncertain = True
+            continue
+        wanted_extras.update(canonicalize_name(extra) for extra in requirement.extras)
+        constraints.append(requirement.specifier)
+    python = '3' if not python_version or python_version == 'default' else python_version
+    grouped = {}
+    for provider in providers:
+        if provider['python'] != python or provider['arch'] not in ('x86_64', 'noarch'):
+            continue
+        key = (provider['name'], provider['arch'], provider['evr'], provider['repository'], provider['version'])
+        group = grouped.setdefault(key, {'base': False, 'extras': set()})
+        group['base'] |= not provider['extras']
+        group['extras'].update(provider['extras'])
+    results = []
+    for (name, arch, evr, repository, version), group in grouped.items():
+        if not group['base']:
+            continue
+        available_extras = group['extras']
+        version_matches = all(Version(version) in constraint for constraint in constraints)
+        extras_match = wanted_extras.issubset(available_extras)
+        compatible = version_matches
+        if not extras_match:
+            compatible = False
+        elif compatible and uncertain:
+            compatible = None
+        results.append({
+            'name': name, 'arch': arch, 'evr': evr, 'repository': repository,
+            'version': version, 'python': python, 'extras': sorted(available_extras),
+            'compatible': compatible,
+            'can_force_version': not uncertain and extras_match and not version_matches,
+        })
+    priority = {True: 2, None: 1, False: 0}
+    results.sort(key=lambda result: (priority[result['compatible']], Version(result['version'])), reverse=True)
+    return results
+
+
+def availability_input_hash(package, incoming):
+    """Detect changes to every recorded input used by compatibility checks."""
+    project = package.project
+    data = {
+        'name': package.name, 'python_name': package.python_name,
+        'version': package.version, 'git_requirement': package.git_requirement,
+        'git_commit': package.git_commit, 'direct': package.is_direct_dependency,
+        'direct_requirements': sorted(package.direct_requirements or []),
+        'incoming': sorted(incoming),
+        'requested_extras': sorted(package.requested_extras or []),
+        'enabled_extras': sorted(extra.name for extra in package.extras.all() if extra.enabled),
+        'rhel_version': project.rhel_version, 'python_version': project.python_version,
+        'build_repositories': project.build_repositories, 'enable_epel': project.enable_epel,
+    }
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def query_distribution(rhel_version, *, enable_epel=False, repositories='', force=False):
+    """Query the target Mock repositories; failures are never treated as no match."""
+    if str(rhel_version) not in {'8', '9', '10'}:
+        raise DistributionQueryError(f'Unsupported RHEL target: {rhel_version}')
+    target = mock_target(rhel_version, enable_epel)
+    try:
+        repo_config = external_repository_config(parse_external_repositories(repositories))
+    except ValueError as exc:
+        raise DistributionQueryError(f'Invalid external repository configuration: {exc}') from exc
+    builder = MockBuilder(settings)
+    if not builder.validate_target(target):
+        raise DistributionQueryError(f'Mock target is unavailable: {target}')
+    # Mock's full scrub removes shared caches; reuse one locked root per target instead.
+    lock_dir = Path(settings.REQPM['BUILD_DIR']) / 'provider-query-locks'
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    config_hash = hashlib.sha256(repo_config.encode()).hexdigest()[:16] if repo_config else ''
+    suffix = f'reqpm-providers-{config_hash}' if config_hash else 'reqpm-providers'
+    with (lock_dir / f'{target}-{suffix}.lock').open('a') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        cache_key = f'reqpm:distribution-providers:v1:{target}:{config_hash}'
+        if not force:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return cached
+        with tempfile.TemporaryDirectory(prefix='reqpm-providers-') as resultdir:
+            config = target
+            if repo_config:
+                config = str(Path(resultdir) / 'reqpm-mock.cfg')
+                write_mock_wrapper(Path(config), target, repo_config)
+            code, stdout, stderr = builder._run_mock_command([
+                '-r', config, '--uniqueext', suffix, '--no-clean', '--enable-network',
+                '--resultdir', resultdir, '--dnf-cmd', 'repoquery', '--available', '--whatprovides',
+                'python*dist(*)', '--qf', 'REQPM|%{name}|%{arch}|%{evr}|%{repoid}|%{provides}',
+            ], timeout=900)
+            if code:
+                raise DistributionQueryError(
+                    f'Mock repository query failed ({code}): {(stderr or stdout)[-2000:]}'
+                )
+            log_path = Path(resultdir) / 'root.log'
+            try:
+                providers = parse_mock_repoquery(log_path.read_text(encoding='utf-8', errors='replace'))
+            except OSError as exc:
+                raise DistributionQueryError(f'Cannot read Mock repository query output: {exc}') from exc
+            cache.set(cache_key, providers, timeout=6 * 60 * 60)
+            return providers

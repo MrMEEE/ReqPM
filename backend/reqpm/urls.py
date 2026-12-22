@@ -57,6 +57,7 @@ urlpatterns = [
     path('api/', include('backend.apps.packages.urls')),
     path('api/', include('backend.apps.builds.urls')),
     path('api/', include('backend.apps.repositories.urls')),
+    path('api/', include('backend.apps.releases.urls')),
     path('api/', include('backend.apps.tasks.urls')),
 ]
 

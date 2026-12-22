@@ -87,7 +87,7 @@ class ProjectConsumer(AsyncWebsocketConsumer):
         
         try:
             project = Project.objects.get(id=self.project_id)
-            packages = Package.objects.filter(project=project).select_related('project').prefetch_related('dependents')
+            packages = Package.objects.filter(project=project).exclude_releases().select_related('project').prefetch_related('dependents')
             
             packages_data = []
             for pkg in packages:
