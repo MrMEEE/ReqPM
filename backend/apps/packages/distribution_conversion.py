@@ -56,7 +56,7 @@ def selected_provider_available(package):
     selection = package.distribution_selection
     if not selection or snapshot_stale(package):
         return False
-    if selection.get('input_hash') != package.distribution_input_hash:
+    if selection.get('forced') and selection.get('input_hash') != package.distribution_input_hash:
         return False
     provider = next(
         (item for item in package.distribution_providers if _same_provider(item, selection['provider'])),
@@ -229,3 +229,11 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
                 package.save(update_fields=['distribution_selection', 'distribution_auto_select_pending', 'build_status', 'status'])
                 changed_ids.append(package.pk)
     return package, list(dict.fromkeys(changed_ids)), errors
+
+
+def notify_distribution_conversion(package, changed_ids):
+    from backend.apps.packages.tasks import log_package, send_package_update
+
+    for package_id in changed_ids:
+        log_package(package_id, 'info', f'Build state changed by distribution conversion of {package.name}')
+        send_package_update(package_id)

@@ -244,7 +244,9 @@ Additional enabled op:
 - insert_lines: insert lines before or after one existing spec line. Value must be an object:
   {"anchor": "<one complete existing line, copied exactly>", "position": "before" or "after", "lines": ["<line>", ...]}
   Action example: {"op": "insert_lines", "value": {"anchor": "%build", "position": "after", "lines": ["export SOME_FLAG=1"]}}.
-  The anchor must match exactly one line in the full spec. Insert at most 40 lines. Do not change Name, Version, Release or Epoch.
+  The anchor must match exactly one line in the full spec. Supply 1-40 lines, including at least one non-blank line; never send an empty lines array.
+  This operation only inserts content: it cannot delete or replace its anchor. Do not use it as an empty placeholder alongside another action.
+  Do not change Name, Version, Release or Epoch.
   Use it for build/install command or RPM macro changes that the specific ops cannot express. Prefer specific ops when they suffice."""
 
 _PATCH_SOURCE_PROMPT = """
@@ -546,6 +548,11 @@ def _validate_insert_lines_value(raw_value) -> dict:
         raise ValueError('insert_lines requires a non-empty anchor line')
     if position not in ('before', 'after'):
         raise ValueError('insert_lines position must be "before" or "after"')
+    if isinstance(lines, list) and not lines:
+        raise ValueError(
+            f'insert_lines requires 1-{MAX_INSERT_LINES} lines; an empty insertion cannot delete or replace '
+            'the anchor. Omit placeholder actions and propose an operation that expresses the intended change.'
+        )
     if not isinstance(lines, list) or not lines or len(lines) > MAX_INSERT_LINES:
         raise ValueError(f'insert_lines requires 1-{MAX_INSERT_LINES} lines')
     for line in [anchor, *lines]:
@@ -732,8 +739,6 @@ def parse_response(raw: str, allowed_ops: set[str] | None = None) -> dict:
     if not isinstance(actions, list):
         raise ValueError('"actions" is not a list')
 
-    validated = []
-    no_fix = False
     for a in actions:
         if not isinstance(a, dict):
             raise ValueError(f'Action is not an object: {a!r}')
@@ -742,6 +747,16 @@ def parse_response(raw: str, allowed_ops: set[str] | None = None) -> dict:
             raise ValueError(f'Disallowed op: {op!r}')
         if op not in allowed_ops:
             raise ValueError(f'{op} is disabled in AI fixer settings')
+    if len(actions) > 1:
+        if any(a['op'] == 'rewrite_spec' for a in actions):
+            raise ValueError('rewrite_spec must be the only action; do not combine it with insert_lines or other operations')
+        if any(a['op'] == 'no_fix' for a in actions):
+            raise ValueError('no_fix must be the only action')
+
+    validated = []
+    no_fix = False
+    for a in actions:
+        op = a['op']
         if op == 'no_fix':
             no_fix = True
             continue
@@ -762,11 +777,6 @@ def parse_response(raw: str, allowed_ops: set[str] | None = None) -> dict:
         if op == 'disable_shebang_check' and value != 'brp-mangle-shebangs':
             raise ValueError('disable_shebang_check only accepts brp-mangle-shebangs')
         validated.append({'op': op, 'value': value})
-
-    if any(a['op'] == 'rewrite_spec' for a in validated) and len(validated) > 1:
-        raise ValueError('rewrite_spec must be the only action')
-    if no_fix and len(actions) > 1:
-        raise ValueError('no_fix must be the only action')
 
     result = {
         'error_category': str(data.get('error_category', '') or '').strip(),
@@ -904,10 +914,13 @@ def _normalize_ai_dependency_for_rpm(value: str) -> str:
     if re.match(r'^python3?-\d+(?:\.\d+)+-devel$', lower):
         return 'python-devel'
 
+    if re.fullmatch(r'(?:autoconf|automake|libtool)(?:\s*[<>=!~].*)?', lower):
+        return lower
+
     # Keep known system/build tool dependencies unchanged.
     system_like = {
         'gcc', 'gcc-c++', 'g++', 'cargo', 'rust', 'rustc',
-        'cmake', 'make', 'pkgconfig', 'openssl-devel', 'python-devel',
+        'cmake', 'make', 'autoconf', 'automake', 'libtool', 'pkgconfig', 'openssl-devel', 'python-devel',
         'pyproject-rpm-macros', 'python3-rpm-macros',
     }
     if lower in system_like or lower.endswith('-devel'):
@@ -1954,6 +1967,9 @@ def _run_exchange_with_reconsideration(attempt, messages, current_spec, error_ct
         correction = (
             'Your previous response was rejected:\n'
             f'{attempt.error_message}\n'
+            'None of its actions was applied. Return a complete replacement proposal, '
+            'not additional actions to append to the rejected proposal. '
+            'Do not include empty or placeholder operations.\n'
             'Reconsider the original build and spec context. Respond with exactly '
             'one complete JSON object, without markdown, alternatives, or prose. '
             'Every action must use the shape {"op": "<operation>", "value": <value>}; '

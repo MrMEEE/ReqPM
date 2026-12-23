@@ -133,3 +133,28 @@ class ProjectRequirementImportTests(TestCase):
             client.return_value.get_package_info.return_value = None
             resolve_dependencies_task.run(self.project.id)
         self.assertTrue(Package.objects.filter(pk=orphan.pk).exists())
+
+    def test_dependency_resolution_skips_nonmatching_python_version_marker(self):
+        self.project.rhel_version = '10'
+        self.project.python_version = 'default'
+        self.project.save(update_fields=['rhel_version', 'python_version'])
+        package = Package.objects.create(project=self.project, name='typing-inspect', version='0.9.0')
+        typing = Package.objects.create(project=self.project, name='typing', version='3.10.0.0')
+        from backend.apps.packages.models import PackageDependency
+        PackageDependency.objects.create(
+            package=package, depends_on=typing, dependency_type='runtime',
+            version_constraint='typing>=3.7.4; python_version < "3.5"',
+        )
+        info = SimpleNamespace(
+            runtime_dependencies=['typing>=3.7.4; python_version < "3.5"'],
+            requires_dist=['typing>=3.7.4; python_version < "3.5"'],
+        )
+        with patch('backend.core.pypi_client.PyPIClient') as client, \
+             patch('backend.apps.projects.tasks.send_project_update'), \
+             patch('backend.apps.projects.tasks.scan_unused_dependencies_task.delay'), \
+             patch('backend.apps.projects.tasks.refresh_distribution_availability_task.delay'):
+            client.return_value.get_package_info.side_effect = lambda name, *args: info if name == 'typing-inspect' else None
+            client.return_value._parse_package_name.return_value = 'typing'
+            resolve_dependencies_task.run(self.project.id)
+        self.assertFalse(package.dependencies.filter(depends_on=typing).exists())
+        self.assertTrue(Package.objects.filter(pk=typing.pk).exists())

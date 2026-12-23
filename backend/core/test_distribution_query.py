@@ -71,10 +71,32 @@ class DistributionQueryTests(TestCase):
         self.assertIsNone(evaluate(['requests>=2'], git=True)[0]['compatible'])
         self.assertFalse(evaluate(['requests==2.32.3'], git=True)[0]['can_force_version'])
         self.assertFalse(evaluate(['requests>=2'], extras=['security'])[0]['compatible'])
-        self.assertFalse(evaluate(['requests==2.32.3'], extras=['security'])[0]['can_force_version'])
+        self.assertTrue(evaluate(['requests==2.32.3'], extras=['security'])[0]['can_force_version'])
+        self.assertTrue(evaluate(['requests>=2; sys_platform == "linux"'])[0]['can_force_version'])
+        self.assertFalse(evaluate(['requests @ https://example.com/requests.whl'])[0]['can_force_version'])
         self.assertEqual(evaluate_providers(
             providers['requests'], package_name='requests', python_version='3.11', requirements=['requests'],
         ), [])
+
+    def test_explains_mismatches_and_limits_missing_direct_override(self):
+        providers = parse_mock_repoquery(LOG)['requests']
+        def evaluate(requirements, **kwargs):
+            return evaluate_providers(
+                providers, package_name='requests', python_version='3.12',
+                requirements=requirements, missing_direct=True, **kwargs,
+            )[0]
+
+        result = evaluate(['requests>=3'])
+        self.assertFalse(result['compatible'])
+        self.assertTrue(result['can_force_version'])
+        self.assertIn('Version 2.32.4 does not satisfy requests>=3.', result['compatibility_reasons'])
+        self.assertIn('The direct project requirement is not recorded; its version and extras are unknown.', result['compatibility_reasons'])
+        self.assertTrue(evaluate([])['can_force_version'])
+        self.assertTrue(evaluate(['requests>=3'], extras=['security'])['can_force_version'])
+        self.assertIn('Missing RPM extras: security.', evaluate(['requests>=3'], extras=['security'])['compatibility_reasons'])
+        self.assertTrue(evaluate(['requests>=3; python_version < "3.13"'])['can_force_version'])
+        self.assertFalse(evaluate(['other>=3'])['can_force_version'])
+        self.assertFalse(evaluate([''], git=True)['can_force_version'])
 
     @patch('backend.apps.packages.distribution.cache')
     @patch('backend.apps.packages.distribution.MockBuilder')

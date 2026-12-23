@@ -41,6 +41,13 @@ CFG = {
 
 
 class CorrectedResponseTests(SimpleTestCase):
+    def test_autotools_dependencies_remain_system_packages(self):
+        for tool in ('autoconf', 'automake', 'libtool'):
+            with self.subTest(tool=tool):
+                self.assertEqual(ai_fixer._normalize_ai_dependency_for_rpm(tool), tool)
+                self.assertEqual(ai_fixer._normalize_ai_dependency_for_rpm(f'{tool} >= 2'), f'{tool} >= 2')
+        self.assertEqual(ai_fixer._normalize_ai_dependency_for_rpm('python3dist(autoconf)'), 'python3-autoconf')
+
     def test_correcting_marker_after_unfenced_draft(self):
         response = (
             '{"actions": [{"op": "no_fix"}]}\n\n'
@@ -285,6 +292,28 @@ class GeneralSpecActionTests(SimpleTestCase):
                 {'op': 'rewrite_spec', 'value': SPEC + '\n'},
                 {'op': 'set_license', 'value': 'MIT'},
             ], 'rewrite_spec')
+
+    def test_empty_insertion_and_rewrite_report_the_exclusive_action_rule(self):
+        for actions in (
+            [
+                {'op': 'insert_lines', 'value': {'anchor': '%files', 'position': 'before', 'lines': []}},
+                {'op': 'rewrite_spec', 'value': SPEC},
+            ],
+            [
+                {'op': 'rewrite_spec', 'value': SPEC},
+                {'op': 'insert_lines', 'value': {'anchor': '%files', 'position': 'before', 'lines': []}},
+            ],
+        ):
+            with self.subTest(actions=actions), self.assertRaisesRegex(ValueError, 'rewrite_spec must be the only action'):
+                self.parse(actions, 'insert_lines', 'rewrite_spec')
+
+    def test_empty_insertion_explains_that_it_cannot_delete_the_anchor(self):
+        action = {
+            'op': 'insert_lines',
+            'value': {'anchor': '%files', 'position': 'before', 'lines': []},
+        }
+        with self.assertRaisesRegex(ValueError, 'cannot delete or replace'):
+            self.parse([action], 'insert_lines')
 
     def test_prompt_and_spec_context_only_expand_when_enabled(self):
         self.assertNotIn('insert_lines', ai_fixer.get_system_prompt({}))
@@ -665,6 +694,27 @@ class AIFixAttemptTests(TestCase):
         self.assertEqual(attempt.status, 'invalid_response')
         self.assertIn('disabled', attempt.error_message)
         self.assertEqual(self.package.spec_revisions.count(), 1)
+
+    def test_empty_insertion_with_rewrite_is_retried_as_one_complete_proposal(self):
+        rewritten = SPEC.replace('Summary: demo', 'Summary: Corrected demo')
+        malformed = json.dumps({'actions': [
+            {'op': 'insert_lines', 'value': {'anchor': '%files', 'position': 'before', 'lines': []}},
+            {'op': 'rewrite_spec', 'value': rewritten},
+        ]})
+        corrected = json.dumps({'actions': [{'op': 'rewrite_spec', 'value': rewritten}]})
+        with mock.patch.object(ai_fixer, 'get_config', return_value={
+            **CFG, 'allow_insert_lines': True, 'allow_spec_rewrite': True,
+        }), mock.patch.object(ai_fixer, '_query_llm_messages', side_effect=[malformed, corrected]) as query:
+            attempt = ai_fixer.attempt_ai_fix_detailed(self.package.id, self.package.build_log)
+        self.assertEqual(attempt.status, 'applied')
+        self.assertEqual(attempt.revision.content, rewritten)
+        self.assertEqual(self.package.spec_revisions.count(), 2)
+        self.assertEqual(attempt.parent.status, 'invalid_response')
+        self.assertEqual(attempt.parent.raw_response, malformed)
+        correction = query.call_args_list[1].args[0][-1]['content']
+        self.assertIn('rewrite_spec must be the only action', correction)
+        self.assertIn('None of its actions was applied', correction)
+        self.assertIn('complete replacement proposal', correction)
 
     def test_missing_assistant_text_gets_one_reconsideration(self):
         no_fix = '{"reasoning": "Need more information", "actions": [{"op": "no_fix"}]}'

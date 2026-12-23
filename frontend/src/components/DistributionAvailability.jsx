@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { packagesAPI, projectsAPI } from '../lib/api';
 import { useToast } from '../contexts/ToastContext';
+import { hasCompatibleDistributionCandidate } from '../lib/packageFilters';
 import ConfirmDialog from './ConfirmDialog';
 
 export function DistributionRefreshButton({ projectId }) {
@@ -15,6 +16,63 @@ export function DistributionRefreshButton({ projectId }) {
     <button type="button" disabled={refresh.isPending} onClick={() => refresh.mutate()} className="rounded bg-gray-700 px-3 py-1 text-sm text-white hover:bg-gray-600 disabled:opacity-50">
       Refresh distribution availability
     </button>
+  );
+}
+
+export function DistributionBulkConversion({ projectId, packages }) {
+  const [confirmedIds, setConfirmedIds] = useState(null);
+  const [result, setResult] = useState(null);
+  const queryClient = useQueryClient();
+  const candidates = packages.filter(hasCompatibleDistributionCandidate);
+  const convert = useMutation({
+    mutationFn: (packageIds) => projectsAPI.useDistributionPackages(projectId, packageIds),
+    onSuccess: (response) => setResult(response.data),
+    onError: (error) => setResult({
+      converted: [],
+      failed: [{
+        id: 'request',
+        name: 'Request failed',
+        detail: `${error.response?.data?.detail || error.message}. Some packages may already have changed; check the list before retrying.`,
+      }],
+    }),
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ['project-packages', String(projectId)] });
+      queryClient.invalidateQueries({ queryKey: ['packages'] });
+      queryClient.invalidateQueries({ queryKey: ['package'] });
+    },
+  });
+
+  return (
+    <div>
+      <button
+        type="button"
+        disabled={!candidates.length || convert.isPending}
+        onClick={() => { setResult(null); setConfirmedIds(candidates.map((pkg) => pkg.id)); }}
+        title={candidates.length ? 'Convert all currently verified compatible packages' : 'Refresh distribution availability to find compatible packages'}
+        className="rounded bg-blue-700 px-3 py-1 text-sm text-white hover:bg-blue-600 disabled:opacity-50"
+      >
+        {convert.isPending ? 'Converting distribution packages…' : `Use all Distro Packages (${candidates.length})`}
+      </button>
+      {result && (
+        <div className="mt-2 text-sm text-gray-300" role="status">
+          Converted {result.converted.length} package(s); {result.failed.length} failed.
+          {result.failed.length > 0 && (
+            <ul className="mt-1 list-inside list-disc text-red-300">
+              {result.failed.map((item) => <li key={item.id}>{item.name}: {item.detail}</li>)}
+            </ul>
+          )}
+        </div>
+      )}
+      <ConfirmDialog
+        isOpen={confirmedIds !== null}
+        onClose={() => setConfirmedIds(null)}
+        onConfirm={() => convert.mutate(confirmedIds)}
+        title="Use all Distro Packages"
+        message={`Convert ${confirmedIds?.length || 0} currently compatible package(s)? Local and dependent build artifacts will be removed. Invalidated packages are not automatically rebuilt. Incompatible, unverified and stale providers will not be forced.`}
+        confirmText="Confirm conversion"
+        variant="warning"
+      />
+    </div>
   );
 }
 
@@ -35,26 +93,35 @@ export default function DistributionAvailability({ pkg, compact = false }) {
   if (!provider) {
     return <p className="text-sm text-gray-400">No matching Python RPM capability found.</p>;
   }
-  const label = provider.compatible === true ? 'Compatible' : provider.compatible === false ? 'Version or extras mismatch' : 'Compatibility unverified';
+  const label = provider.compatible === true ? 'Compatible' : provider.compatible === false ? 'Incompatible' : 'Compatibility unverified';
   return (
     <div className={compact ? 'mt-1 text-xs text-gray-400' : 'text-sm text-gray-300'}>
       <span className={provider.compatible === true ? 'text-green-400' : 'text-amber-400'}>{label}:</span>{' '}
       {provider.name} {provider.version} ({provider.repository})
       {!compact && (
-        <p className="mt-1 text-xs text-gray-400">
-          Evaluated {new Date(pkg.distribution_checked_at).toLocaleString()}. Results reflect recorded requirements at that time.
-        </p>
+        <>
+          {provider.compatibility_reasons?.length > 0 && (
+            <ul className="mt-1 list-inside list-disc text-xs text-amber-300">
+              {provider.compatibility_reasons.map((reason) => <li key={reason}>{reason}</li>)}
+            </ul>
+          )}
+          {!provider.compatibility_reasons && provider.compatible !== true && (
+            <p className="mt-1 text-xs text-amber-300">Refresh distribution availability to see detailed reasons and current force options.</p>
+          )}
+          <p className="mt-1 text-xs text-gray-400">
+            Evaluated {new Date(pkg.distribution_checked_at).toLocaleString()}. Results reflect recorded requirements at that time.
+          </p>
+        </>
       )}
     </div>
   );
 }
 
-export function DistributionConversion({ pkg }) {
+export function DistributionConversion({ pkg, onConverted }) {
   const providers = pkg.distribution_providers || [];
   const selected = pkg.distribution_selection?.provider;
   const [index, setIndex] = useState(0);
-  const [force, setForce] = useState(false);
-  const [confirm, setConfirm] = useState(false);
+  const [confirm, setConfirm] = useState(null);
   const toast = useToast();
   const queryClient = useQueryClient();
   const selectedIndex = Math.min(index, Math.max(providers.length - 1, 0));
@@ -62,19 +129,19 @@ export function DistributionConversion({ pkg }) {
   const convert = useMutation({
     mutationFn: (data) => packagesAPI.convertDistribution(pkg.id, data),
     onSuccess: () => {
-      setForce(false);
       toast.success('Package source changed.');
       queryClient.invalidateQueries({ queryKey: ['package', String(pkg.id)] });
       queryClient.invalidateQueries({ queryKey: ['packages'] });
       queryClient.invalidateQueries({ queryKey: ['project-packages'] });
       queryClient.invalidateQueries({ queryKey: ['package-specs', String(pkg.id)] });
+      onConverted?.();
     },
     onError: (error) => toast.error(error.response?.data?.detail || error.message),
   });
-  const eligible = provider && (provider.compatible === true || (provider.can_force_version && force));
+  const force = confirm === 'force';
   const message = selected
-    ? 'Convert back to a local package? Dependent build artifacts will be removed and forced version overrides restored.'
-    : `Use ${provider?.name} ${provider?.version} from ${provider?.repository}? Local artifacts and dependent builds will be removed.${force ? ' Version requirements in affected dependent specs will be relaxed.' : ''}`;
+    ? 'Convert back to a local package? Dependent build artifacts will be removed and forced version overrides restored. Invalidated packages are not automatically rebuilt.'
+    : `Use ${provider?.name} ${provider?.version} from ${provider?.repository}? Local and dependent build artifacts will be removed. Invalidated packages are not automatically rebuilt.${force ? ' Compatibility checks are being overridden, including unverified environment markers or missing extras. Required optional dependencies may be absent, and this may cause build or runtime failures. Incompatible version requirements in affected dependent specs will be relaxed.' : ''}${force && provider?.compatibility_reasons?.length ? ` Warnings: ${provider.compatibility_reasons.join(' ')}` : ''}${force && provider?.missing_direct_requirement ? ' The direct project requirement is not recorded, so its version and extras cannot be verified; they may be incompatible.' : ''}`;
 
   return (
     <div className="mt-4 space-y-3">
@@ -82,45 +149,79 @@ export function DistributionConversion({ pkg }) {
         <>
           <p className="text-sm text-blue-300">
             Using {selected.name} {selected.version} from {selected.repository}
-            {pkg.distribution_selection.forced ? ' (version override)' : ''}.
+            {pkg.distribution_selection.forced ? ' (forced override)' : ''}.
           </p>
           {pkg.distribution_usable === false && <p className="text-sm text-amber-300">This selection needs review before dependent builds can run. Refresh availability or convert back to a local package.</p>}
-          <button type="button" disabled={convert.isPending} onClick={() => setConfirm(true)} className="rounded bg-gray-700 px-3 py-1 text-sm text-white hover:bg-gray-600 disabled:opacity-50">
+          <button type="button" disabled={convert.isPending} onClick={() => setConfirm('local')} className="rounded bg-gray-700 px-3 py-1 text-sm text-white hover:bg-gray-600 disabled:opacity-50">
             Convert to local package
           </button>
         </>
       ) : providers.length > 0 && !pkg.distribution_stale ? (
         <>
           <label htmlFor="distribution-provider" className="block text-sm text-gray-300">Distribution provider</label>
-          <select id="distribution-provider" value={selectedIndex} onChange={(event) => { setIndex(Number(event.target.value)); setForce(false); }} className="w-full rounded bg-gray-700 px-2 py-1 text-sm text-white">
+          <select id="distribution-provider" value={selectedIndex} onChange={(event) => setIndex(Number(event.target.value))} className="w-full rounded bg-gray-700 px-2 py-1 text-sm text-white">
             {providers.map((item, i) => <option key={`${item.name}-${item.arch}-${item.evr}-${item.repository}`} value={i}>
-              {item.name} {item.version} ({item.repository}) — {item.compatible === true ? 'compatible' : item.can_force_version ? 'version mismatch' : 'unverified or missing extras'}
+              {item.name} {item.version} ({item.repository}) — {item.compatible === true ? 'compatible' : item.compatible === false ? 'incompatible' : 'unverified'}
             </option>)}
           </select>
-          {(provider?.compatible === true || provider?.can_force_version) && (
-            <label className="flex items-start gap-2 text-sm text-amber-300">
-              <input type="checkbox" checked={force} onChange={(event) => setForce(event.target.checked)} className="mt-1" />
-              Force version mismatches in dependent requirements
-            </label>
+          {selectedIndex !== 0 && provider?.compatibility_reasons?.length > 0 && (
+            <ul className="list-inside list-disc text-xs text-amber-300">
+              {provider.compatibility_reasons.map((reason) => <li key={reason}>{reason}</li>)}
+            </ul>
           )}
-          <button type="button" disabled={!eligible || convert.isPending} onClick={() => setConfirm(true)} className="rounded bg-blue-700 px-3 py-1 text-sm text-white hover:bg-blue-600 disabled:opacity-50">
+          <button type="button" disabled={provider?.compatible !== true || convert.isPending} onClick={() => setConfirm('normal')} className="rounded bg-blue-700 px-3 py-1 text-sm text-white hover:bg-blue-600 disabled:opacity-50">
             Use distribution package
           </button>
+          {(provider?.compatible === true || provider?.can_force_version) && (
+            <button type="button" disabled={convert.isPending} onClick={() => setConfirm('force')} className="ml-2 rounded bg-amber-700 px-3 py-1 text-sm text-white hover:bg-amber-600 disabled:opacity-50">
+              Force use distribution package
+            </button>
+          )}
         </>
       ) : null}
       <ConfirmDialog
-        isOpen={confirm}
-        onClose={() => setConfirm(false)}
+        isOpen={confirm !== null}
+        onClose={() => setConfirm(null)}
         onConfirm={() => convert.mutate({
           mode: selected ? 'local' : 'distribution',
           ...(selected ? {} : { provider, force }),
           confirm: true,
         })}
-        title={selected ? 'Convert to local package' : 'Use distribution package'}
+        title={selected ? 'Convert to local package' : force ? 'Force distribution package' : 'Use distribution package'}
         message={message}
         confirmText="Confirm conversion"
         variant="warning"
       />
+    </div>
+  );
+}
+
+export function DistributionConversionButton({ pkg }) {
+  const [open, setOpen] = useState(false);
+  const titleId = `distribution-conversion-${pkg.id}`;
+
+  return (
+    <div onClick={(event) => event.stopPropagation()}>
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        aria-label={`Change package source for ${pkg.name}`}
+        className="rounded bg-gray-700 px-3 py-1 text-sm text-white hover:bg-gray-600"
+      >
+        Change source
+      </button>
+      {open && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div role="dialog" aria-modal="true" aria-labelledby={titleId} className="w-full max-w-lg rounded-lg border border-gray-700 bg-gray-800 p-6 shadow-xl whitespace-normal">
+            <h2 id={titleId} className="text-lg font-semibold text-white">Change package source: {pkg.name}</h2>
+            <div className="mt-3"><DistributionAvailability pkg={pkg} /></div>
+            <DistributionConversion pkg={pkg} onConverted={() => setOpen(false)} />
+            <button type="button" onClick={() => setOpen(false)} className="mt-4 rounded bg-gray-700 px-3 py-1 text-sm text-white hover:bg-gray-600">
+              Close
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -45,6 +45,8 @@ def invalidate_built_dependents(package, dependents):
     invalidated = []
     errors = []
     for dependent in dependents:
+        if dependent.distribution_selection:
+            continue
         if not (
             dependent.build_status == 'completed' or dependent.last_built_at
             or dependent.rpm_path or dependent.srpm_path or dependent.builds.exists()

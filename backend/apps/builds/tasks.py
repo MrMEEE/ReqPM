@@ -143,6 +143,11 @@ def build_package_task(self, build_queue_id: int):
                 from backend.apps.packages.version_invalidation import lock_project_builds
                 with lock_project_builds(queue_item.package.project_id):
                     queue_item.refresh_from_db()
+                    from backend.apps.projects.cleanup_review import package_cleanup_pending
+                    if package_cleanup_pending(queue_item.package):
+                        logger.info("Ignoring queued build pending package removal: %s", build_queue_id)
+                        build_package_task.apply_async(args=[build_queue_id], countdown=30)
+                        return
                     if queue_item.status not in ('pending', 'queued'):
                         logger.info("Ignoring obsolete queued build %s (status=%s)", build_queue_id, queue_item.status)
                         return
@@ -412,15 +417,24 @@ def build_package_task(self, build_queue_id: int):
         
         except TimeoutError as e:
             # Could not acquire build slot
-            queue_item.status = 'failed'
-            queue_item.error_message = str(e)
-            queue_item.save()
+            from backend.apps.packages.version_invalidation import lock_project_builds
+            with lock_project_builds(queue_item.package.project_id):
+                queue_item.refresh_from_db()
+                queue_item.status = 'failed'
+                queue_item.error_message = str(e)
+                queue_item.save(update_fields=['status', 'error_message'])
             logger.warning(f"Build {build_queue_id} could not acquire slot: {e}")
             return
     
+    except BuildQueue.DoesNotExist:
+        logger.info("Ignoring removed queue item %s", build_queue_id)
+        return
     except Exception as e:
         from backend.apps.builds.models import BuildQueue
-        queue_item = BuildQueue.objects.get(id=build_queue_id)
+        queue_item = BuildQueue.objects.filter(id=build_queue_id).first()
+        if queue_item is None:
+            logger.info("Queue item %s was removed before retry", build_queue_id)
+            return
         queue_item.status = 'pending' if self.request.retries < self.max_retries else 'failed'
         queue_item.error_message = str(e)
         queue_item.save()
@@ -541,9 +555,10 @@ def process_build_queue(build_job_id: int):
     
     try:
         build_job = BuildJob.objects.get(id=build_job_id)
-        build_job.status = 'building'
-        build_job.started_at = timezone.now()
-        build_job.save()
+        if not BuildJob.objects.filter(
+            pk=build_job_id, status__in=('pending', 'preparing', 'queued', 'running', 'building'),
+        ).update(status='running', started_at=timezone.now()):
+            return
         
         # Get pending builds ordered by package build_order
         pending_builds = BuildQueue.objects.filter(
@@ -575,40 +590,31 @@ def check_build_job_completion(build_job_id: int):
         build_job_id: ID of the build job
     """
     from backend.apps.builds.models import BuildJob, BuildQueue
+    from backend.apps.packages.version_invalidation import lock_project_builds
     
     try:
         build_job = BuildJob.objects.get(id=build_job_id)
-        
-        # Get build statistics
-        total = BuildQueue.objects.filter(build_job=build_job).count()
-        completed = BuildQueue.objects.filter(build_job=build_job, status='completed').count()
-        failed = BuildQueue.objects.filter(build_job=build_job, status='failed').count()
-        pending = BuildQueue.objects.filter(build_job=build_job, status='pending').count()
-        building = BuildQueue.objects.filter(build_job=build_job, status='building').count()
-        
-        # Update progress
-        if total > 0:
-            build_job.built_packages = completed
-            build_job.failed_packages = failed
-            build_job.progress = int((completed + failed) / total * 100)
-            build_job.save()
+        with lock_project_builds(build_job.project_id):
+            build_job.refresh_from_db()
+            if build_job.status in ('cancelled', 'completed', 'failed'):
+                return
+            queue = BuildQueue.objects.filter(build_job=build_job)
+            build_job.total_packages = queue.count()
+            build_job.completed_packages = queue.filter(status='completed').count()
+            build_job.failed_packages = queue.filter(status='failed').count()
+            unfinished = queue.filter(status__in=('pending', 'queued', 'building', 'blocked')).exists()
+            if not unfinished:
+                build_job.status = 'failed' if build_job.failed_packages else 'completed'
+                build_job.completed_at = timezone.now()
+            build_job.save(update_fields=[
+                'total_packages', 'completed_packages', 'failed_packages', 'status', 'completed_at',
+            ])
             send_build_job_update(build_job_id)
-        
-        # Check if all builds are done
-        if pending == 0 and building == 0:
-            if failed > 0:
-                build_job.status = 'failed'
+            if unfinished:
+                process_build_queue.delay(build_job_id)
             else:
-                build_job.status = 'completed'
-            
-            build_job.completed_at = timezone.now()
-            build_job.save()
-            send_build_job_update(build_job_id)
-            
-            logger.info(f"Build job {build_job_id} completed: {completed} successful, {failed} failed")
-        else:
-            # Continue processing queue
-            process_build_queue.delay(build_job_id)
+                logger.info("Build job %s completed: %s successful, %s failed",
+                            build_job_id, build_job.completed_packages, build_job.failed_packages)
     
     except Exception as e:
         logger.error(f"Error checking completion for build job {build_job_id}: {e}")

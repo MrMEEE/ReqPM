@@ -1,16 +1,18 @@
 import tempfile
 from contextlib import nullcontext
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch, PropertyMock
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from backend.apps.packages.distribution_conversion import dependency_satisfied
 from backend.apps.packages.distribution import DistributionQueryError
-from backend.apps.packages.models import Package, PackageDependency, SpecFileRevision
+from backend.apps.packages.models import Package, PackageBuild, PackageDependency, SpecFileRevision
 from backend.apps.packages.tasks import (
     prepare_discovered_dependency_task, _discovered_python_requirement, fix_and_rebuild_task,
     generate_spec_file_task,
@@ -19,6 +21,7 @@ from backend.apps.packages.views import PackageViewSet
 from backend.apps.builds.models import BuildJob, BuildQueue
 from backend.apps.projects.models import Project
 from backend.apps.projects.tasks import refresh_distribution_availability_task
+from backend.apps.projects.views import ProjectViewSet
 
 
 PROVIDER = {
@@ -85,6 +88,14 @@ class DistributionConversionTests(TestCase):
         force_authenticate(request, self.user)
         return PackageViewSet.as_view({'post': 'convert_distribution'})(request, pk=self.package.pk)
 
+    def bulk_convert(self, package_ids, confirm=True):
+        request = self.factory.post(
+            '/api/projects/1/use-distribution-packages/',
+            {'package_ids': package_ids, 'confirm': confirm}, format='json',
+        )
+        force_authenticate(request, self.user)
+        return ProjectViewSet.as_view({'post': 'use_distribution_packages'})(request, pk=self.project.pk)
+
     def test_compatible_conversion_invalidates_builds_and_detects_stale_constraints(self):
         provider = self.scan()
         response = self.convert(provider)
@@ -100,6 +111,141 @@ class DistributionConversionTests(TestCase):
         self.relation.save(update_fields=['version_constraint'])
         self.package.refresh_from_db()
         self.assertFalse(dependency_satisfied(self.package))
+
+    def test_refreshed_compatible_provider_resumes_waiters_after_graph_change(self):
+        provider = self.scan()
+        self.assertEqual(self.convert(provider).status_code, 200)
+        other = Package.objects.create(project=self.project, name='other', version='1')
+        PackageDependency.objects.create(package=other, depends_on=self.package, version_constraint='requests>=2')
+        self.package.refresh_from_db()
+        self.assertFalse(dependency_satisfied(self.package))
+        with patch('backend.apps.packages.distribution.query_distribution', return_value={'requests': [PROVIDER]}), \
+             patch('backend.apps.packages.tasks.trigger_waiting_builds') as wake:
+            refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertTrue(dependency_satisfied(self.package))
+        wake.assert_called_once_with(self.package.pk)
+
+    def test_refresh_wakes_waiters_even_if_selection_was_already_valid(self):
+        self.assertEqual(self.convert(self.scan()).status_code, 200)
+        with patch('backend.apps.packages.distribution.query_distribution', return_value={'requests': [PROVIDER]}), \
+             patch('backend.apps.packages.tasks.trigger_waiting_builds') as wake:
+            refresh_distribution_availability_task.run(self.project.pk)
+        wake.assert_called_once_with(self.package.pk)
+
+    def test_refreshed_forced_provider_still_requires_review_after_graph_change(self):
+        self.relation.version_constraint = 'requests>=3'
+        self.relation.save(update_fields=['version_constraint'])
+        self.assertEqual(self.convert(self.scan(), force=True).status_code, 200)
+        other = Package.objects.create(project=self.project, name='other', version='1')
+        PackageDependency.objects.create(package=other, depends_on=self.package, version_constraint='requests>=2')
+        with patch('backend.apps.packages.distribution.query_distribution', return_value={'requests': [PROVIDER]}), \
+             patch('backend.apps.packages.tasks.trigger_waiting_builds') as wake:
+            refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertFalse(dependency_satisfied(self.package))
+        wake.assert_not_called()
+
+    def test_waiting_blocker_identifies_selected_provider_version_and_review(self):
+        from backend.apps.packages.serializers import get_dependency_blockers
+
+        self.assertEqual(self.convert(self.scan()).status_code, 200)
+        self.consumer.build_status = 'waiting_for_deps'
+        self.consumer.save(update_fields=['build_status'])
+        Package.objects.filter(pk=self.package.pk).update(distribution_error='repository unavailable')
+        blocker = get_dependency_blockers(self.consumer)[0]['candidates'][0]
+        self.assertEqual(blocker['version'], PROVIDER['version'])
+        self.assertEqual(blocker['reason'], 'Distribution provider requires review')
+
+    def test_conversion_preserves_distribution_selected_dependents_with_build_history(self):
+        provider = self.scan()
+        self.consumer.distribution_selection = {'provider': {'name': 'external'}}
+        self.consumer.build_status = 'not_required'
+        self.consumer.rpm_path = ''
+        self.consumer.save(update_fields=['distribution_selection', 'build_status', 'rpm_path'])
+        PackageBuild.objects.create(
+            package=self.consumer, rhel_version='10', mock_config='test', status='completed',
+        )
+
+        response = self.convert(provider)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.consumer.refresh_from_db()
+        self.assertEqual(self.consumer.build_status, 'not_required')
+        self.assertEqual(self.consumer.distribution_selection['provider']['name'], 'external')
+        self.assertTrue(self.consumer.builds.exists())
+
+    def test_bulk_conversion_reports_busy_stale_and_unverified_packages(self):
+        busy = Package.objects.create(
+            project=self.project, name='busy', version='1', build_status='building',
+            is_direct_dependency=True, direct_requirements=['busy>=1'],
+        )
+        stale = Package.objects.create(
+            project=self.project, name='stale', version='1',
+            is_direct_dependency=True, direct_requirements=['stale>=1'],
+        )
+        unverified = Package.objects.create(
+            project=self.project, name='unverified', version='1',
+            is_direct_dependency=True,
+        )
+        providers = {
+            'requests': [PROVIDER],
+            'busy': [{**PROVIDER, 'name': 'python3-busy', 'version': '2'}],
+            'stale': [{**PROVIDER, 'name': 'python3-stale', 'version': '2'}],
+            'unverified': [{**PROVIDER, 'name': 'python3-unverified', 'version': '2'}],
+        }
+        with patch('backend.apps.packages.distribution.query_distribution', return_value=providers):
+            refresh_distribution_availability_task.run(self.project.pk)
+        Package.objects.filter(pk=stale.pk).update(distribution_checked_at=timezone.now() - timedelta(hours=7))
+
+        response = self.bulk_convert([self.package.pk, busy.pk, stale.pk, unverified.pk])
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([item['id'] for item in response.data['converted']], [self.package.pk])
+        errors = {item['id']: item['detail'] for item in response.data['failed']}
+        self.assertIn('active or queued', errors[busy.pk])
+        self.assertIn('stale', errors[stale.pk])
+        self.assertIn('No verified compatible provider', errors[unverified.pk])
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'not_required')
+        for package in (busy, stale, unverified):
+            package.refresh_from_db()
+            self.assertFalse(package.distribution_selection)
+
+    def test_bulk_converts_dependent_and_dependency_before_resuming_waiting_builds(self):
+        self.consumer.is_direct_dependency = True
+        self.consumer.direct_requirements = ['consumer>=1']
+        self.consumer.save(update_fields=['is_direct_dependency', 'direct_requirements'])
+        providers = {
+            'requests': [PROVIDER],
+            'consumer': [{**PROVIDER, 'name': 'python3-consumer', 'version': '1'}],
+        }
+        with patch('backend.apps.packages.distribution.query_distribution', return_value=providers):
+            refresh_distribution_availability_task.run(self.project.pk)
+
+        def verify_both_converted(_package_id):
+            for package in (self.package, self.consumer):
+                package.refresh_from_db()
+                self.assertEqual(package.build_status, 'not_required')
+                self.assertTrue(package.distribution_selection)
+
+        with patch('backend.apps.packages.tasks.trigger_waiting_builds', side_effect=verify_both_converted) as trigger:
+            response = self.bulk_convert([self.consumer.pk, self.package.pk])
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(len(response.data['converted']), 2)
+        self.assertEqual(response.data['failed'], [])
+        self.assertEqual(trigger.call_count, 2)
+
+    def test_bulk_conversion_requires_confirmation_and_project_membership(self):
+        self.scan()
+        outsider_project = Project.objects.create(name='other', owner=self.user)
+        outsider = Package.objects.create(project=outsider_project, name='other')
+
+        self.assertEqual(self.bulk_convert([self.package.pk], confirm=False).status_code, 400)
+        self.assertEqual(self.bulk_convert([self.package.pk, outsider.pk]).status_code, 400)
+        self.package.refresh_from_db()
+        self.assertFalse(self.package.distribution_selection)
 
     def test_forced_conversion_relaxes_and_reverses_dependent_spec(self):
         self.relation.version_constraint = 'requests>=3'
@@ -118,6 +264,49 @@ class DistributionConversionTests(TestCase):
         self.assertEqual(self.package.build_status, 'not_built')
         self.assertFalse(self.package.distribution_selection)
         self.assertEqual(self.consumer.spec_revisions.order_by('-id').first().content, SPEC)
+
+    def test_force_unrecorded_direct_requirement_with_version_mismatch(self):
+        self.package.direct_requirements = []
+        self.package.save(update_fields=['direct_requirements'])
+        self.relation.version_constraint = 'requests>=3'
+        self.relation.save(update_fields=['version_constraint'])
+        provider = self.scan()
+        self.assertTrue(provider['missing_direct_requirement'])
+        self.assertEqual(self.convert(provider).status_code, 409)
+        response = self.convert(provider, force=True)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.package.refresh_from_db()
+        self.assertTrue(dependency_satisfied(self.package))
+        self.assertIn('BuildRequires: python3dist(requests)\n', self.consumer.spec_revisions.order_by('-id').first().content)
+        self.assertEqual(self.convert(mode='local').status_code, 200)
+        self.assertEqual(self.consumer.spec_revisions.order_by('-id').first().content, SPEC)
+
+    def test_force_can_override_missing_extras_with_explicit_confirmation(self):
+        self.package.direct_requirements = []
+        self.package.requested_extras = ['security']
+        self.package.save(update_fields=['direct_requirements', 'requested_extras'])
+        provider = self.scan()
+        self.assertTrue(provider['can_force_version'])
+        self.assertEqual(self.convert(provider).status_code, 409)
+        self.assertEqual(self.convert(provider, force=True, confirm=False).status_code, 400)
+        self.assertEqual(self.convert(provider, force=True).status_code, 200)
+        self.package.refresh_from_db()
+        self.assertTrue(dependency_satisfied(self.package))
+
+    def test_force_unverified_marker_preserves_warnings_and_relaxes_version_if_needed(self):
+        self.relation.version_constraint = 'requests[security]>=3; sys_platform == "linux"'
+        self.relation.save(update_fields=['version_constraint'])
+        provider = self.scan()
+        self.assertIsNone(provider['compatible'])
+        self.assertTrue(provider['can_force_version'])
+        self.assertEqual(self.convert(provider).status_code, 409)
+        response = self.convert(provider, force=True)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.package.refresh_from_db()
+        self.assertTrue(dependency_satisfied(self.package))
+        self.assertTrue(self.package.distribution_selection['forced'])
+        self.assertIn('environment marker', self.package.distribution_selection['provider']['compatibility_reasons'][0])
+        self.assertIn('# ReqPM: ignore version requirement', self.consumer.spec_revisions.order_by('-id').first().content)
 
     def test_edited_override_blocks_reversal_and_future_builds(self):
         self.relation.version_constraint = 'requests>=3'

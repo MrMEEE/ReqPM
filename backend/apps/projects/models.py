@@ -227,6 +227,16 @@ class ProjectCollaborator(models.Model):
         return f"{self.user.username} - {self.project.name} ({self.role})"
 
 
+class DependencyCleanupRequest(models.Model):
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='dependency_cleanups')
+    package_ids = models.JSONField(default=list)
+    status = models.CharField(max_length=20, default='pending', db_index=True)
+    detail = models.TextField(blank=True)
+    removed_names = models.JSONField(default=list)
+    created_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+
 class ProjectLog(models.Model):
     """
     Stores log messages for project operations

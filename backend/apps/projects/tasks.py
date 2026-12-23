@@ -67,6 +67,23 @@ def send_project_update(project_id: int):
 
 
 @shared_task
+def process_pending_dependency_cleanups_task():
+    from backend.apps.projects.cleanup_review import process_dependency_cleanup
+    from backend.apps.projects.models import DependencyCleanupRequest
+
+    ids = list(DependencyCleanupRequest.objects.filter(status='pending').values_list('pk', flat=True))
+    for request_id in ids:
+        try:
+            request = process_dependency_cleanup(request_id)
+        except DependencyCleanupRequest.DoesNotExist:
+            continue
+        if request.status != 'pending':
+            log_project(request.project_id, 'error' if request.status == 'failed' else 'info', request.detail)
+            scan_unused_dependencies_task.delay(request.project_id)
+            send_project_update(request.project_id)
+
+
+@shared_task
 def scan_unused_dependencies_task(project_id: int):
     from backend.apps.packages.models import Package
     from backend.apps.packages.version_invalidation import lock_project_builds
@@ -99,6 +116,7 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
         DistributionQueryError, availability_input_hash, evaluate_providers, query_distribution,
     )
     from backend.apps.packages.models import Package, PackageDependency
+    from backend.apps.packages.distribution_conversion import dependency_satisfied
     from backend.apps.packages.version_invalidation import lock_project_builds
 
     project = Project.objects.get(pk=project_id)
@@ -132,7 +150,7 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                     providers.get(canonicalize_name(name), []),
                     package_name=name, python_version=project.python_version,
                     requirements=requirements, extras=extras, git=bool(package.git_requirement),
-                    uncertain=missing_direct,
+                    missing_direct=missing_direct,
                 )
                 package.distribution_checked_at = checked_at
                 package.distribution_error = ''
@@ -156,6 +174,8 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
     from backend.apps.packages.distribution_conversion import DistributionConversionError, convert_distribution
     from backend.apps.packages.tasks import send_package_update, trigger_waiting_builds
     for candidate in packages:
+        if candidate.distribution_selection and dependency_satisfied(candidate):
+            trigger_waiting_builds(candidate.pk)
         if not candidate.distribution_auto_select_pending:
             continue
         compatible = next((provider for provider in candidate.distribution_providers if provider.get('compatible') is True), None)
@@ -510,8 +530,10 @@ def resolve_dependencies_task(self, project_id: int):
         from backend.apps.packages.models import Package, PackageDependency
         from backend.apps.packages.tasks import _extract_extras_from_pypi_info
         from backend.core.pypi_client import PyPIClient
+        from backend.core.requirement_markers import project_marker_target, requirement_applies_to_project
 
         project = Project.objects.get(id=project_id)
+        marker_target = project_marker_target(project)
 
         log_project(project_id, 'info', "Starting dependency resolution...")
 
@@ -560,6 +582,12 @@ def resolve_dependencies_task(self, project_id: int):
             seen: set = set()
             dep_list: list = []
             for dep_req in dep_requirements:
+                try:
+                    requirement = Requirement(dep_req)
+                except InvalidRequirement:
+                    requirement = None
+                if requirement and not requirement_applies_to_project(requirement, project):
+                    continue
                 dep_name = pypi_client._parse_package_name(dep_req)
                 if not dep_name or dep_name in seen:
                     continue
@@ -591,6 +619,8 @@ def resolve_dependencies_task(self, project_id: int):
 
         from backend.apps.packages.version_invalidation import lock_project_builds
         with lock_project_builds(project_id):
+            if project_marker_target(Project.objects.get(pk=project_id)) != marker_target:
+                raise ValueError('Project build target changed during dependency resolution; retry.')
             # Rebuild only resolver-managed runtime links.
             # Keep build links discovered from failed RPM builds (auto_add_missing_dependencies),
             # otherwise they disappear on every dependency-resolution run.

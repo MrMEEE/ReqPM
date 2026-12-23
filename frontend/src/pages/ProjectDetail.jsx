@@ -10,9 +10,9 @@ import LivePackageBuildLog from '../components/LivePackageBuildLog';
 import DependencyBlockers from '../components/DependencyBlockers';
 import DependencyCycles from '../components/DependencyCycles';
 import UnusedDependencies from '../components/UnusedDependencies';
-import DistributionAvailability, { DistributionRefreshButton } from '../components/DistributionAvailability';
+import DistributionAvailability, { DistributionBulkConversion, DistributionConversionButton, DistributionRefreshButton } from '../components/DistributionAvailability';
 import { useToast } from '../contexts/ToastContext';
-import { hasVersionConflict, matchesPackageFilters } from '../lib/packageFilters';
+import { hasCompatibleDistributionCandidate, hasVersionConflict, matchesPackageFilters } from '../lib/packageFilters';
 
 const StatusBadge = ({ status }) => {
   const statusConfig = {
@@ -936,7 +936,10 @@ export default function ProjectDetail() {
 
       <DependencyCycles projectId={id} />
       <UnusedDependencies projectId={id} />
-      <div className="mb-4"><DistributionRefreshButton projectId={id} /></div>
+      <div className="mb-4 flex flex-wrap items-start gap-3">
+        <DistributionRefreshButton projectId={id} />
+        <DistributionBulkConversion projectId={id} packages={packagesData?.packages || []} />
+      </div>
 
       {/* Build Stats Bar */}
       {packagesData?.packages?.length > 0 && (() => {
@@ -946,6 +949,7 @@ export default function ProjectDetail() {
         const stats = [
           { key: 'completed',         label: 'Built',            n: count(['completed']),                          color: 'text-green-400',  ring: 'ring-green-500',  bg: 'bg-green-500/10',  dot: 'bg-green-400' },
           { key: 'not_required',      label: 'Distribution',     n: count(['not_required']),                       color: 'text-blue-300',   ring: 'ring-blue-500',   bg: 'bg-blue-500/10',   dot: 'bg-blue-300' },
+          { key: 'distribution_candidate', label: 'Distribution compatible', n: all.filter(hasCompatibleDistributionCandidate).length, color: 'text-green-400', ring: 'ring-green-500', bg: 'bg-green-500/10', dot: 'bg-green-400' },
           { key: 'building',          label: 'Building',         n: count(['building', 'fixing']),                color: 'text-blue-400',   ring: 'ring-blue-500',   bg: 'bg-blue-500/10',   dot: 'bg-blue-400', pulse: true },
           { key: 'failed',            label: 'Failed',           n: count(['failed']),                              color: 'text-red-400',    ring: 'ring-red-500',    bg: 'bg-red-500/10',    dot: 'bg-red-400' },
           { key: 'missing_packages',  label: 'Missing deps',     n: count(['missing_packages']),                    color: 'text-amber-400',  ring: 'ring-amber-500',  bg: 'bg-amber-500/10',  dot: 'bg-amber-400' },
@@ -978,7 +982,7 @@ export default function ProjectDetail() {
             </div>
             {/* Stat cards */}
             <div className="flex flex-wrap gap-2">
-              {stats.filter(s => s.n > 0 || s.key === 'version_conflict').map(s => (
+              {stats.filter(s => s.n > 0 || ['version_conflict', 'distribution_candidate'].includes(s.key)).map(s => (
                 <button
                   key={s.key}
                   onClick={() => handleStatusFilterClick(s.key)}
@@ -1406,6 +1410,7 @@ export default function ProjectDetail() {
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-300">
                             <div className="flex items-center gap-2 flex-wrap">
+                              <DistributionConversionButton pkg={pkg} />
                               {['building', 'fixing', 'pending'].includes(pkg.build_status) && (
                                 <button
                                   onClick={(e) => {
@@ -1812,6 +1817,7 @@ export default function ProjectDetail() {
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-300">
                             <div className="flex items-center gap-2 flex-wrap">
+                              <DistributionConversionButton pkg={pkg} />
                               {['building', 'fixing', 'pending'].includes(pkg.build_status) && (
                                 <button
                                   onClick={(e) => {

@@ -5,14 +5,18 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.conf import settings
-from django.test import SimpleTestCase
+from django.contrib.auth import get_user_model
+from django.test import SimpleTestCase, TestCase
 
 from backend.apps.packages.tasks import (
     _AI_FIXER_NAME,
     _MAX_APPLICATIONS_PER_FIXER,
+    _detect_and_fix_unpackaged_files,
     _run_autofix_round,
     _spec_fingerprint,
 )
+from backend.apps.packages.models import Package, SpecFileRevision
+from backend.apps.projects.models import Project
 from backend.core.spec_generator import get_source_top_level_modules
 
 
@@ -99,6 +103,51 @@ class AutofixRepeatGuardTests(SimpleTestCase):
 
         self.assertEqual(self._run(store, fixers, state), 'wrong_module_glob')
         self.assertIn(_spec_fingerprint('google glob'), state['tried_specs'])
+
+
+class UnpackagedFileFixTests(TestCase):
+    def setUp(self):
+        user = get_user_model().objects.create_user(username='unpackaged-fix', email='unpackaged-fix@example.com')
+        project = Project.objects.create(name='unpackaged-fix', owner=user)
+        self.package = Package.objects.create(project=project, name='demo', version='1')
+
+    def test_sitearch_paths_use_named_save_files_and_keep_other_entries(self):
+        spec = '%install\n%pyproject_save_files demo\n\n%files -f %{pyproject_files}\n'
+        SpecFileRevision.objects.create(package=self.package, content=spec)
+        log = (
+            'build.log - error: Installed (but unpackaged) file(s) found:\n'
+            'build.log -   /usr/lib64/python3.12/site-packages/tests/test_demo.py\n'
+            'build.log -   /usr/lib64/python3.12/site-packages/docs/__pycache__/file.cpython-312.\n'
+            'build.log -   /usr/bin/demo\n'
+            'build.log - RPM build errors:\n'
+        )
+        self.assertTrue(_detect_and_fix_unpackaged_files(self.package.pk, log))
+        content = self.package.spec_revisions.order_by('-id').first().content
+        self.assertIn('%pyproject_save_files demo tests', content)
+        self.assertIn('%{_bindir}/demo', content)
+        self.assertNotIn('cpython-312.', content)
+
+    def test_auto_namespace_uses_correct_sitearch_macro(self):
+        spec = '%install\n%pyproject_save_files +auto\n\n%files -f %{pyproject_files}\n'
+        SpecFileRevision.objects.create(package=self.package, content=spec)
+        log = (
+            'Installed (but unpackaged) file(s) found:\n'
+            '/usr/lib64/python3.12/site-packages/namespace/module/a.py\n'
+            '/usr/lib/python3.12/site-packages/other/module/a.py\n'
+        )
+        self.assertTrue(_detect_and_fix_unpackaged_files(self.package.pk, log))
+        content = self.package.spec_revisions.order_by('-id').first().content
+        self.assertIn('%{python3_sitearch}/namespace/module/', content)
+        self.assertIn('%{python3_sitelib}/other/module/', content)
+
+    def test_incomplete_bytecode_path_alone_does_not_create_revision(self):
+        SpecFileRevision.objects.create(
+            package=self.package, content='%install\n%pyproject_save_files demo\n%files -f %{pyproject_files}\n',
+        )
+        log = ('Installed (but unpackaged) file(s) found:\n'
+               '/usr/lib64/python3.12/site-packages/docs/__pycache__/file.cpython-312.\n')
+        self.assertFalse(_detect_and_fix_unpackaged_files(self.package.pk, log))
+        self.assertEqual(self.package.spec_revisions.count(), 1)
 
 
 class SourceTopLevelModulesTests(SimpleTestCase):

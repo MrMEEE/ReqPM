@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { hasVersionConflict, matchesPackageFilters } from './packageFilters.js';
+import { hasCompatibleDistributionCandidate, hasVersionConflict, matchesPackageFilters } from './packageFilters.js';
 
 const statuses = {
   failed: ['failed'],
@@ -28,4 +28,21 @@ test('combines the version conflict filter with build status filters', () => {
   assert.equal(matchesPackageFilters(waiting, ['version_conflict'], statuses), false);
   assert.equal(matchesPackageFilters(failed, ['version_conflict', 'failed'], statuses), true);
   assert.equal(matchesPackageFilters(waiting, ['waiting_for_deps'], statuses), true);
+});
+
+test('finds fresh compatible providers for local packages only', () => {
+  const candidate = {
+    build_status: 'completed',
+    distribution_stale: false,
+    distribution_providers: [{ compatible: false }, { compatible: true }],
+  };
+  assert.equal(hasCompatibleDistributionCandidate(candidate), true);
+  assert.equal(hasCompatibleDistributionCandidate({ ...candidate, distribution_stale: true }), false);
+  assert.equal(hasCompatibleDistributionCandidate({ ...candidate, distribution_selection: { provider: {} } }), false);
+  assert.equal(hasCompatibleDistributionCandidate({ distribution_providers: [{ compatible: false, can_force_version: true }] }), false);
+  assert.equal(hasCompatibleDistributionCandidate({ distribution_providers: [{ compatible: null }] }), false);
+  assert.equal(hasCompatibleDistributionCandidate({}), false);
+  assert.equal(matchesPackageFilters(candidate, ['distribution_candidate'], statuses), true);
+  assert.equal(matchesPackageFilters({ build_status: 'failed' }, ['distribution_candidate', 'failed'], statuses), true);
+  assert.equal(matchesPackageFilters({ ...candidate, distribution_stale: true }, ['distribution_candidate'], statuses), false);
 });

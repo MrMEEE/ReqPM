@@ -202,9 +202,9 @@ class PackageViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='convert-distribution')
     def convert_distribution(self, request, pk=None):
         from backend.apps.packages.distribution_conversion import (
-            DistributionConversionError, convert_distribution,
+            DistributionConversionError, convert_distribution, notify_distribution_conversion,
         )
-        from backend.apps.packages.tasks import log_package, send_package_update, trigger_waiting_builds
+        from backend.apps.packages.tasks import trigger_waiting_builds
 
         package = self.get_object()
         serializer = DistributionConversionSerializer(data=request.data)
@@ -218,9 +218,7 @@ class PackageViewSet(viewsets.ModelViewSet):
             )
         except DistributionConversionError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
-        for package_id in changed:
-            log_package(package_id, 'info', f'Build state changed by distribution conversion of {package.name}')
-            send_package_update(package_id)
+        notify_distribution_conversion(package, changed)
         if errors:
             logger.error('Distribution conversion of %s failed: %s', package.pk, errors)
             return Response(

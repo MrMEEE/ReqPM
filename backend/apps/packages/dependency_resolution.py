@@ -8,6 +8,7 @@ from backend.apps.packages.version_invalidation import lock_project_builds
 from backend.apps.packages.tasks import _extract_extras_from_pypi_info
 from backend.apps.projects.tasks import normalize_package_name
 from backend.core.pypi_client import PyPIClient
+from backend.core.requirement_markers import project_marker_target, requirement_applies_to_project
 
 
 class DependencyRecalculationError(Exception):
@@ -23,6 +24,7 @@ def recalculate_dependencies(package, *, allow_pending=False):
     client = PyPIClient()
     version = package.version
     git_commit = package.git_commit
+    marker_target = project_marker_target(package.project)
     if package.git_requirement:
         if not git_commit or not package.git_metadata:
             raise DependencyRecalculationError('Git source metadata has not been prepared')
@@ -48,6 +50,8 @@ def recalculate_dependencies(package, *, allow_pending=False):
             requirement = Requirement(raw)
         except InvalidRequirement as exc:
             raise DependencyRecalculationError(f'Invalid dependency requirement: {raw}') from exc
+        if not requirement_applies_to_project(requirement, package.project):
+            continue
         name = normalize_package_name(requirement.name)
         if name == normalize_package_name(package.python_name or package.name):
             continue
@@ -76,11 +80,13 @@ def recalculate_dependencies(package, *, allow_pending=False):
     with lock_project_builds(package.project_id):
         current = Package.objects.select_for_update().get(pk=package.pk)
         busy_statuses = ('building', 'fixing') if allow_pending else ('building', 'fixing', 'pending')
-        if current.version != version or current.git_commit != git_commit or current.build_status in busy_statuses:
+        if (current.version != version or current.git_commit != git_commit
+                or project_marker_target(current.project) != marker_target
+                or current.build_status in busy_statuses):
             raise DependencyRecalculationConflict(
-                'The package version changed or a build is active. Try again after it finishes.'
+                'The package version or project target changed, or a build is active. Try again.'
             )
-        current.dependencies.all().delete()
+        current.dependencies.filter(dependency_type=PackageDependency.DependencyType.RUNTIME).delete()
         for name, (python_name, dep_version, raw) in resolved.items():
             dependency = Package.objects.filter(project=current.project, name__iexact=name).first()
             created = dependency is None
@@ -99,12 +105,18 @@ def recalculate_dependencies(package, *, allow_pending=False):
             elif not dependency.version:
                 dependency.version = dep_version
                 dependency.save(update_fields=['version'])
-            PackageDependency.objects.create(
+            relation, created = PackageDependency.objects.get_or_create(
                 package=current,
                 depends_on=dependency,
-                dependency_type=PackageDependency.DependencyType.RUNTIME,
-                version_constraint=raw[:255],
+                defaults={
+                    'dependency_type': PackageDependency.DependencyType.RUNTIME,
+                    'version_constraint': raw[:255],
+                },
             )
+            if not created:
+                relation.dependency_type = PackageDependency.DependencyType.BOTH
+                relation.version_constraint = raw[:255]
+                relation.save(update_fields=['dependency_type', 'version_constraint'])
         if current.build_status in ('waiting_for_deps', 'dep_build_pending'):
             current.build_status = 'not_built'
             current.save(update_fields=['build_status'])

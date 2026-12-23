@@ -2,12 +2,31 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
+from packaging.requirements import Requirement
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from backend.apps.packages.models import Package, PackageDependency, PackageExtra
 from backend.apps.packages.views import PackageViewSet
 from backend.apps.projects.models import Project
+from backend.core.requirement_markers import requirement_applies_to_project
+
+
+class RequirementMarkerTests(SimpleTestCase):
+    def test_only_excludes_markers_known_false_for_every_target(self):
+        project = SimpleNamespace(python_version='default', rhel_version='10', rhel_versions=['8', '10'])
+        def applies(marker):
+            return requirement_applies_to_project(Requirement(f'dep; {marker}'), project)
+
+        self.assertFalse(applies('python_version < "3.5"'))
+        self.assertTrue(applies('python_version < "3.9"'))
+        self.assertTrue(applies('python_version < "3.5" or sys_platform == "win32"'))
+        self.assertTrue(applies('python_full_version < "3.5.0"'))
+        project.python_version = '3.11'
+        self.assertFalse(applies('python_version >= "3.12"'))
+        project.python_version = 'default'
+        project.rhel_versions = ['future']
+        self.assertTrue(applies('python_version < "3.5"'))
 
 
 class PackageDependencyRecalculationTests(TestCase):
@@ -65,7 +84,8 @@ class PackageDependencyRecalculationTests(TestCase):
             for dep in self.package.dependencies.select_related('depends_on')
         }
         self.assertEqual(links, {
-            'distlib': ('runtime', 'distlib>=0.4'),
+            'discovery': ('build', ''),
+            'distlib': ('both', 'distlib>=0.4'),
             'new-dep': ('runtime', 'new-dep>=1'),
             'extra-dep': ('runtime', 'extra-dep>=2,<3'),
         })
@@ -81,6 +101,29 @@ class PackageDependencyRecalculationTests(TestCase):
             distribution_auto_select_pending=True,
         ).count(), 2)
 
+    @patch('backend.apps.packages.tasks.send_package_update')
+    @patch('backend.apps.packages.tasks.log_package')
+    @patch('backend.apps.packages.dependency_resolution.PyPIClient')
+    def test_excludes_old_python_only_dependency_without_using_host_version(self, client, _log, _send):
+        self.project.rhel_version = '10'
+        self.project.python_version = 'default'
+        self.project.save(update_fields=['rhel_version', 'python_version'])
+        typing = Package.objects.create(project=self.project, name='typing', version='3.10.0.0')
+        PackageDependency.objects.create(
+            package=self.package, depends_on=typing, dependency_type='runtime',
+            version_constraint='typing>=3.7.4; python_version < "3.5"',
+        )
+        self.info.runtime_dependencies = ['typing>=3.7.4; python_version < "3.5"']
+        self.info.requires_dist = self.info.runtime_dependencies
+        client.return_value.get_package_info.return_value = self.info
+
+        response = self.request()
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(self.package.dependencies.filter(depends_on=typing).exists())
+        self.assertTrue(Package.objects.filter(pk=typing.pk).exists())
+        self.assertTrue(self.package.dependencies.filter(depends_on=self.discovery).exists())
+
     @patch('backend.apps.packages.dependency_resolution.PyPIClient')
     def test_metadata_failure_does_not_change_dependencies(self, client):
         client.return_value.get_package_info.return_value = None
@@ -89,6 +132,19 @@ class PackageDependencyRecalculationTests(TestCase):
         self.assertTrue(PackageDependency.objects.filter(pk=self.old_link.pk).exists())
         self.package.refresh_from_db()
         self.assertEqual(self.package.build_status, 'waiting_for_deps')
+
+    @patch('backend.apps.packages.dependency_resolution.PyPIClient')
+    def test_target_change_during_resolution_preserves_existing_links(self, client):
+        def metadata(*_args):
+            Project.objects.filter(pk=self.project.pk).update(python_version='3.11')
+            return self.info
+
+        self.info.runtime_dependencies = []
+        self.info.requires_dist = []
+        client.return_value.get_package_info.side_effect = metadata
+        response = self.request()
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(PackageDependency.objects.filter(pk=self.old_link.pk).exists())
 
     @patch('backend.apps.packages.dependency_resolution.PyPIClient')
     def test_missing_dependency_metadata_does_not_change_links(self, client):

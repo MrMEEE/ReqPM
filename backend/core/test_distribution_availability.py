@@ -58,6 +58,8 @@ class DistributionAvailabilityTests(TestCase):
         refresh_distribution_availability_task.run(self.project.pk)
         self.package.refresh_from_db()
         self.assertIsNone(self.package.distribution_providers[0]['compatible'])
+        self.assertTrue(self.package.distribution_providers[0]['can_force_version'])
+        self.assertTrue(self.package.distribution_providers[0]['missing_direct_requirement'])
 
     @patch('backend.apps.projects.tasks.send_project_update')
     @patch('backend.apps.packages.distribution.query_distribution')

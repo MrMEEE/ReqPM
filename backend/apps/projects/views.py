@@ -44,6 +44,21 @@ class DependencyCleanupSerializer(serializers.Serializer):
     decision = serializers.ChoiceField(choices=('keep', 'remove'))
 
 
+class BulkDistributionConversionSerializer(serializers.Serializer):
+    package_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), allow_empty=False)
+    confirm = serializers.BooleanField()
+
+    def validate_confirm(self, value):
+        if not value:
+            raise serializers.ValidationError('Confirmation is required.')
+        return value
+
+    def validate_package_ids(self, value):
+        if len(set(value)) != len(value):
+            raise serializers.ValidationError('Package IDs must be unique.')
+        return value
+
+
 class ProjectViewSet(viewsets.ModelViewSet):
     """
     ViewSet for Project model
@@ -407,7 +422,12 @@ class ProjectViewSet(viewsets.ModelViewSet):
             scan_unused_dependencies_task.delay(project.pk)
             return Response({'detail': 'Unused dependency scan queued.'}, status=status.HTTP_202_ACCEPTED)
         candidates = project.packages.filter(cleanup_candidate=True).order_by('name')
-        return Response({'packages': list(candidates.values('id', 'name', 'version', 'build_status'))})
+        return Response({
+            'packages': list(candidates.values('id', 'name', 'version', 'build_status')),
+            'cleanups': list(project.dependency_cleanups.order_by('-created_at').values(
+                'id', 'package_ids', 'status', 'detail', 'removed_names',
+            )[:10]),
+        })
 
     @action(detail=True, methods=['post'], url_path='refresh-distribution-availability')
     def refresh_distribution_availability(self, request, pk=None):
@@ -416,15 +436,58 @@ class ProjectViewSet(viewsets.ModelViewSet):
         refresh_distribution_availability_task.delay(project.pk, force=True)
         return Response({'detail': 'Distribution availability refresh queued.'}, status=status.HTTP_202_ACCEPTED)
 
+    @action(detail=True, methods=['post'], url_path='use-distribution-packages')
+    def use_distribution_packages(self, request, pk=None):
+        from backend.apps.packages.distribution_conversion import (
+            DistributionConversionError, convert_distribution, notify_distribution_conversion,
+        )
+        from backend.apps.packages.models import Package
+        from backend.apps.packages.tasks import trigger_waiting_builds
+
+        project = self.get_object()
+        serializer = BulkDistributionConversionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        package_ids = serializer.validated_data['package_ids']
+        packages = {
+            package.pk: package for package in project.packages.exclude_releases().filter(pk__in=package_ids)
+        }
+        if len(packages) != len(package_ids):
+            return Response({'detail': 'Every package must belong to this project.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        converted = []
+        failed = []
+        for package_id in package_ids:
+            package = packages[package_id]
+            provider = next(
+                (item for item in package.distribution_providers if item.get('compatible') is True),
+                None,
+            )
+            if not provider:
+                failed.append({'id': package_id, 'name': package.name, 'detail': 'No verified compatible provider.'})
+                continue
+            try:
+                package, changed, errors = convert_distribution(package_id, provider=provider, user=request.user)
+            except (DistributionConversionError, Package.DoesNotExist) as exc:
+                failed.append({'id': package_id, 'name': package.name, 'detail': str(exc)})
+                continue
+            notify_distribution_conversion(package, changed)
+            if errors:
+                failed.append({'id': package_id, 'name': package.name, 'detail': '; '.join(errors)})
+                continue
+            converted.append({'id': package_id, 'name': package.name})
+
+        for item in converted:
+            trigger_waiting_builds(item['id'])
+        return Response({'converted': converted, 'failed': failed})
+
     @action(detail=True, methods=['post'], url_path='review-unused-dependencies')
     def review_unused_dependencies(self, request, pk=None):
-        from backend.apps.builds.models import BuildQueue
-        from backend.apps.packages.artifact_cleanup import (
-            reset_package_build_state, wipe_package_build_artifacts_for_rebuild,
-        )
-        from backend.apps.packages.models import Package, PackageDependency
+        from backend.apps.packages.models import Package
         from backend.apps.packages.version_invalidation import lock_project_builds
-        from backend.apps.projects.cleanup_review import unused_dependency_ids
+        from backend.apps.projects.cleanup_review import (
+            process_dependency_cleanup, unused_dependency_ids, unused_dependent_closure,
+        )
+        from backend.apps.projects.models import DependencyCleanupRequest
         from backend.apps.projects.tasks import scan_unused_dependencies_task
 
         serializer = DependencyCleanupSerializer(data=request.data)
@@ -432,8 +495,6 @@ class ProjectViewSet(viewsets.ModelViewSet):
         project = self.get_object()
         ids = set(serializer.validated_data['package_ids'])
         decision = serializer.validated_data['decision']
-        cleanup_error = None
-        cleaned = []
         with lock_project_builds(project.pk):
             project.refresh_from_db()
             if project.status in ('cloning', 'analyzing'):
@@ -441,7 +502,11 @@ class ProjectViewSet(viewsets.ModelViewSet):
             candidates = unused_dependency_ids(project)
             if not ids.issubset(candidates):
                 return Response({'detail': 'The dependency graph changed; rescan before reviewing.'}, status=409)
-            packages = list(Package.objects.select_for_update().filter(project=project, pk__in=ids))
+            if decision == 'remove':
+                try:
+                    ids = unused_dependent_closure(ids, candidates)
+                except ValueError as exc:
+                    return Response({'detail': str(exc)}, status=409)
             if decision == 'keep':
                 Package.objects.filter(pk__in=ids).update(cleanup_keep=True, cleanup_candidate=False)
                 remaining = unused_dependency_ids(project)
@@ -449,35 +514,28 @@ class ProjectViewSet(viewsets.ModelViewSet):
                     pk__in=remaining,
                 ).update(cleanup_candidate=False)
             else:
-                busy = list(Package.objects.filter(
-                    project=project,
-                    build_status__in=('building', 'fixing', 'pending', 'waiting_for_deps', 'dep_build_pending'),
-                ).values_list('name', flat=True))
-                busy.extend(BuildQueue.objects.filter(
-                    package__project=project, status__in=('queued', 'building', 'blocked'),
-                ).values_list('package__name', flat=True))
-                if busy:
-                    return Response({'detail': 'Wait for active or queued builds: ' + ', '.join(sorted(set(busy)))}, status=409)
-                if PackageDependency.objects.filter(depends_on_id__in=ids).exclude(package_id__in=ids).exists():
-                    return Response({'detail': 'Other packages still refer to these dependencies; remove them together or keep them.'}, status=409)
-                for package in packages:
-                    try:
-                        wipe_package_build_artifacts_for_rebuild(package, reason='unused-dependency-removal', strict=True)
-                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                        cleanup_error = f'{package.name}: {exc}'
-                        reset_package_build_state(package)
-                        break
-                    cleaned.append(package)
-                if cleanup_error:
-                    for package in cleaned:
-                        reset_package_build_state(package)
+                overlapping = next((
+                    item for item in project.dependency_cleanups.filter(status='pending')
+                    if ids.intersection(item.package_ids)
+                ), None)
+                if overlapping:
+                    cleanup = overlapping
+                    cleanup.package_ids = sorted(ids.union(cleanup.package_ids))
+                    cleanup.save(update_fields=['package_ids'])
                 else:
-                    Package.objects.filter(pk__in=ids).delete()
+                    cleanup = DependencyCleanupRequest.objects.create(
+                        project=project, package_ids=sorted(ids),
+                        detail='Waiting for safe package removal.',
+                    )
             transaction.on_commit(lambda: scan_unused_dependencies_task.delay(project.pk))
-        if cleanup_error:
-            logger.error('Unused dependency cleanup failed: %s', cleanup_error)
-            return Response({'detail': f'Packages were not removed: {cleanup_error}'}, status=500)
-        return Response({'detail': f'{len(ids)} package(s) {"kept" if decision == "keep" else "removed"}.'})
+        if decision == 'keep':
+            return Response({'detail': f'{len(ids)} package(s) kept.'})
+        cleanup = process_dependency_cleanup(cleanup.pk)
+        return Response({
+            'detail': cleanup.detail,
+            'cleanup_id': cleanup.pk,
+            'deferred': cleanup.status == 'pending',
+        }, status=202 if cleanup.status == 'pending' else (500 if cleanup.status == 'failed' else 200))
 
     @action(detail=True, methods=['post'], url_path='apply-dependency-cycle-fix')
     def apply_dependency_cycle_fix(self, request, pk=None):

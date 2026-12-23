@@ -72,6 +72,14 @@ linked to their consumers, and queued for spec generation/build. System packages
 and incompatible versions of existing project packages still require separate
 resolution; a completed package is not considered sufficient merely by name.
 
+Dependency resolution ignores a Python-version-marked requirement only when its
+marker is false for every known target. For the default Python, RHEL 8, 9 and 10
+use 3.6, 3.9 and 3.12 respectively; an explicitly selected Python version takes
+precedence. Markers involving other environment variables or unknown targets
+remain in the graph for review. Recalculation preserves discovered build links.
+Bare Autotools names such as `autoconf`, `automake` and `libtool` are system
+packages, not automatically inferred PyPI dependencies.
+
 The pending-work monitor also revisits `waiting_for_deps` packages with specs
 and fetched sources. Once all linked dependencies are completed or not required,
 it moves the package to `pending` and queues its build. This recovers missed
@@ -94,8 +102,19 @@ links from direct, main, extra, release, or explicitly kept packages. This is
 only a candidate list: dependencies that have not yet been discovered cannot
 be considered. Keeping a package also protects its recorded dependencies.
 Removal requires confirmation, rechecks the graph and build queues, and removes
-local build outputs and history while preserving fetched source archives.
-Separately published repositories are not changed.
+selected packages and their unused recorded dependents, including their local
+build outputs and history, while preserving fetched source archives. Protected
+or cross-project dependents prevent removal.
+Queued and waiting candidates can be removed, regardless of build state.
+Active builds, fixes, and detached build subprocesses are allowed to finish:
+the removal request is persisted and retried every 30 seconds, including after
+worker restarts. Pending removal prevents new builds of those packages.
+The review panel shows pending, completed, and failed requests. Reachability is
+checked again before deletion; a newly protected package aborts the request.
+Unrelated builds are not cancelled or blocked. All recorded dependents of a
+removed candidate must also be unused and are removed together, so no surviving
+package loses a recorded dependency. Separately published repositories are not
+changed.
 
 Project build configuration includes an EPEL switch, disabled by default.
 When enabled, both builds and provider checks use the corresponding
@@ -114,15 +133,29 @@ packages remain local until explicitly converted. Newly imported or discovered
 packages may be selected automatically only when compatibility is verified and
 neither they nor their dependents have builds or build history; otherwise review
 the result manually. Unrecorded requirements and Git sources are not assumed
-compatible.
+compatible. The project overview's **Distribution compatible** filter shows
+local packages with a fresh, compatible provider; **Distribution** shows those
+already using a distribution package.
 
-Package details allow conversion to a verified distribution provider and back.
+Package details and the package lists allow conversion to a verified distribution provider and back.
+The project overview can also convert all currently listed, freshly verified
+compatible candidates after confirmation. It does not force version mismatches,
+and reports packages that could not be converted.
 Conversion requires confirmation, removes local build artifacts and invalidates
-dependent builds while preserving source archives. An explicit force option
-permits verified version mismatches and records reversible spec overrides; it
-cannot override missing extras, unknown identity, or requirements of another
-distribution RPM. A stale selection or changed override blocks dependent builds
+dependent builds while preserving source archives. Invalidated packages are not
+automatically queued for rebuilding. Compatibility details identify recorded
+version mismatches, missing extras and unverified requirements. Refresh older
+availability results to see details. An explicit force option permits version
+mismatches, unrecorded requirements, unverified environment markers, and missing
+or unverified extras. Confirmation includes the compatibility warnings; these
+overrides may cause build or runtime failures. Version changes are recorded as
+reversible spec overrides. Force still cannot override unknown source identity
+(Git, direct URLs, malformed requirements or different package names), or change
+requirements of another distribution RPM. A stale selection or changed override blocks dependent builds
 until reviewed. Separately published repositories are not modified.
+After a refresh, an unforced selection is revalidated against current requirements
+and dependent specs, and newly unblocked builds are resumed. Forced selections
+still require review when recorded requirements change.
 
 When a discovered transitive dependency has an incompatible version, ReqPM
 selects the highest stable PyPI release satisfying all recorded project build
@@ -160,6 +193,9 @@ AI Build Fixer; both are disabled by default:
 - `insert_lines` inserts up to 40 lines before or after one existing spec line.
   The anchor must match exactly one line, inserted lines cannot add Name, Version,
   Release or Epoch, and repeated insertions at the same position are rejected.
+  Empty insertions are rejected: they cannot delete or replace the anchor.
+  A rewrite mixed with other actions is rejected as a whole; the automatic
+  reconsideration asks for a complete replacement proposal, not extra actions.
   The same setting enables `patch_source`, which inserts an exact text replacement
   into `%prep` after source extraction. It requires a relative source path and
   exactly one match, and refuses paths outside the extracted tree. The original

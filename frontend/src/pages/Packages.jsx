@@ -4,7 +4,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useState, useEffect } from 'react';
 import { packagesAPI } from '../lib/api';
 import DependencyBlockers from '../components/DependencyBlockers';
-import DistributionAvailability from '../components/DistributionAvailability';
+import DistributionAvailability, { DistributionConversionButton } from '../components/DistributionAvailability';
 
 export default function Packages() {
   const [searchTerm, setSearchTerm] = useState('');
@@ -120,6 +120,9 @@ export default function Packages() {
                   <th className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
                     Status
                   </th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                    Actions
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-700">
@@ -162,6 +165,9 @@ export default function Packages() {
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-300 cursor-help" title={pkg.status_detail}>
                       {(pkg.build_status || pkg.status || 'pending').replaceAll('_', ' ')}
                       <DependencyBlockers blockers={pkg.dependency_blockers} />
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap">
+                      <DistributionConversionButton pkg={pkg} />
                     </td>
                   </tr>
                 ))}

@@ -70,7 +70,8 @@ def _collect_dependency_blockers(package, node_cache):
                 else:
                     reason = 'Required RPM extras are missing or not enabled'
                 candidates.append({
-                    'id': dep.pk, 'name': dep.name, 'version': dep.version,
+                    'id': dep.pk, 'name': dep.name,
+                    'version': dep.distribution_selection.get('provider', {}).get('version') or dep.version,
                     'build_status': dep.build_status, 'reason': reason,
                 })
                 queue.append(dep)
@@ -87,8 +88,10 @@ def _collect_dependency_blockers(package, node_cache):
                     'package_id': current.pk, 'package_name': current.name,
                     'requirement': relation.version_constraint or dep.name,
                     'candidates': [{
-                        'id': dep.pk, 'name': dep.name, 'version': dep.version,
-                        'build_status': dep.build_status, 'reason': 'Dependency is not built',
+                        'id': dep.pk, 'name': dep.name,
+                        'version': dep.distribution_selection.get('provider', {}).get('version') or dep.version,
+                        'build_status': dep.build_status,
+                        'reason': 'Distribution provider requires review' if dep.distribution_selection else 'Dependency is not built',
                     }],
                 })
                 queue.append(dep)

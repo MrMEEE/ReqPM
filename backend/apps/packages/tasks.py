@@ -244,6 +244,10 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
             
             package = Package.objects.get(id=package_id)
             initial_version = package.version
+            from backend.apps.projects.cleanup_review import package_cleanup_pending
+            if package_cleanup_pending(package):
+                logger.info("Skipping spec generation pending package removal: %s", package_id)
+                return
 
             if package.distribution_selection:
                 logger.info("Skipping spec generation for distribution package %s", package_id)
@@ -759,6 +763,10 @@ def fetch_package_source_task(self, package_id: int, auto_build: bool = False):
         # Acquire job slot with concurrency limiting
         with task_limiter.try_acquire(f"fetch_{package_id}"):
             package = Package.objects.get(id=package_id)
+            from backend.apps.projects.cleanup_review import package_cleanup_pending
+            if package_cleanup_pending(package):
+                logger.info("Skipping source fetch pending package removal: %s", package_id)
+                return
 
             if package.distribution_selection:
                 logger.info("Skipping source fetch for distribution package %s", package_id)
@@ -919,7 +927,19 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             from backend.apps.packages.models import Package, SpecFileRevision
             from backend.apps.projects.tasks import log_project
             
-            package = Package.objects.get(id=package_id)
+            from backend.apps.packages.version_invalidation import lock_project_builds
+            from backend.apps.projects.cleanup_review import package_cleanup_pending
+            project_id = Package.objects.values_list('project_id', flat=True).get(pk=package_id)
+            with lock_project_builds(project_id):
+                package = Package.objects.get(pk=package_id)
+                if package_cleanup_pending(package):
+                    logger.info("Ignoring build pending package removal: %s", package_id)
+                    build_single_package_task.apply_async(
+                        args=[package_id],
+                        kwargs={'slot_wait': True, 'autofix_token': autofix_token},
+                        countdown=30,
+                    )
+                    return
             if package.distribution_selection:
                 logger.info("Ignoring build for distribution-provided package %s", package_id)
                 return
@@ -952,12 +972,17 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
 
             if _defer_known_dependency_blockers(package):
                 return
-
-            from backend.apps.packages.version_invalidation import lock_project_builds
             previous_version = package.version
             previous_git_commit = package.git_commit
             with lock_project_builds(project.id):
                 package.refresh_from_db()
+                if package_cleanup_pending(package):
+                    build_single_package_task.apply_async(
+                        args=[package_id],
+                        kwargs={'slot_wait': True, 'autofix_token': autofix_token},
+                        countdown=30,
+                    )
+                    return
                 if (
                     package.version != previous_version
                     or package.git_commit != previous_git_commit
@@ -1678,8 +1703,9 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                 pkg.build_status = 'pending'
                 pkg.save()
                 send_package_update(package_id)
-        except Exception:
-            pass
+        except Package.DoesNotExist:
+            logger.info("Package %s was removed while waiting for a build slot", package_id)
+            return
         if not slot_wait:
             log_package(package_id, 'info', "Waiting for available build slot...")
         logger.info(f"Build {package_id}: no slot available, retrying in 15s")
@@ -2127,6 +2153,9 @@ def _detect_and_fix_unpackaged_files(package_id: int, build_log: str):
                 # Unpackaged files are indented (may have "build.log -     /path" format)
                 raw_stripped = stripped_line.strip()
                 if raw_stripped and raw_stripped.startswith('/'):
+                    if re.search(r'/__pycache__/[^/]+\.cpython-\d+(?:\.opt-\d+)?\.$', raw_stripped):
+                        logger.warning("Ignoring incomplete bytecode path in unpackaged-file log: %s", raw_stripped)
+                        continue
                     unpackaged_files.append(raw_stripped)
                     logger.info(f"Found unpackaged file: {raw_stripped}")
                 elif raw_stripped and not raw_stripped.startswith('/'):
@@ -2184,9 +2213,9 @@ def _detect_and_fix_unpackaged_files(package_id: int, build_log: str):
         missing_save_modules = []        # new module names to inject into %pyproject_save_files
         sitelib_pth_files = []           # loose .pth files in site-packages (not modules)
         _seen_missing_modules = set()
-        unpkgd_sitelib_rels = []         # sitelib-relative paths missed by +auto (namespace pkgs)
+        unpkgd_sitelib_rels = []         # site-package-relative paths missed by +auto
 
-        _sitelib_re = re.compile(r'^/usr/lib/python[^/]+/site-packages/')
+        _sitelib_re = re.compile(r'^/usr/lib(?:64)?/python[^/]+/site-packages/')
 
         for file_path in unpackaged_files:
             if file_path.startswith('/usr/bin/'):
@@ -2200,7 +2229,8 @@ def _detect_and_fix_unpackaged_files(package_id: int, build_log: str):
                 # RECORD, so +auto misses them.  Collect for directory-level
                 # processing below instead of silently skipping.
                 rel = _sitelib_re.sub('', file_path)
-                unpkgd_sitelib_rels.append(rel)
+                macro = '%{python3_sitearch}' if file_path.startswith('/usr/lib64/') else '%{python3_sitelib}'
+                unpkgd_sitelib_rels.append((macro, rel))
                 logger.info(f"Queuing sitelib path missed by +auto: {file_path}")
 
             elif _sitelib_re.match(file_path) and uses_pyproject_save_named:
@@ -2239,15 +2269,15 @@ def _detect_and_fix_unpackaged_files(package_id: int, build_log: str):
         if unpkgd_sitelib_rels:
             from collections import defaultdict
             by_top: dict = defaultdict(set)
-            for rel in unpkgd_sitelib_rels:
+            for macro, rel in unpkgd_sitelib_rels:
                 parts = [p for p in rel.split('/') if p]
                 if not parts:
                     continue
                 top = parts[0]
                 level2 = parts[1] if len(parts) > 1 else None
-                by_top[top].add(level2)
+                by_top[(macro, top)].add(level2)
 
-            for top, level2_set in by_top.items():
+            for (macro, top), level2_set in by_top.items():
                 if top.endswith('.dist-info') or top.endswith('.pth'):
                     # dist-info and .pth files are already handled by +auto/pyproject_files
                     continue
@@ -2258,9 +2288,9 @@ def _detect_and_fix_unpackaged_files(package_id: int, build_log: str):
                 }
                 if len(real_dirs) == 1:
                     sub = real_dirs.pop()
-                    entry = f'%{{python3_sitelib}}/{top}/{sub}/'
+                    entry = f'{macro}/{top}/{sub}/'
                 else:
-                    entry = f'%{{python3_sitelib}}/{top}/'
+                    entry = f'{macro}/{top}/'
                 if entry not in files_to_add:
                     files_to_add.append(entry)
                     logger.info(f"Adding namespace dir to %%files for +auto package: {entry}")
@@ -2274,14 +2304,15 @@ def _detect_and_fix_unpackaged_files(package_id: int, build_log: str):
             new_save_line = pyproject_save_line + ' ' + ' '.join(missing_save_modules)
             new_spec_content = spec_content.replace(pyproject_save_line, new_save_line, 1)
             # Also add any loose .pth files to %files if needed
-            if sitelib_pth_files:
-                pth_entries = '\n'.join(sitelib_pth_files)
+            if files_to_add:
+                extra_entries = '\n'.join(files_to_add)
                 files_pattern_inner = r'(%files\s+-f\s+%\{pyproject_files\})'
                 if re.search(files_pattern_inner, new_spec_content):
                     new_spec_content = re.sub(
                         files_pattern_inner,
-                        f'%files -f %{{pyproject_files}}\n{pth_entries}',
+                        lambda match: f'{match.group(1)}\n{extra_entries}',
                         new_spec_content,
+                        count=1,
                     )
             package = Package.objects.get(id=package_id)
             SpecFileRevision.objects.create(
@@ -2951,6 +2982,7 @@ def _detect_and_fix_invalid_buildrequires(package_id: int, build_log: str) -> bo
                 system_like = {
                     'gcc', 'gcc-c++', 'g++', 'cargo', 'rust', 'rustc', 'rust-toolset',
                     'openssl-devel', 'python-devel', 'pyproject-rpm-macros', 'cmake', 'make',
+                    'autoconf', 'automake', 'libtool',
                 }
                 if plain_item not in system_like:
                     base = normalized[0].lower()
@@ -5879,6 +5911,7 @@ def auto_add_missing_dependencies(package_id: int):
     Args:
         package_id: ID of the package that failed with missing dependencies
     """
+    import re
     from backend.apps.packages.models import Package, PackageDependency
     from backend.core.pypi_client import PyPIClient
     from backend.apps.projects.tasks import log_project
@@ -5916,6 +5949,8 @@ def auto_add_missing_dependencies(package_id: int):
         # Normalize dependency names to Python package names
         candidate_packages = set()
         for item in missing_items:
+            if re.fullmatch(r'(?:autoconf|automake|libtool)(?:\s*[<>=!~].*)?', (item or '').strip(), re.IGNORECASE):
+                continue
             normalized_names = _normalize_dep_names(item)
             for name in normalized_names:
                 # The python3- candidates are RPM aliases for the adjacent
@@ -6387,6 +6422,10 @@ def fix_and_rebuild_task(self, package_id: int):
 
         with lock_project_builds(package.project_id):
             package.refresh_from_db()
+            from backend.apps.projects.cleanup_review import package_cleanup_pending
+            if package_cleanup_pending(package):
+                logger.info('Skipping fix pending package removal: %s', package_id)
+                return
             if package.distribution_selection or package.build_status != 'pending':
                 logger.info('Skipping cancelled or superseded fix for package %s', package_id)
                 return

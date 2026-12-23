@@ -93,6 +93,9 @@ export const projectsAPI = {
   dependencyCycles: (id) => api.get(`/projects/${id}/dependency-cycles/`),
   unusedDependencies: (id) => api.get(`/projects/${id}/unused-dependencies/`),
   refreshDistributionAvailability: (id) => api.post(`/projects/${id}/refresh-distribution-availability/`),
+  useDistributionPackages: (id, packageIds) => api.post(`/projects/${id}/use-distribution-packages/`, {
+    package_ids: packageIds, confirm: true,
+  }),
   scanUnusedDependencies: (id) => api.post(`/projects/${id}/unused-dependencies/`),
   reviewUnusedDependencies: (id, data) => api.post(`/projects/${id}/review-unused-dependencies/`, data),
   applyDependencyCycleFix: (id, data) => api.post(`/projects/${id}/apply-dependency-cycle-fix/`, data),

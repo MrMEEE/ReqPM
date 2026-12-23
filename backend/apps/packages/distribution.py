@@ -74,11 +74,17 @@ def parse_mock_repoquery(log):
     return records
 
 
-def evaluate_providers(providers, *, package_name, python_version, requirements, extras=(), git=False, uncertain=False):
+def evaluate_providers(providers, *, package_name, python_version, requirements, extras=(), git=False, missing_direct=False):
     """Assess explicit requirements conservatively against versioned RPM provides."""
     constraints = []
     wanted_extras = {canonicalize_name(extra) for extra in extras}
-    uncertain = uncertain or not requirements or git
+    unknown_reasons = []
+    force_blocked = git
+    if git:
+        unknown_reasons.append('The package uses a Git source, so its identity cannot be verified.')
+    if not requirements and not missing_direct:
+        unknown_reasons.append('No requirements are recorded for this package.')
+    direct_reason = 'The direct project requirement is not recorded; its version and extras are unknown.'
     expected_name = canonicalize_name(package_name)
     for raw in requirements:
         raw = (raw or '').strip()
@@ -87,13 +93,19 @@ def evaluate_providers(providers, *, package_name, python_version, requirements,
         try:
             requirement = Requirement(raw)
         except InvalidRequirement:
-            uncertain = True
+            unknown_reasons.append(f'Cannot interpret recorded requirement: {raw or "(empty)"}.')
+            force_blocked = True
             continue
-        if canonicalize_name(requirement.name) != expected_name or requirement.url or requirement.marker:
-            uncertain = True
+        if canonicalize_name(requirement.name) != expected_name:
+            unknown_reasons.append(f'Recorded requirement refers to a different package: {raw}.')
+            force_blocked = True
+            continue
+        if requirement.url or requirement.marker:
+            unknown_reasons.append(f'Cannot verify URL or environment marker in requirement: {raw}.')
+            force_blocked |= bool(requirement.url)
             continue
         wanted_extras.update(canonicalize_name(extra) for extra in requirement.extras)
-        constraints.append(requirement.specifier)
+        constraints.append((raw, requirement.specifier))
     python = '3' if not python_version or python_version == 'default' else python_version
     grouped = {}
     for provider in providers:
@@ -108,18 +120,29 @@ def evaluate_providers(providers, *, package_name, python_version, requirements,
         if not group['base']:
             continue
         available_extras = group['extras']
-        version_matches = all(Version(version) in constraint for constraint in constraints)
+        mismatches = [raw for raw, constraint in constraints if Version(version) not in constraint]
+        version_matches = not mismatches
         extras_match = wanted_extras.issubset(available_extras)
+        reasons = [f'Version {version} does not satisfy {raw}.' for raw in mismatches]
+        missing_extras = sorted(wanted_extras - available_extras)
+        if missing_extras:
+            reasons.append(f'Missing RPM extras: {", ".join(missing_extras)}.')
+        reasons.extend(unknown_reasons)
+        if missing_direct:
+            reasons.append(direct_reason)
         compatible = version_matches
         if not extras_match:
             compatible = False
-        elif compatible and uncertain:
+        elif compatible and (unknown_reasons or missing_direct):
             compatible = None
         results.append({
             'name': name, 'arch': arch, 'evr': evr, 'repository': repository,
             'version': version, 'python': python, 'extras': sorted(available_extras),
             'compatible': compatible,
-            'can_force_version': not uncertain and extras_match and not version_matches,
+            # Keep the existing API field for workers already handling builds.
+            'can_force_version': not force_blocked and compatible is not True,
+            'compatibility_reasons': reasons,
+            'missing_direct_requirement': missing_direct,
         })
     priority = {True: 2, None: 1, False: 0}
     results.sort(key=lambda result: (priority[result['compatible']], Version(result['version'])), reverse=True)

@@ -106,6 +106,10 @@ app.autodiscover_tasks()
 
 # Periodic task schedule
 app.conf.beat_schedule = {
+    'process-pending-dependency-cleanups': {
+        'task': 'backend.apps.projects.tasks.process_pending_dependency_cleanups_task',
+        'schedule': 30.0,
+    },
     'resume-stuck-projects': {
         'task': 'backend.apps.projects.tasks.resume_stuck_projects_task',
         'schedule': crontab(minute='*/5'),  # Every 5 minutes

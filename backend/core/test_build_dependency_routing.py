@@ -208,6 +208,16 @@ class BuildDependencyRoutingTests(TestCase):
         ).exists())
         self.pypi.return_value.get_package_info.assert_not_called()
 
+    def test_auto_add_does_not_treat_bare_autotools_as_python_packages(self):
+        self.package.analyzed_errors = [{
+            'category': 'Missing Packages',
+            'items': ['autoconf', 'automake >= 1', 'libtool'],
+        }]
+        self.package.save(update_fields=['analyzed_errors'])
+        tasks.auto_add_missing_dependencies(self.package.id)
+        self.pypi.return_value.get_package_info.assert_not_called()
+        self.assertFalse(self.package.dependencies.filter(depends_on__name__in=['autoconf', 'automake', 'libtool']).exists())
+
     def test_normalize_prefixed_rpm_name_does_not_strip_distribution_prefix_twice(self):
         candidates = tasks._normalize_dep_names('python3-python-discovery')
         self.assertIn('python-discovery', candidates)
