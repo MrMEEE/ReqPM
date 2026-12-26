@@ -429,12 +429,31 @@ class ProjectViewSet(viewsets.ModelViewSet):
             )[:10]),
         })
 
-    @action(detail=True, methods=['post'], url_path='refresh-distribution-availability')
+    @action(detail=True, methods=['get', 'post'], url_path='refresh-distribution-availability')
     def refresh_distribution_availability(self, request, pk=None):
+        from uuid import uuid4
+        from backend.reqpm.celery import app as celery_app
         from backend.apps.projects.tasks import refresh_distribution_availability_task
         project = self.get_object()
-        refresh_distribution_availability_task.delay(project.pk, force=True)
-        return Response({'detail': 'Distribution availability refresh queued.'}, status=status.HTTP_202_ACCEPTED)
+
+        def task_state(current):
+            return celery_app.AsyncResult(current.distribution_refresh_task_id).state if current.distribution_refresh_task_id else 'IDLE'
+
+        if request.method == 'GET':
+            return Response({'status': task_state(project)})
+
+        with transaction.atomic():
+            project = Project.objects.select_for_update().get(pk=project.pk)
+            current = task_state(project)
+            if current not in ('IDLE', 'SUCCESS', 'FAILURE', 'REVOKED'):
+                return Response({'detail': 'Distribution availability refresh is already in progress.', 'status': current},
+                                status=status.HTTP_409_CONFLICT)
+            task_id = str(uuid4())
+            project.distribution_refresh_task_id = task_id
+            project.save(update_fields=['distribution_refresh_task_id'])
+            refresh_distribution_availability_task.apply_async(args=[project.pk], kwargs={'force': True}, task_id=task_id)
+        return Response({'detail': 'Distribution availability refresh queued.', 'status': 'PENDING'},
+                        status=status.HTTP_202_ACCEPTED)
 
     @action(detail=True, methods=['post'], url_path='use-distribution-packages')
     def use_distribution_packages(self, request, pk=None):
@@ -832,7 +851,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
         """
         from django.conf import settings
         from backend.core.git_manager import GitManager
-        import os
+        from git.exc import GitCommandError
         
         repository_url = request.data.get('repository_url')
         branch = request.data.get('branch')
@@ -846,20 +865,14 @@ class ProjectViewSet(viewsets.ModelViewSet):
         # Initialize GitManager
         git_manager = GitManager(settings.REQPM['GIT_CACHE_DIR'])
         
-        # Clone the repository (or use cached version)
-        success, repo_path, error = git_manager.clone_or_update(
-            url=repository_url,
-            branch=branch
-        )
-        
-        if not success:
+        try:
+            requirements_files = git_manager.discover_requirements_files(repository_url, branch)
+        except GitCommandError:
+            logger.exception('Requirements discovery failed for repository')
             return Response(
-                {'detail': f'Could not clone repository: {error}'},
-                status=status.HTTP_400_BAD_REQUEST
+                {'detail': 'Could not inspect the selected repository and branch. Check the URL and branch and try again.'},
+                status=status.HTTP_502_BAD_GATEWAY
             )
-        
-        # Find requirements files
-        requirements_files = git_manager.find_requirements_files(repo_path)
         
         if not requirements_files:
             return Response({
@@ -869,7 +882,11 @@ class ProjectViewSet(viewsets.ModelViewSet):
         
         return Response({
             'requirements_files': requirements_files,
-            'default': 'requirements.txt' if 'requirements.txt' in requirements_files else requirements_files[0] if requirements_files else None
+            'default': next(
+                (path for path in ('requirements.txt', 'requirements/requirements.txt')
+                 if path in requirements_files),
+                requirements_files[0],
+            ),
         })
 
 

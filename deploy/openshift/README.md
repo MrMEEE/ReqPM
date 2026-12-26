@@ -61,3 +61,8 @@ the results must not be assumed identical to RHEL builds. Local and VM
 installations retain the existing RHEL Mock target and libvirt release tests.
 On OKD, release tests use temporary privileged UBI 10 containers instead and
 currently reject release builds targeting versions other than EL10.
+
+Requirements discovery uses an isolated shallow checkout of the selected
+branch. The API route allows 150 seconds so Git discovery can return an explicit
+error before the router times out. Distribution availability refreshes show
+queued/running progress and reject another manual refresh until the task ends.

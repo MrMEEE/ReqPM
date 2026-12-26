@@ -213,7 +213,10 @@ objects:
       tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
   - apiVersion: route.openshift.io/v1
     kind: Route
-    metadata: {name: reqpm-api}
+    metadata:
+      name: reqpm-api
+      annotations:
+        haproxy.router.openshift.io/timeout: 150s
     spec:
       host: ${HOST}
       path: /api

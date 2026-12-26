@@ -234,6 +234,7 @@ function CreateProjectModal({ onClose, onSuccess }) {
   // Fetch branches when repository URL changes (with debounce)
   useEffect(() => {
     const url = formData.git_url;
+    let active = true;
     
     // Clear previous timer
     if (debounceTimerRef.current) {
@@ -250,21 +251,24 @@ function CreateProjectModal({ onClose, onSuccess }) {
         setFetchingBranches(true);
         try {
           const response = await projectsAPI.fetchBranches(url);
+          if (!active) return;
           setBranches(response.data.branches || []);
           // Set default branch
           if (response.data.default) {
             setFormData(prev => ({ ...prev, branch: response.data.default }));
           }
         } catch (err) {
+          if (!active) return;
           setBranchesError('Could not fetch branches. You can still enter a branch name manually.');
           console.error('Error fetching branches:', err);
         } finally {
-          setFetchingBranches(false);
+          if (active) setFetchingBranches(false);
         }
       }, 500); // Wait 500ms after user stops typing
     }
 
     return () => {
+      active = false;
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
       }
@@ -273,7 +277,9 @@ function CreateProjectModal({ onClose, onSuccess }) {
   
   // Fetch requirements files when branch changes
   useEffect(() => {
-    const { git_url, branch } = formData;
+    const git_url = formData.git_url;
+    const branch = formData.branch;
+    let active = true;
     
     // Clear previous timer
     if (requirementsDebounceRef.current) {
@@ -283,6 +289,8 @@ function CreateProjectModal({ onClose, onSuccess }) {
     // Reset requirements files
     setRequirementsFiles([]);
     setRequirementsError('');
+    setFetchingRequirements(false);
+    setFormData(prev => ({ ...prev, requirements_files: [] }));
     
     // Only fetch if we have both URL and branch
     if (git_url && branch && (git_url.endsWith('.git') || git_url.match(/github\.com\/[^\/]+\/[^\/]+\/?$/))) {
@@ -290,6 +298,7 @@ function CreateProjectModal({ onClose, onSuccess }) {
         setFetchingRequirements(true);
         try {
           const response = await projectsAPI.fetchRequirementsFiles(git_url, branch);
+          if (!active) return;
           const files = response.data.requirements_files || [];
           setRequirementsFiles(files);
           
@@ -300,17 +309,21 @@ function CreateProjectModal({ onClose, onSuccess }) {
               ...prev,
               requirements_files: defaultFile ? [defaultFile] : files
             }));
+          } else {
+            setRequirementsError('No requirements files found in this branch. You can proceed anyway.');
           }
         } catch (err) {
-          setRequirementsError('Could not find requirements files. You can proceed anyway.');
+          if (!active) return;
+          setRequirementsError(err.response?.data?.detail || 'Could not inspect the repository. You can proceed anyway.');
           console.error('Error fetching requirements:', err);
         } finally {
-          setFetchingRequirements(false);
+          if (active) setFetchingRequirements(false);
         }
       }, 800);
     }
     
     return () => {
+      active = false;
       if (requirementsDebounceRef.current) {
         clearTimeout(requirementsDebounceRef.current);
       }

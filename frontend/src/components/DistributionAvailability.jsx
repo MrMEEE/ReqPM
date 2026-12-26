@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useRef, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { packagesAPI, projectsAPI } from '../lib/api';
 import { useToast } from '../contexts/ToastContext';
 import { hasCompatibleDistributionCandidate } from '../lib/packageFilters';
@@ -7,15 +7,48 @@ import ConfirmDialog from './ConfirmDialog';
 
 export function DistributionRefreshButton({ projectId }) {
   const toast = useToast();
+  const queryClient = useQueryClient();
+  const wasRunning = useRef(false);
+  const statusKey = ['distribution-refresh', String(projectId)];
+  const status = useQuery({
+    queryKey: statusKey,
+    queryFn: async () => (await projectsAPI.distributionRefreshStatus(projectId)).data,
+    refetchInterval: 3000,
+    retry: 1,
+  });
+  const running = Boolean(status.data?.status && !['IDLE', 'SUCCESS', 'FAILURE', 'REVOKED'].includes(status.data.status));
   const refresh = useMutation({
     mutationFn: () => projectsAPI.refreshDistributionAvailability(projectId),
-    onSuccess: () => toast.info('Distribution availability refresh queued.'),
-    onError: (error) => toast.error(error.response?.data?.detail || error.message),
+    onSuccess: (response) => {
+      wasRunning.current = true;
+      queryClient.setQueryData(statusKey, response.data);
+      toast.info('Distribution availability refresh queued.');
+    },
+    onError: (error) => {
+      toast.error(error.response?.data?.detail || error.message);
+      queryClient.invalidateQueries({ queryKey: statusKey });
+    },
   });
+  useEffect(() => {
+    if (running) {
+      wasRunning.current = true;
+    } else if (wasRunning.current && status.data?.status) {
+      wasRunning.current = false;
+      if (status.data.status === 'SUCCESS') toast.success('Distribution availability refresh completed.');
+      else if (status.data.status === 'FAILURE' || status.data.status === 'REVOKED') toast.error('Distribution availability refresh failed. Check project logs.');
+      queryClient.invalidateQueries({ queryKey: ['project-packages', String(projectId)] });
+      queryClient.invalidateQueries({ queryKey: ['packages'] });
+      queryClient.invalidateQueries({ queryKey: ['package'] });
+    }
+  }, [running, status.data?.status, projectId, queryClient, toast]);
   return (
-    <button type="button" disabled={refresh.isPending} onClick={() => refresh.mutate()} className="rounded bg-gray-700 px-3 py-1 text-sm text-white hover:bg-gray-600 disabled:opacity-50">
-      Refresh distribution availability
-    </button>
+    <div>
+      <button type="button" disabled={refresh.isPending || running || !status.data || status.isError} onClick={() => refresh.mutate()} className="rounded bg-gray-700 px-3 py-1 text-sm text-white hover:bg-gray-600 disabled:opacity-50">
+        {refresh.isPending || running ? 'Refreshing distribution availability…' : 'Refresh distribution availability'}
+      </button>
+      {status.isError && <p role="alert" className="mt-1 text-sm text-red-400">Unable to check refresh status; retrying.</p>}
+      {!running && ['FAILURE', 'REVOKED'].includes(status.data?.status) && <p role="status" className="mt-1 text-sm text-red-400">Refresh failed. Check project logs before retrying.</p>}
+    </div>
   );
 }
 

@@ -2,6 +2,7 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
+from rest_framework.test import APIClient
 
 from backend.apps.packages.distribution import DistributionQueryError
 from backend.apps.packages.models import Package, PackageDependency, PackageExtra
@@ -20,11 +21,39 @@ PROVIDER = {
 class DistributionAvailabilityTests(TestCase):
     def setUp(self):
         user = get_user_model().objects.create_user(username='distro-test', email='distro@example.com')
+        self.client = APIClient()
+        self.client.force_authenticate(user)
         self.project = Project.objects.create(name='distro', owner=user, status='ready', rhel_version='10')
         self.package = Package.objects.create(
             project=self.project, name='requests', version='2.32.4',
             is_direct_dependency=True, direct_requirements=['requests>=2,<3'],
         )
+
+    @patch('backend.apps.projects.tasks.refresh_distribution_availability_task.apply_async')
+    @patch('backend.reqpm.celery.app.AsyncResult')
+    def test_manual_refresh_stays_locked_until_task_finishes(self, result, dispatch):
+        url = f'/api/projects/{self.project.pk}/refresh-distribution-availability/'
+        self.assertEqual(self.client.get(url).data['status'], 'IDLE')
+        response = self.client.post(url)
+        self.assertEqual(response.status_code, 202)
+        self.project.refresh_from_db()
+        dispatch.assert_called_once_with(args=[self.project.pk], kwargs={'force': True},
+                                         task_id=self.project.distribution_refresh_task_id)
+        result.return_value.state = 'STARTED'
+        self.assertEqual(self.client.get(url).data['status'], 'STARTED')
+        self.assertEqual(self.client.post(url).status_code, 409)
+        dispatch.assert_called_once()
+        result.return_value.state = 'SUCCESS'
+        self.assertEqual(self.client.post(url).status_code, 202)
+        self.assertEqual(dispatch.call_count, 2)
+
+    @patch('backend.apps.projects.tasks.refresh_distribution_availability_task.apply_async', side_effect=RuntimeError('broker unavailable'))
+    def test_refresh_dispatch_failure_does_not_leave_project_locked(self, dispatch):
+        url = f'/api/projects/{self.project.pk}/refresh-distribution-availability/'
+        with self.assertRaises(RuntimeError):
+            self.client.post(url)
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.distribution_refresh_task_id, '')
 
     @patch('backend.apps.projects.tasks.send_project_update')
     @patch('backend.apps.packages.distribution.query_distribution')

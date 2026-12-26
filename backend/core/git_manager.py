@@ -3,6 +3,7 @@ Git operations utilities
 """
 import os
 import shutil
+import tempfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 import git
@@ -290,11 +291,12 @@ class GitManager:
         seen = set()
         for pattern in patterns:
             for file_path in repo_path.glob(pattern):
+                rel_path = file_path.relative_to(repo_path)
                 # Skip hidden directories and common exclusions
-                if any(part.startswith('.') for part in file_path.parts):
+                if any(part.startswith('.') for part in rel_path.parts):
                     continue
-                if any(part in ['node_modules', 'venv', 'env', '__pycache__', 'build', 'dist'] 
-                       for part in file_path.parts):
+                if any(part in ['node_modules', 'venv', 'env', '__pycache__', 'build', 'dist']
+                       for part in rel_path.parts):
                     continue
                 
                 # Get relative path
@@ -311,6 +313,18 @@ class GitManager:
         
         # Sort for consistent ordering
         return sorted(requirements_files)
+
+    def discover_requirements_files(self, url: str, branch: Optional[str] = None) -> List[str]:
+        """Inspect one remote branch without changing the shared project checkout."""
+        with tempfile.TemporaryDirectory(prefix='reqpm-requirements-') as directory:
+            options = {'depth': 1, 'single_branch': True, 'no_tags': True}
+            if branch:
+                options['branch'] = branch
+            git.Repo.clone_from(
+                url, Path(directory) / 'repository',
+                env={'GIT_TERMINAL_PROMPT': '0'}, kill_after_timeout=120, **options,
+            )
+            return self.find_requirements_files(str(Path(directory) / 'repository'))
     
     def cleanup_cache(self, repo_name: Optional[str] = None):
         """

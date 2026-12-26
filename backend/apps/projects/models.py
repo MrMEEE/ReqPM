@@ -94,6 +94,7 @@ class Project(models.Model):
         default=False,
         help_text=_('Enable EPEL for builds and distribution availability checks'),
     )
+    distribution_refresh_task_id = models.CharField(max_length=255, blank=True, default='')
     
     # Timestamps
     created_at = models.DateTimeField(auto_now_add=True)

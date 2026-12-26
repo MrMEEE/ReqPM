@@ -2070,7 +2070,7 @@ function EditRequirementsModal({ project, onClose, onSuccess }) {
         setError('No requirements files found in the repository');
       }
     } catch (err) {
-      setError('Failed to fetch requirements files from repository');
+      setError(err.response?.data?.detail || 'Failed to fetch requirements files from repository');
       console.error(err);
     } finally {
       setFetchingFiles(false);
