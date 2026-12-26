@@ -173,7 +173,7 @@ class ReleaseTest(models.Model):
     release = models.ForeignKey(Release, on_delete=models.CASCADE, related_name='tests')
     build = models.ForeignKey(ReleaseBuild, on_delete=models.CASCADE, related_name='tests')
     token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
-    slot = models.PositiveSmallIntegerField(default=1, editable=False)
+    slot = models.PositiveSmallIntegerField(default=1, editable=False, null=True, unique=True)
     active = models.BooleanField(default=True)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.QUEUED)
     status_message = models.TextField(blank=True)
@@ -186,8 +186,11 @@ class ReleaseTest(models.Model):
     class Meta:
         ordering = ['-created_at', '-id']
         constraints = [
-            models.UniqueConstraint(fields=['slot'], condition=models.Q(active=True),
-                                    name='one_active_release_test'),
+            models.CheckConstraint(
+                check=(models.Q(active=True, slot__isnull=False, slot=1)
+                       | models.Q(active=False, slot__isnull=True)),
+                name='release_test_active_slot',
+            ),
         ]
 
     @property

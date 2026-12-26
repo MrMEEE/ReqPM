@@ -34,7 +34,10 @@ logger = logging.getLogger(__name__)
 
 
 def mock_target(rhel_version, enable_epel=False):
-    return f"rhel{'+epel' if enable_epel else ''}-{rhel_version}-x86_64"
+    distro = os.getenv('MOCK_TARGET_DISTRO', 'rhel')
+    if distro not in ('rhel', 'centos-stream'):
+        raise ValueError(f'Unsupported MOCK_TARGET_DISTRO: {distro}')
+    return f"{distro}{'+epel' if enable_epel else ''}-{rhel_version}-x86_64"
 
 
 class MockBuilder(BaseBuilder):

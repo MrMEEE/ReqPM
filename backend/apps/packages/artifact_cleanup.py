@@ -10,6 +10,7 @@ import os
 
 from django.conf import settings
 
+from backend.apps.packages.artifact_paths import project_repository_root
 from backend.apps.packages.models import PackageBuild
 
 logger = logging.getLogger(__name__)
@@ -82,15 +83,24 @@ def wipe_package_artifacts_for_rebuild(package, reason: str = "") -> dict:
     except Exception as e:
         logger.warning("Could not clear sources_fetched_at for package %s: %s", package.id, e)
 
-    pkg_build_dir = build_root / "package_builds" / str(package.id)
-    if pkg_build_dir.exists():
+    package_build_dirs = [build_root / "package_builds" / str(package.id)]
+    retained = settings.REQPM.get("RETAINED_ARTIFACTS_DIR")
+    if retained:
+        retained_dir = Path(retained) / "package_builds" / str(package.id)
+        if retained_dir.resolve() != package_build_dirs[0].resolve():
+            package_build_dirs.append(retained_dir)
+    for pkg_build_dir in package_build_dirs:
+        if not pkg_build_dir.exists():
+            continue
         try:
+            for _, _, filenames in os.walk(pkg_build_dir):
+                artifact_basenames.update(name for name in filenames if name.endswith('.rpm'))
             shutil.rmtree(pkg_build_dir)
             deleted_dirs += 1
         except Exception as e:
             logger.warning("Could not remove package build dir %s: %s", pkg_build_dir, e)
 
-    project_repo_root = build_root / "projects" / str(package.project_id)
+    project_repo_root = project_repository_root(package.project_id)
     if project_repo_root.exists() and artifact_basenames:
         for repo_file in project_repo_root.rglob("*"):
             if not repo_file.is_file():
@@ -152,22 +162,29 @@ def wipe_package_build_artifacts_for_rebuild(package, reason: str = "", *, stric
         ]
         root = build_root.resolve()
         package_root = (root / "package_builds" / str(package.id)).resolve()
-        project_root = (root / "projects" / str(package.project_id)).resolve()
-        if not package_root.is_relative_to(root) or not project_root.is_relative_to(root):
+        project_base = Path(settings.REQPM.get("PROJECT_REPOSITORY_DIR") or root / "projects").resolve()
+        project_root = project_repository_root(package.project_id).resolve()
+        retained = settings.REQPM.get("RETAINED_ARTIFACTS_DIR")
+        retained_root = Path(retained).resolve() if retained else root
+        retained_package_root = (retained_root / "package_builds" / str(package.id)).resolve()
+        if (not package_root.is_relative_to(root) or not project_root.is_relative_to(project_base)
+                or not retained_package_root.is_relative_to(retained_root)):
             raise ValueError("Package build or project repository directory is outside the local build directory")
         for path in filter(None, paths):
             resolved = Path(path).resolve()
-            relative = resolved.relative_to(root) if resolved.is_relative_to(root) else None
             legacy_build = False
-            if (
-                relative is not None and len(relative.parts) >= 3
-                and relative.parts[0].isdigit() and relative.parts[1] == package.name
-            ):
-                from backend.apps.builds.models import BuildJob
-                legacy_build = BuildJob.objects.filter(
-                    pk=int(relative.parts[0]), project_id=package.project_id,
-                ).exists()
-            if not (resolved.is_relative_to(package_root) or resolved.is_relative_to(project_root) or legacy_build):
+            for candidate in (root, retained_root):
+                relative = resolved.relative_to(candidate) if resolved.is_relative_to(candidate) else None
+                if (relative is not None and len(relative.parts) >= 3
+                        and relative.parts[0].isdigit() and relative.parts[1] == package.name):
+                    from backend.apps.builds.models import BuildJob
+                    legacy_build = BuildJob.objects.filter(
+                        pk=int(relative.parts[0]), project_id=package.project_id,
+                    ).exists()
+                    if legacy_build:
+                        break
+            if not (resolved.is_relative_to(package_root) or resolved.is_relative_to(retained_package_root)
+                    or resolved.is_relative_to(project_root) or legacy_build):
                 raise ValueError(f"Build artifact is outside this package's local build directories: {path}")
 
     for p in direct_paths:
@@ -211,8 +228,15 @@ def wipe_package_build_artifacts_for_rebuild(package, reason: str = "", *, stric
                     raise
                 logger.warning("Could not delete build RPM %s: %s", rpm, e)
 
-    pkg_build_dir = build_root / "package_builds" / str(package.id)
-    if pkg_build_dir.exists():
+    package_build_dirs = [build_root / "package_builds" / str(package.id)]
+    retained = settings.REQPM.get("RETAINED_ARTIFACTS_DIR")
+    if retained:
+        retained_dir = Path(retained) / "package_builds" / str(package.id)
+        if retained_dir.resolve() != package_build_dirs[0].resolve():
+            package_build_dirs.append(retained_dir)
+    for pkg_build_dir in package_build_dirs:
+        if not pkg_build_dir.exists():
+            continue
         try:
             if strict:
                 for _, _, filenames in os.walk(pkg_build_dir):
@@ -224,7 +248,7 @@ def wipe_package_build_artifacts_for_rebuild(package, reason: str = "", *, stric
                 raise
             logger.warning("Could not remove package build dir %s: %s", pkg_build_dir, e)
 
-    project_repo_root = build_root / "projects" / str(package.project_id)
+    project_repo_root = project_repository_root(package.project_id)
     if project_repo_root.exists() and artifact_basenames:
         repo_files = (
             (Path(directory) / name for directory, _, filenames in os.walk(project_repo_root)

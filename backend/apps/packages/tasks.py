@@ -1637,6 +1637,10 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                                    for x in ('debuginfo', 'debugsource', 'debug-'))]
                 return (sorted(main) or sorted(paths) or [None])[0]
 
+            from backend.apps.packages.artifact_paths import retain_rpm_results
+            srpm_result.srpm_path, rpm_result.rpm_paths = retain_rpm_results(
+                srpm_result.srpm_path, rpm_result.rpm_paths,
+            )
             rpm_file = _pick_main_rpm(rpm_result.rpm_paths) if rpm_result.rpm_paths else None
             package.build_status = 'completed'
             package.build_completed_at = timezone.now()
@@ -4921,7 +4925,8 @@ def _update_project_local_repo_locked(project_id: int, rpm_paths: list, rhel_ver
     from django.conf import settings
     from backend.apps.packages.models import Package
 
-    base = Path(settings.REQPM['BUILD_DIR']) / 'projects' / str(project_id)
+    from backend.apps.packages.artifact_paths import project_repository_root
+    base = project_repository_root(project_id)
 
     def _repo_dir_for_version(ver):
         label = f'el{ver}' if ver else 'common'

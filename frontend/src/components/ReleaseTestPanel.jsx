@@ -6,7 +6,7 @@ export default function ReleaseTestPanel({ test }) {
   if (!test) return null;
   return (
     <section className="bg-gray-800 rounded-lg p-5 border border-gray-700 space-y-3">
-      <h2 className="text-lg font-semibold text-white">VM installation test</h2>
+      <h2 className="text-lg font-semibold text-white">Release installation test</h2>
       <p className="text-sm text-gray-300">
         Build {test.build} · {test.status.replaceAll('_', ' ')} · {test.status_message}
       </p>
@@ -16,7 +16,7 @@ export default function ReleaseTestPanel({ test }) {
             className="inline-flex items-center gap-2 text-indigo-300 underline">
             <ExternalLink className="h-4 w-4" /> Open test web interface
           </a>
-          <p>The VM uses a self-signed HTTPS certificate. Accept it for this temporary test only.</p>
+          <p>The test uses a self-signed HTTPS certificate. Accept it for this temporary test only.</p>
           <div className="flex flex-wrap items-center gap-2">
             <span>Username: {test.login_username}</span>
             <label>
@@ -31,12 +31,12 @@ export default function ReleaseTestPanel({ test }) {
             </button>
           </div>
           <p className="text-xs text-gray-400">
-            Test only: admin / admin. This instance is reachable on the LAN; do not expose it
-            to untrusted networks. Stop Test removes the VM and its credentials.
+            This temporary instance is reachable on the network; do not expose it
+            to untrusted networks. Stop Test removes the test and its credentials.
           </p>
         </div>
       )}
-      <pre aria-label="VM test log"
+      <pre aria-label="Release test log"
         className="bg-gray-950 rounded p-3 max-h-96 overflow-auto whitespace-pre-wrap text-xs text-gray-300">
         {test.log || 'Waiting for the test worker…'}
       </pre>

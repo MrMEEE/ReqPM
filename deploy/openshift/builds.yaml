@@ -1,0 +1,136 @@
+apiVersion: template.openshift.io/v1
+kind: Template
+metadata:
+  name: reqpm-builds
+parameters:
+  - name: SOURCE_REPOSITORY_URL
+    value: https://github.com/MrMEEE/ReqPM.git
+  - name: SOURCE_REPOSITORY_REF
+    value: main
+objects:
+  - apiVersion: image.openshift.io/v1
+    kind: ImageStream
+    metadata: {name: reqpm-runtime-builder}
+  - apiVersion: image.openshift.io/v1
+    kind: ImageStream
+    metadata: {name: reqpm-server}
+  - apiVersion: image.openshift.io/v1
+    kind: ImageStream
+    metadata: {name: reqpm-frontend}
+  - apiVersion: image.openshift.io/v1
+    kind: ImageStream
+    metadata: {name: reqpm-db-builder}
+  - apiVersion: image.openshift.io/v1
+    kind: ImageStream
+    metadata: {name: reqpm-db}
+  - apiVersion: image.openshift.io/v1
+    kind: ImageStream
+    metadata: {name: reqpm-valkey-builder}
+  - apiVersion: image.openshift.io/v1
+    kind: ImageStream
+    metadata: {name: reqpm-valkey}
+  - apiVersion: build.openshift.io/v1
+    kind: BuildConfig
+    metadata: {name: reqpm-runtime-builder}
+    spec:
+      runPolicy: Serial
+      successfulBuildsHistoryLimit: 1
+      failedBuildsHistoryLimit: 1
+      source:
+        type: Git
+        git: {uri: "${SOURCE_REPOSITORY_URL}", ref: "${SOURCE_REPOSITORY_REF}"}
+        contextDir: deploy/openshift/runtime
+      strategy: {type: Docker, dockerStrategy: {}}
+      output: {to: {kind: ImageStreamTag, name: "reqpm-runtime-builder:latest"}}
+  - apiVersion: build.openshift.io/v1
+    kind: BuildConfig
+    metadata: {name: reqpm-server}
+    spec:
+      runPolicy: Serial
+      successfulBuildsHistoryLimit: 1
+      failedBuildsHistoryLimit: 1
+      source:
+        type: Git
+        git: {uri: "${SOURCE_REPOSITORY_URL}", ref: "${SOURCE_REPOSITORY_REF}"}
+      strategy:
+        type: Source
+        sourceStrategy:
+          from: {kind: ImageStreamTag, name: "reqpm-runtime-builder:latest"}
+          env:
+            - {name: CMAKE_BUILD_PARALLEL_LEVEL, value: "2"}
+            - {name: DISABLE_COLLECTSTATIC, value: "1"}
+      output: {to: {kind: ImageStreamTag, name: "reqpm-server:latest"}}
+  - apiVersion: build.openshift.io/v1
+    kind: BuildConfig
+    metadata: {name: reqpm-frontend}
+    spec:
+      runPolicy: Serial
+      successfulBuildsHistoryLimit: 1
+      failedBuildsHistoryLimit: 1
+      source:
+        type: Git
+        git: {uri: "${SOURCE_REPOSITORY_URL}", ref: "${SOURCE_REPOSITORY_REF}"}
+        contextDir: frontend
+      strategy:
+        type: Source
+        sourceStrategy:
+          from: {kind: ImageStreamTag, namespace: openshift, name: "nodejs:22-ubi10"}
+      output: {to: {kind: ImageStreamTag, name: "reqpm-frontend:latest"}}
+  - apiVersion: build.openshift.io/v1
+    kind: BuildConfig
+    metadata: {name: reqpm-db-builder}
+    spec:
+      runPolicy: Serial
+      successfulBuildsHistoryLimit: 1
+      failedBuildsHistoryLimit: 1
+      source:
+        type: Git
+        git: {uri: "${SOURCE_REPOSITORY_URL}", ref: "${SOURCE_REPOSITORY_REF}"}
+        contextDir: deploy/openshift/database
+      strategy: {type: Docker, dockerStrategy: {}}
+      output: {to: {kind: ImageStreamTag, name: "reqpm-db-builder:latest"}}
+  - apiVersion: build.openshift.io/v1
+    kind: BuildConfig
+    metadata: {name: reqpm-db}
+    spec:
+      runPolicy: Serial
+      successfulBuildsHistoryLimit: 1
+      failedBuildsHistoryLimit: 1
+      source:
+        type: Git
+        git: {uri: "${SOURCE_REPOSITORY_URL}", ref: "${SOURCE_REPOSITORY_REF}"}
+        contextDir: deploy/openshift/database
+      strategy:
+        type: Source
+        sourceStrategy:
+          from: {kind: ImageStreamTag, name: "reqpm-db-builder:latest"}
+      output: {to: {kind: ImageStreamTag, name: "reqpm-db:latest"}}
+  - apiVersion: build.openshift.io/v1
+    kind: BuildConfig
+    metadata: {name: reqpm-valkey-builder}
+    spec:
+      runPolicy: Serial
+      successfulBuildsHistoryLimit: 1
+      failedBuildsHistoryLimit: 1
+      source:
+        type: Git
+        git: {uri: "${SOURCE_REPOSITORY_URL}", ref: "${SOURCE_REPOSITORY_REF}"}
+        contextDir: deploy/openshift/valkey
+      strategy: {type: Docker, dockerStrategy: {}}
+      output: {to: {kind: ImageStreamTag, name: "reqpm-valkey-builder:latest"}}
+  - apiVersion: build.openshift.io/v1
+    kind: BuildConfig
+    metadata: {name: reqpm-valkey}
+    spec:
+      runPolicy: Serial
+      successfulBuildsHistoryLimit: 1
+      failedBuildsHistoryLimit: 1
+      source:
+        type: Git
+        git: {uri: "${SOURCE_REPOSITORY_URL}", ref: "${SOURCE_REPOSITORY_REF}"}
+        contextDir: deploy/openshift/valkey
+      strategy:
+        type: Source
+        sourceStrategy:
+          from: {kind: ImageStreamTag, name: "reqpm-valkey-builder:latest"}
+      output: {to: {kind: ImageStreamTag, name: "reqpm-valkey:latest"}}

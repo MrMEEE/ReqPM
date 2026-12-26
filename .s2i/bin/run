@@ -1,0 +1,35 @@
+#!/bin/bash
+set -euo pipefail
+cd /opt/app-root/src
+umask 0002
+
+case "${REQPM_COMPONENT:?Set REQPM_COMPONENT}" in
+    web)
+        exec daphne -b 0.0.0.0 -p 8080 backend.reqpm.asgi:application
+        ;;
+    builds)
+        exec celery -A backend.reqpm worker -l info -Q builds \
+            --concurrency="${BUILD_WORKERS:-2}" --hostname="builds@%h"
+        ;;
+    tasks)
+        exec celery -A backend.reqpm worker -l info -Q celery \
+            --concurrency="${TASK_WORKERS:-2}" --hostname="tasks@%h"
+        ;;
+    projects)
+        exec celery -A backend.reqpm worker -l info -Q projects \
+            --concurrency=1 --hostname="projects@%h"
+        ;;
+    ai)
+        concurrency=$(python manage.py shell -c \
+            "from backend.apps.core.models import SystemSettings; print(SystemSettings.load().celery_ai_concurrency)" | tail -n 1)
+        exec celery -A backend.reqpm worker -l info -Q ai \
+            --concurrency="$concurrency" --hostname="ai@%h"
+        ;;
+    beat)
+        exec celery -A backend.reqpm beat -l info --schedule=/tmp/celerybeat-schedule
+        ;;
+    *)
+        echo "Unsupported REQPM_COMPONENT: $REQPM_COMPONENT" >&2
+        exit 1
+        ;;
+esac

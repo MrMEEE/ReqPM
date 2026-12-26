@@ -696,7 +696,8 @@ def collect_project_rpms(project_id: int, rhel_version) -> list[Path]:
                 continue
             found.setdefault(rpm.name, rpm)
 
-    project_root = Path(settings.REQPM['BUILD_DIR']) / 'projects' / str(project_id)
+    from backend.apps.packages.artifact_paths import project_repository_root
+    project_root = project_repository_root(project_id)
     local_repo = project_root / (f'el{int(rhel_version)}' if rhel_version else 'common')
     if local_repo.is_dir():
         _add_from(local_repo)
@@ -743,7 +744,8 @@ def find_unmet_python_requires(release_rpms: list[Path], all_rpms: list[Path]) -
 
 
 def release_repo_dir(release, version: str, rhel_version) -> Path:
-    return _release_root(release) / 'repo' / version / f'el{rhel_version}'
+    from backend.apps.packages.artifact_paths import release_repository_root
+    return release_repository_root(release.id) / version / f'el{rhel_version}'
 
 
 def assemble_release_repo(release, build) -> Path:
@@ -784,7 +786,8 @@ def assemble_release_repo(release, build) -> Path:
     build.unmet_requires = find_unmet_python_requires(release_rpms, release_rpms + dep_rpms)
     build.save(update_fields=['repo_path', 'repo_package_count', 'unmet_requires'])
 
-    latest_link = _release_root(release) / 'repo' / 'latest'
+    from backend.apps.packages.artifact_paths import release_repository_root
+    latest_link = release_repository_root(release.id) / 'latest'
     try:
         if latest_link.is_symlink() or latest_link.exists():
             latest_link.unlink()

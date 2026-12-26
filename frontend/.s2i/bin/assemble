@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+cp -a /tmp/src/. /opt/app-root/src/
+cd /opt/app-root/src
+npm ci
+VITE_API_URL=/api npm run build
+chmod -R g=u /opt/app-root/src

@@ -1,0 +1,27 @@
+[reqpm-centos-baseos]
+name=CentOS Stream 10 BaseOS
+baseurl=https://mirror.stream.centos.org/10-stream/BaseOS/$basearch/os/
+enabled=1
+gpgcheck=1
+gpgkey=https://www.centos.org/keys/RPM-GPG-KEY-CentOS-Official-SHA256
+
+[reqpm-centos-appstream]
+name=CentOS Stream 10 AppStream
+baseurl=https://mirror.stream.centos.org/10-stream/AppStream/$basearch/os/
+enabled=1
+gpgcheck=1
+gpgkey=https://www.centos.org/keys/RPM-GPG-KEY-CentOS-Official-SHA256
+
+[reqpm-centos-crb]
+name=CentOS Stream 10 CRB
+baseurl=https://mirror.stream.centos.org/10-stream/CRB/$basearch/os/
+enabled=1
+gpgcheck=1
+gpgkey=https://www.centos.org/keys/RPM-GPG-KEY-CentOS-Official-SHA256
+
+[reqpm-epel]
+name=EPEL 10
+baseurl=https://download.fedoraproject.org/pub/epel/10/Everything/$basearch/
+enabled=1
+gpgcheck=1
+gpgkey=https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-10

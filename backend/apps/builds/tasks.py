@@ -370,6 +370,11 @@ def build_package_task(self, build_queue_id: int):
                     logger.error(f"RPM build failed for {package.name}: {rpm_result.error_message}")
                     return
                 
+                from backend.apps.packages.artifact_paths import retain_rpm_results
+                srpm_result.srpm_path, rpm_result.rpm_paths = retain_rpm_results(
+                    srpm_result.srpm_path, rpm_result.rpm_paths,
+                )
+
                 # Create or update PackageBuild record
                 rpm_file = rpm_result.rpm_paths[0] if rpm_result.rpm_paths else None
                 from backend.apps.packages.rpm_metadata import update_rpm_metadata

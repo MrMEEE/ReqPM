@@ -282,10 +282,10 @@ def provision(test, root):
 
 
 def install_and_check(test, root):
-    from .tasks import _release_root
+    from backend.apps.packages.artifact_paths import release_repository_root
 
     repo = Path(test.build.repo_path).resolve()
-    expected = (_release_root(test.release) / 'repo').resolve()
+    expected = release_repository_root(test.release_id).resolve()
     if expected not in repo.parents or not (repo / 'repodata' / 'repomd.xml').is_file():
         raise VMTestError('The completed build repository is missing or outside the release directory.')
     set_stage(test, ReleaseTest.Status.INSTALLING, f'Installing repository from build {test.build_id}')
@@ -397,7 +397,7 @@ def cleanup(test):
         elif path.exists():
             path.unlink()
     ReleaseTest.objects.filter(pk=test.pk).update(
-        active=False, status=ReleaseTest.Status.STOPPED, status_message='Test VM removed.',
+        active=False, slot=None, status=ReleaseTest.Status.STOPPED, status_message='Test VM removed.',
         guest_ip=None, web_port=None,
     )
     append_log(test, 'Stop complete; test logs retained')
@@ -412,11 +412,23 @@ def start_release_test(test_id):
             if not test.active or test.status not in ('queued', 'stopping'):
                 return
             try:
+                backend = settings.REQPM.get('RELEASE_TEST_BACKEND', 'libvirt')
+                if backend == 'kubernetes':
+                    from . import kubernetes_tests
+                    set_stage(test, ReleaseTest.Status.PROVISIONING, 'Starting isolated test container')
+                    kubernetes_tests.provision_and_test(test, root)
+                    return
+                if backend != 'libvirt':
+                    raise VMTestError(f'Unsupported release test backend: {backend}')
                 set_stage(test, ReleaseTest.Status.PROVISIONING, 'Starting isolated CentOS Stream 10 VM')
                 provision(test, root)
                 install_and_check(test, root)
             except TestCancelled:
-                cleanup(test)
+                if settings.REQPM.get('RELEASE_TEST_BACKEND', 'libvirt') == 'kubernetes':
+                    from . import kubernetes_tests
+                    kubernetes_tests.cleanup(test)
+                else:
+                    cleanup(test)
     except Exception as exc:
         message = redact(test, str(exc))
         logger.error('Release VM test %s failed (%s): %s', test_id, type(exc).__name__, message)
@@ -434,7 +446,14 @@ def stop_release_test(test_id):
             test.refresh_from_db()
             if not test.active:
                 return
-            cleanup(test)
+            backend = settings.REQPM.get('RELEASE_TEST_BACKEND', 'libvirt')
+            if backend == 'kubernetes':
+                from . import kubernetes_tests
+                kubernetes_tests.cleanup(test)
+            elif backend == 'libvirt':
+                cleanup(test)
+            else:
+                raise VMTestError(f'Unsupported release test backend: {backend}')
     except Exception as exc:
         message = redact(test, str(exc))
         logger.error('Removing release VM test %s failed (%s): %s', test_id, type(exc).__name__, message)

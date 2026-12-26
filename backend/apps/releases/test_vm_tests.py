@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import IntegrityError, transaction
 from django.test import override_settings
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
@@ -54,7 +55,7 @@ class ReleaseVMTests(ReleaseTestBase):
         test = ReleaseTest.objects.create(release=self.release, build=self.build)
         root = vm_tests.test_root(test)
         (root / 'private').mkdir(parents=True)
-        with patch('backend.apps.releases.tasks._release_root', return_value=self.tmp / 'release'), \
+        with patch('backend.apps.packages.artifact_paths.release_repository_root', return_value=self.tmp / 'release' / 'repo'), \
                 patch.object(vm_tests, 'run', return_value='awx-rpm\n'), \
                 patch.object(vm_tests, 'guest') as guest, \
                 patch.object(vm_tests, 'copy_to_guest') as copy, \
@@ -348,6 +349,15 @@ systemctl() { printf 'systemctl %s\\n' "$*" >> "$CALLS"; }
         ReleaseTest.objects.create(release=self.release, build=self.build)
         self.assertEqual(self.client.post(f'/api/releases/{self.release.pk}/build/', {}).status_code, 409)
         self.assertEqual(self.client.delete(f'/api/releases/{self.release.pk}/').status_code, 400)
+
+    def test_database_enforces_one_active_test_and_reuses_slot(self):
+        test = ReleaseTest.objects.create(release=self.release, build=self.build)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            ReleaseTest.objects.create(release=self.release, build=self.build)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            ReleaseTest.objects.filter(pk=test.pk).update(active=False)
+        ReleaseTest.objects.filter(pk=test.pk).update(active=False, slot=None)
+        ReleaseTest.objects.create(release=self.release, build=self.build)
 
     @patch('backend.apps.releases.vm_tests.provision', side_effect=vm_tests.VMTestError('Boot failed'))
     def test_worker_failure_is_visible_and_stoppable(self, provision):

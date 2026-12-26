@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+validate_value() {
+    local name=$1 value=$2
+    if [[ ! $value =~ ^[a-zA-Z0-9_]+$ ]]; then
+        echo "$name must contain only ASCII letters, digits and underscores" >&2
+        exit 1
+    fi
+}
+validate_value DB_NAME "${DB_NAME:?Missing DB_NAME}"
+validate_value DB_USER "${DB_USER:?Missing DB_USER}"
+validate_value DB_PASSWORD "${DB_PASSWORD:?Missing DB_PASSWORD}"
+validate_value DB_ADMIN_PASSWORD "${DB_ADMIN_PASSWORD:?Missing DB_ADMIN_PASSWORD}"
+if [[ $DB_USER == root || ${#DB_USER} -gt 32 || ${#DB_NAME} -gt 63 ]]; then
+    echo "Invalid database user or name" >&2
+    exit 1
+fi
+
+nss_dir=$(mktemp -d /tmp/reqpm-nss.XXXXXX)
+cp /etc/passwd "$nss_dir/passwd"
+cp /etc/group "$nss_dir/group"
+if ! getent passwd "$(id -u)" >/dev/null; then
+    printf 'reqpm:x:%s:%s:ReqPM:/var/lib/reqpm-db:/bin/bash\n' "$(id -u)" "$(id -g)" >> "$nss_dir/passwd"
+fi
+export NSS_WRAPPER_PASSWD="$nss_dir/passwd"
+export NSS_WRAPPER_GROUP="$nss_dir/group"
+export LD_PRELOAD=/usr/lib64/libnss_wrapper.so
+data=/var/lib/reqpm-db/data
+mkdir -p "$data"
+chmod 700 "$data"
+
+if [[ ! -f $data/.reqpm-initialized ]]; then
+    if [[ -d $data/mysql ]]; then
+        echo "Incomplete database initialization; inspect the database volume" >&2
+        exit 1
+    fi
+    mariadb-install-db --no-defaults --datadir="$data" \
+        --auth-root-authentication-method=normal --skip-test-db
+    mariadbd --no-defaults --datadir="$data" --skip-networking \
+        --socket=/tmp/mysql.sock --pid-file=/tmp/mysql.pid &
+    server_pid=$!
+    trap 'kill "$server_pid"; wait "$server_pid"' EXIT
+    ready=false
+    for attempt in {1..60}; do
+        if mariadb-admin --no-defaults --socket=/tmp/mysql.sock -u root ping >/dev/null 2>&1; then
+            ready=true
+            break
+        fi
+        kill -0 "$server_pid"
+        sleep 1
+    done
+    if [[ $ready != true ]]; then
+        echo "MariaDB bootstrap timed out" >&2
+        exit 1
+    fi
+    mariadb --no-defaults --socket=/tmp/mysql.sock -u root <<SQL
+DELETE FROM mysql.global_priv WHERE User = '' OR (User = 'root' AND Host <> 'localhost');
+FLUSH PRIVILEGES;
+CREATE DATABASE \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER '$DB_USER'@'%' IDENTIFIED BY '$DB_PASSWORD';
+GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'%';
+ALTER USER 'root'@'localhost' IDENTIFIED BY '$DB_ADMIN_PASSWORD';
+SQL
+    kill "$server_pid"
+    wait "$server_pid"
+    trap - EXIT
+    touch "$data/.reqpm-initialized"
+fi
+exec mariadbd --no-defaults --datadir="$data" --bind-address=0.0.0.0 \
+    --port=3306 --socket=/tmp/mysql.sock --pid-file=/tmp/mysql.pid \
+    --skip-name-resolve

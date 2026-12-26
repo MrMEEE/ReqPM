@@ -1,0 +1,114 @@
+apiVersion: template.openshift.io/v1
+kind: Template
+metadata:
+  name: reqpm-data
+parameters:
+  - name: NAMESPACE
+    value: reqpm
+  - name: STORAGE_CLASS
+    value: nfs-backup
+  - name: DATABASE_VOLUME_SIZE
+    value: 10Gi
+  - name: VALKEY_VOLUME_SIZE
+    value: 1Gi
+  - name: RESULTS_VOLUME_SIZE
+    value: 50Gi
+objects:
+  - apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata: {name: reqpm-db}
+    spec:
+      storageClassName: ${STORAGE_CLASS}
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: "${DATABASE_VOLUME_SIZE}"}}
+  - apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata: {name: reqpm-valkey}
+    spec:
+      storageClassName: ${STORAGE_CLASS}
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: "${VALKEY_VOLUME_SIZE}"}}
+  - apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata: {name: reqpm-results}
+    spec:
+      storageClassName: ${STORAGE_CLASS}
+      accessModes: [ReadWriteMany]
+      resources: {requests: {storage: "${RESULTS_VOLUME_SIZE}"}}
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: reqpm-db
+      annotations:
+        image.openshift.io/triggers: >-
+          [{"from":{"kind":"ImageStreamTag","name":"reqpm-db:latest"},"fieldPath":"spec.template.spec.containers[?(@.name==\"db\")].image"}]
+    spec:
+      replicas: 1
+      strategy: {type: Recreate}
+      selector: {matchLabels: {app: reqpm-db}}
+      template:
+        metadata: {labels: {app: reqpm-db}}
+        spec:
+          automountServiceAccountToken: false
+          containers:
+            - name: db
+              image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-db:latest
+              envFrom:
+                - secretRef: {name: reqpm-db}
+                - secretRef: {name: reqpm-db-admin}
+              ports: [{name: database, containerPort: 3306}]
+              volumeMounts: [{name: data, mountPath: /var/lib/reqpm-db}]
+              startupProbe: {tcpSocket: {port: database}, periodSeconds: 5, failureThreshold: 120}
+              readinessProbe:
+                exec:
+                  command: [/bin/bash, -ec, 'MYSQL_PWD="$DB_PASSWORD" mariadb --no-defaults -h 127.0.0.1 -u "$DB_USER" "$DB_NAME" -e "SELECT 1" >/dev/null']
+                periodSeconds: 10
+              resources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {memory: 2Gi}
+          volumes:
+            - name: data
+              persistentVolumeClaim: {claimName: reqpm-db}
+  - apiVersion: v1
+    kind: Service
+    metadata: {name: reqpm-db}
+    spec:
+      selector: {app: reqpm-db}
+      ports: [{name: database, port: 3306, targetPort: database}]
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: reqpm-valkey
+      annotations:
+        image.openshift.io/triggers: >-
+          [{"from":{"kind":"ImageStreamTag","name":"reqpm-valkey:latest"},"fieldPath":"spec.template.spec.containers[?(@.name==\"valkey\")].image"}]
+    spec:
+      replicas: 1
+      strategy: {type: Recreate}
+      selector: {matchLabels: {app: reqpm-valkey}}
+      template:
+        metadata: {labels: {app: reqpm-valkey}}
+        spec:
+          automountServiceAccountToken: false
+          containers:
+            - name: valkey
+              image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-valkey:latest
+              envFrom: [{secretRef: {name: reqpm-valkey}}]
+              ports: [{name: valkey, containerPort: 6379}]
+              volumeMounts: [{name: data, mountPath: /var/lib/reqpm-valkey}]
+              readinessProbe:
+                exec:
+                  command: [/bin/bash, -ec, 'REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-cli ping | grep -qx PONG']
+                periodSeconds: 10
+              resources:
+                requests: {cpu: 50m, memory: 128Mi}
+                limits: {memory: 1Gi}
+          volumes:
+            - name: data
+              persistentVolumeClaim: {claimName: reqpm-valkey}
+  - apiVersion: v1
+    kind: Service
+    metadata: {name: reqpm-valkey}
+    spec:
+      selector: {app: reqpm-valkey}
+      ports: [{name: valkey, port: 6379, targetPort: valkey}]

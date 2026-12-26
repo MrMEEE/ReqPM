@@ -1,0 +1,231 @@
+apiVersion: template.openshift.io/v1
+kind: Template
+metadata:
+  name: reqpm-application
+parameters:
+  - name: NAMESPACE
+    value: reqpm
+  - name: HOST
+    required: true
+  - name: ROUTE_DOMAIN
+    value: apps.okd.outerrim.lan
+  - name: SCRATCH_SIZE
+    value: 40Gi
+objects:
+  - apiVersion: v1
+    kind: ServiceAccount
+    metadata: {name: reqpm-runtime}
+  - apiVersion: v1
+    kind: ServiceAccount
+    metadata: {name: reqpm-release-test}
+    automountServiceAccountToken: false
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: Role
+    metadata: {name: reqpm-release-tests}
+    rules:
+      - apiGroups: [""]
+        resources: [pods, pods/exec, services]
+        verbs: [get, create, delete]
+      - apiGroups: [route.openshift.io]
+        resources: [routes]
+        verbs: [get, create, delete]
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: reqpm-release-tests}
+    roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: reqpm-release-tests}
+    subjects:
+      - {kind: ServiceAccount, name: reqpm-runtime, namespace: "${NAMESPACE}"}
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: reqpm-privileged}
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: system:openshift:scc:privileged
+    subjects:
+      - {kind: ServiceAccount, name: reqpm-runtime, namespace: "${NAMESPACE}"}
+      - {kind: ServiceAccount, name: reqpm-release-test, namespace: "${NAMESPACE}"}
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata: {name: reqpm-settings}
+    data:
+      DEBUG: "False"
+      ALLOWED_HOSTS: ${HOST},localhost,127.0.0.1
+      CSRF_TRUSTED_ORIGINS: https://${HOST}
+      TRUST_PROXY_HTTPS: "true"
+      BUILD_DIR: /var/run/reqpm-work/builds
+      BUILD_ARTIFACTS_DIR: /var/run/reqpm-work/builds
+      RETAINED_ARTIFACTS_DIR: /var/lib/reqpm-results/artifacts
+      PROJECT_REPOSITORY_DIR: /var/lib/reqpm-results/projects
+      RELEASE_REPOSITORY_DIR: /var/lib/reqpm-results/releases
+      GIT_CACHE_DIR: /var/run/reqpm-work/git
+      MOCK_CACHE_DIR: /var/run/reqpm-work/mock-cache
+      GPG_KEYS_CACHE_DIR: /var/run/reqpm-work/gpg-keys
+      MOCK_TARGET_DISTRO: centos-stream
+      MOCK_TASK_QUEUE: builds
+      REPOSITORY_DIR: /var/lib/reqpm-results/repositories
+      RELEASE_TEST_VM_DIR: /var/run/reqpm-work/release-tests
+      RELEASE_TEST_BACKEND: kubernetes
+      RELEASE_TEST_NAMESPACE: ${NAMESPACE}
+      RELEASE_TEST_ROUTE_DOMAIN: ${ROUTE_DOMAIN}
+      RELEASE_TEST_RESULTS_PATH: /var/lib/reqpm-results
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: reqpm
+    spec:
+      replicas: 1
+      strategy: {type: Recreate}
+      selector: {matchLabels: {app: reqpm}}
+      template:
+        metadata: {labels: {app: reqpm}}
+        spec:
+          serviceAccountName: reqpm-runtime
+          automountServiceAccountToken: false
+          terminationGracePeriodSeconds: 60
+          initContainers:
+            - name: migrate
+              image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-server:latest
+              command: [/bin/bash, -ec]
+              args:
+                - |
+                  for attempt in {1..120}; do
+                    if python -c "import socket; socket.create_connection(('reqpm-db', 3306), timeout=2).close()"; then
+                      python manage.py migrate --noinput
+                      exit 0
+                    fi
+                    sleep 5
+                  done
+                  echo "Database did not become available" >&2
+                  exit 1
+              envFrom: &applicationEnv
+                - configMapRef: {name: reqpm-settings}
+                - secretRef: {name: reqpm-db}
+                - secretRef: {name: reqpm-valkey}
+                - secretRef: {name: reqpm-app}
+              volumeMounts: &applicationMounts
+                - {name: work, mountPath: /var/run/reqpm-work}
+                - {name: results, mountPath: /var/lib/reqpm-results}
+          containers:
+            - name: web
+              image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-server:latest
+              imagePullPolicy: Always
+              envFrom: *applicationEnv
+              env: [{name: REQPM_COMPONENT, value: web}]
+              ports: [{name: http, containerPort: 8080}]
+              volumeMounts: *applicationMounts
+              readinessProbe: {tcpSocket: {port: http}, periodSeconds: 10}
+              livenessProbe: {tcpSocket: {port: http}, initialDelaySeconds: 30, periodSeconds: 20}
+              resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 2Gi}}
+            - name: builds
+              image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-server:latest
+              imagePullPolicy: Always
+              envFrom: *applicationEnv
+              env: [{name: REQPM_COMPONENT, value: builds}]
+              securityContext: {privileged: true, runAsUser: 0}
+              volumeMounts: *applicationMounts
+              resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {memory: 12Gi}}
+            - name: tasks
+              image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-server:latest
+              imagePullPolicy: Always
+              envFrom: *applicationEnv
+              env: [{name: REQPM_COMPONENT, value: tasks}]
+              volumeMounts:
+                - {name: work, mountPath: /var/run/reqpm-work}
+                - {name: results, mountPath: /var/lib/reqpm-results}
+                - {name: kubernetes-api-access, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+              resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 2Gi}}
+            - name: projects
+              image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-server:latest
+              imagePullPolicy: Always
+              envFrom: *applicationEnv
+              env: [{name: REQPM_COMPONENT, value: projects}]
+              volumeMounts: *applicationMounts
+              resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 2Gi}}
+            - name: ai
+              image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-server:latest
+              imagePullPolicy: Always
+              envFrom: *applicationEnv
+              env: [{name: REQPM_COMPONENT, value: ai}]
+              volumeMounts: *applicationMounts
+              resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 4Gi}}
+            - name: beat
+              image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-server:latest
+              imagePullPolicy: Always
+              envFrom: *applicationEnv
+              env: [{name: REQPM_COMPONENT, value: beat}]
+              volumeMounts: *applicationMounts
+              resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 1Gi}}
+          volumes:
+            - name: work
+              emptyDir: {sizeLimit: "${SCRATCH_SIZE}"}
+            - name: results
+              persistentVolumeClaim: {claimName: reqpm-results}
+            - name: kubernetes-api-access
+              projected:
+                sources:
+                  - serviceAccountToken: {path: token, expirationSeconds: 3600}
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items: [{key: ca.crt, path: ca.crt}]
+                  - downwardAPI:
+                      items: [{path: namespace, fieldRef: {fieldPath: metadata.namespace}}]
+  - apiVersion: v1
+    kind: Service
+    metadata: {name: reqpm}
+    spec:
+      selector: {app: reqpm}
+      ports: [{name: http, port: 8080, targetPort: http}]
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: reqpm-frontend
+      annotations:
+        image.openshift.io/triggers: >-
+          [{"from":{"kind":"ImageStreamTag","name":"reqpm-frontend:latest"},"fieldPath":"spec.template.spec.containers[?(@.name==\"frontend\")].image"}]
+    spec:
+      replicas: 1
+      selector: {matchLabels: {app: reqpm-frontend}}
+      template:
+        metadata: {labels: {app: reqpm-frontend}}
+        spec:
+          automountServiceAccountToken: false
+          containers:
+            - name: frontend
+              image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-frontend:latest
+              ports: [{name: http, containerPort: 8080}]
+              readinessProbe: {httpGet: {path: /, port: http}, periodSeconds: 10}
+              livenessProbe: {httpGet: {path: /, port: http}, initialDelaySeconds: 15, periodSeconds: 20}
+              resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 512Mi}}
+  - apiVersion: v1
+    kind: Service
+    metadata: {name: reqpm-frontend}
+    spec:
+      selector: {app: reqpm-frontend}
+      ports: [{name: http, port: 8080, targetPort: http}]
+  - apiVersion: route.openshift.io/v1
+    kind: Route
+    metadata: {name: reqpm}
+    spec:
+      host: ${HOST}
+      to: {kind: Service, name: reqpm-frontend}
+      port: {targetPort: http}
+      tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
+  - apiVersion: route.openshift.io/v1
+    kind: Route
+    metadata: {name: reqpm-api}
+    spec:
+      host: ${HOST}
+      path: /api
+      to: {kind: Service, name: reqpm}
+      port: {targetPort: http}
+      tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
+  - apiVersion: route.openshift.io/v1
+    kind: Route
+    metadata: {name: reqpm-ws}
+    spec:
+      host: ${HOST}
+      path: /ws
+      to: {kind: Service, name: reqpm}
+      port: {targetPort: http}
+      tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}

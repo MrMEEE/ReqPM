@@ -19,6 +19,9 @@ SECRET_KEY = os.getenv('SECRET_KEY', 'django-insecure-change-this-in-production'
 DEBUG = os.getenv('DEBUG', 'False') == 'True'
 
 ALLOWED_HOSTS = os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
+if os.getenv('TRUST_PROXY_HTTPS', 'false').lower() in ('true', '1', 'yes'):
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+CSRF_TRUSTED_ORIGINS = list(filter(None, os.getenv('CSRF_TRUSTED_ORIGINS', '').split(',')))
 
 # Application definition
 INSTALLED_APPS = [
@@ -89,7 +92,9 @@ CHANNEL_LAYERS = {
     'default': {
         'BACKEND': 'channels_redis.core.RedisChannelLayer',
         'CONFIG': {
-            "hosts": [(os.getenv('REDIS_HOST', 'localhost'), int(os.getenv('REDIS_PORT', 6379)))],
+            "hosts": [os.getenv('VALKEY_CHANNEL_URL') or os.getenv('REDIS_CHANNEL_URL') or (
+                os.getenv('REDIS_HOST', 'localhost'), int(os.getenv('REDIS_PORT', 6379))
+            )],
         },
     },
 }
@@ -210,7 +215,7 @@ CORS_ALLOWED_ORIGINS = os.getenv(
 CACHES = {
     'default': {
         'BACKEND': 'django.core.cache.backends.redis.RedisCache',
-        'LOCATION': 'redis://localhost:6379/2',
+        'LOCATION': os.getenv('VALKEY_CACHE_URL') or os.getenv('REDIS_CACHE_URL', 'redis://localhost:6379/2'),
     }
 }
 
@@ -248,6 +253,15 @@ CELERY_TASK_ROUTES = {
     'packages.ai_fixer_reply': {'queue': 'ai'},
 }
 
+# Some deployments isolate Mock privileges to a dedicated worker.
+if mock_task_queue := os.getenv('MOCK_TASK_QUEUE'):
+    for task in (
+        'backend.apps.projects.tasks.refresh_distribution_availability_task',
+        'backend.apps.packages.tasks.prepare_discovered_dependency_task',
+        'backend.apps.builds.tasks.cleanup_mock_roots_task',
+    ):
+        CELERY_TASK_ROUTES[task] = {'queue': mock_task_queue}
+
 # Django Guardian settings
 AUTHENTICATION_BACKENDS = (
     'django.contrib.auth.backends.ModelBackend',
@@ -260,6 +274,9 @@ REQPM = {
     'MOCK_CONFIG_DIR': os.getenv('MOCK_CONFIG_DIR', '/etc/mock'),
     'BUILD_DIR': os.getenv('BUILD_DIR', str(BASE_DIR / 'build_artifacts')),
     'BUILD_ARTIFACTS_DIR': os.getenv('BUILD_ARTIFACTS_DIR', str(BASE_DIR / 'build_artifacts')),
+    'RETAINED_ARTIFACTS_DIR': os.getenv('RETAINED_ARTIFACTS_DIR', ''),
+    'PROJECT_REPOSITORY_DIR': os.getenv('PROJECT_REPOSITORY_DIR', ''),
+    'RELEASE_REPOSITORY_DIR': os.getenv('RELEASE_REPOSITORY_DIR', ''),
     'MOCK_CACHE_DIR': os.getenv('MOCK_CACHE_DIR', str(BASE_DIR / 'mock_cache')),
     'REPOSITORY_DIR': os.getenv('REPOSITORY_DIR', str(BASE_DIR / 'repositories')),
     'GIT_CACHE_DIR': os.getenv('GIT_CACHE_DIR', str(BASE_DIR / 'git_cache')),
@@ -269,6 +286,13 @@ REQPM = {
     # Concurrent non-build jobs (source fetch, spec generation); these use their
     # own slots so they are never blocked by running builds.
     'MAX_CONCURRENT_TASKS': int(os.getenv('MAX_CONCURRENT_TASKS', '2')),
+    'RELEASE_TEST_BACKEND': os.getenv('RELEASE_TEST_BACKEND', 'libvirt'),
+    'RELEASE_TEST_NAMESPACE': os.getenv('RELEASE_TEST_NAMESPACE', ''),
+    'RELEASE_TEST_ROUTE_DOMAIN': os.getenv('RELEASE_TEST_ROUTE_DOMAIN', ''),
+    'RELEASE_TEST_RESULTS_PATH': os.getenv('RELEASE_TEST_RESULTS_PATH', ''),
+    'RELEASE_TEST_CONTAINER_IMAGE': os.getenv(
+        'RELEASE_TEST_CONTAINER_IMAGE', 'registry.access.redhat.com/ubi10/ubi-init:latest',
+    ),
     'RELEASE_TEST_VM_DIR': os.getenv('RELEASE_TEST_VM_DIR', '/var/tmp/reqpm-release-tests'),
     'RELEASE_TEST_LIBVIRT_URI': os.getenv('RELEASE_TEST_LIBVIRT_URI', 'qemu:///system'),
     'RELEASE_TEST_IMAGE_URL': os.getenv(

@@ -24,6 +24,13 @@ esac
 service_group=$(id -gn "$service_user")
 python3 -c 'import logutils'
 
+if [[ ${REQPM_CONTAINER_TEST:-0} == 1 ]]; then
+    home=$(getent passwd "$service_user" | cut -d: -f6)
+    install -d -o "$service_user" -g "$service_group" "$home/.config/containers"
+    printf '[storage]\ndriver = "vfs"\n' > "$home/.config/containers/storage.conf"
+    chown "$service_user:$service_group" "$home/.config/containers/storage.conf"
+fi
+
 step "Configuring PostgreSQL"
 if [[ ! -s /var/lib/pgsql/data/PG_VERSION ]]; then
     postgresql-setup --initdb

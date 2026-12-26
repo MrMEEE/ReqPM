@@ -27,6 +27,9 @@ class ReleaseTestSerializer(serializers.ModelSerializer):
     def get_web_url(self, obj):
         if obj.status != ReleaseTest.Status.READY or not obj.web_port:
             return None
+        if settings.REQPM.get('RELEASE_TEST_BACKEND') == 'kubernetes':
+            domain = settings.REQPM['RELEASE_TEST_ROUTE_DOMAIN']
+            return f'https://{obj.resource_name}.{domain}/' if domain else None
         host = settings.REQPM['RELEASE_TEST_WEB_HOST']
         if not host:
             request = self.context.get('request')

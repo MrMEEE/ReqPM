@@ -84,11 +84,15 @@ class ReleaseViewSet(viewsets.ModelViewSet):
 
         package = instance.package
         Repository.objects.filter(project=instance.project, name=f"release-{instance.name}").delete()
+        from backend.apps.packages.artifact_paths import release_repository_root
         root = release_tasks._release_root(instance)
+        repository_root = release_repository_root(instance.id)
         instance.delete()
         if package is not None:
             package.delete()
         shutil.rmtree(root, ignore_errors=True)
+        if not repository_root.is_relative_to(root):
+            shutil.rmtree(repository_root, ignore_errors=True)
 
     def _is_busy(self, release) -> bool:
         return release.status == Release.Status.PREPARING or (
@@ -268,7 +272,8 @@ class ReleaseRepoFileView(APIView):
             if not (user.is_staff or project.owner_id == user.id
                     or project.collaborators.filter(user=user).exists()):
                 raise Http404
-        root = (release_tasks._release_root(release) / 'repo').resolve()
+        from backend.apps.packages.artifact_paths import release_repository_root
+        root = release_repository_root(release.id).resolve()
         target = (root / subpath).resolve()
         if root not in target.parents or not target.is_file():
             raise Http404

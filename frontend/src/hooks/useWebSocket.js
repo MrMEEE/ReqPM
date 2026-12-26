@@ -18,7 +18,7 @@ export function useWebSocket(buildJobId, enabled = true) {
 
     // Use ws:// for localhost, wss:// for production
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.hostname}:8000/ws/builds/${buildJobId}/`;
+    const wsUrl = `${protocol}//${window.location.host}/ws/builds/${buildJobId}/`;
 
     console.log('[WebSocket] Connecting to:', wsUrl);
 
