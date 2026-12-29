@@ -293,6 +293,9 @@ def _follow_logs(output_dir, stop):
 def main(request_path):
     from .mock import MockBuilder
 
+    # The web and worker pods delete these files as members of the group. The
+    # pod skips the image's run script, which sets this for the other pods.
+    os.umask(0o002)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     build_args = json.loads(Path(request_path).read_text())
     result_path = Path(build_args.pop('result_path'))

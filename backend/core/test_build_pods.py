@@ -1,5 +1,6 @@
 """Running Mock builds in their own Kubernetes pods."""
 import json
+import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -134,9 +135,16 @@ class BuildPodTests(SimpleTestCase):
             'output_dir': str(self.root), 'srpm_path': 'a.src.rpm',
         }))
         failed = BuildResult(success=False, error_message='nope')
+        self.addCleanup(os.umask, os.umask(0o022))
 
-        with mock.patch.object(MockBuilder, 'build_rpm', return_value=failed):
+        def build(**_kwargs):
+            (self.root / 'RPMS').mkdir()
+            return failed
+
+        with mock.patch.object(MockBuilder, 'build_rpm', side_effect=build):
             self.assertEqual(pod.main(str(request)), 1)
 
+        # Other pods can only remove build files that are group-writable.
+        self.assertTrue((self.root / 'RPMS').stat().st_mode & 0o020)
         written = json.loads((self.root / 'r.result.json').read_text())
         self.assertEqual(written['error_message'], 'nope')
