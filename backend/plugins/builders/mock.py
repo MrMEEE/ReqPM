@@ -822,9 +822,20 @@ class MockBuilder(BaseBuilder):
                     f"Skipping local repo outside project scope: {resolved_repo} (project_id={project_id})"
                 )
 
-        if repository_config:
+        # A CPU limit does not change the CPU count compilers see, so tell them
+        # how many jobs to start. Some ignore the macro and need a variable.
+        environment = {}
+        jobs = kwargs.get('jobs')
+        if jobs:
+            args += ['--define', f'_smp_ncpus_max {jobs}']
+            environment = {name: str(jobs) for name in (
+                'CARGO_BUILD_JOBS', 'CMAKE_BUILD_PARALLEL_LEVEL',
+                'GRPC_PYTHON_BUILD_EXT_COMPILER_JOBS', 'MAX_JOBS', 'NPY_NUM_BUILD_JOBS',
+            )}
+
+        if repository_config or environment:
             wrapper = Path(output_dir) / 'reqpm-mock.cfg'
-            write_mock_wrapper(wrapper, target, repository_config)
+            write_mock_wrapper(wrapper, target, repository_config, environment)
             args[args.index('-r') + 1] = str(wrapper)
 
         args += ['--rebuild', srpm_path]

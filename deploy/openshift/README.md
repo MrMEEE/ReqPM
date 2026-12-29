@@ -29,7 +29,8 @@ running build with `oc logs -f <pod>` and list them with
 The **memory limit per build** application setting becomes the pod's limit
 (`BUILD_POD_MEMORY_LIMIT`, 8Gi, when empty), and `BUILD_POD_MEMORY_REQUEST` is
 what the scheduler reserves. Each build pod reserves and is limited to 1 CPU
-by default (`BUILD_POD_CPU_LIMIT`), and may use 20Gi of node disk
+by default (`BUILD_POD_CPU_LIMIT`), starts no more compiler jobs than that
+limit (rounded up), and may use 20Gi of node disk
 (`BUILD_POD_DISK_LIMIT`). **Maximum Concurrent Builds** controls how many
 build pods run at once, up to `BUILD_WORKERS`. Restarting the builds deployment
 still interrupts active builds, and their pods are removed.

@@ -47,6 +47,10 @@ def external_repository_config(repositories):
     )
 
 
-def write_mock_wrapper(path, target, repository_config):
+def write_mock_wrapper(path, target, repository_config, environment=None):
     base = target if target.endswith('.cfg') else f'{target}.cfg'
-    path.write_text(f'include({base!r})\nconfig_opts[\'dnf.conf\'] += {repository_config!r}\n')
+    path.write_text(
+        f'include({base!r})\nconfig_opts[\'dnf.conf\'] += {repository_config!r}\n'
+        + ''.join(f"config_opts['environment'][{name!r}] = {value!r}\n"
+                  for name, value in (environment or {}).items())
+    )

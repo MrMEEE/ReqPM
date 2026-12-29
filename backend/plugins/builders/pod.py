@@ -8,6 +8,7 @@ request. The pod needs no database, Valkey or Kubernetes credentials.
 """
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -226,7 +227,11 @@ def build_rpm_in_pod(build_args, memory_limit, memory_request, package_id=None, 
         if package_id is not None:
             delete_build_pods(package_id)
         request_path.parent.mkdir(parents=True, exist_ok=True)
-        request_path.write_text(json.dumps({**build_args, 'result_path': str(result_path)}))
+        millicpu = (float(cpu_limit[:-1]) if cpu_limit.endswith('m')
+                    else float(cpu_limit) * 1000)
+        request_path.write_text(json.dumps({
+            **build_args, 'jobs': math.ceil(millicpu / 1000), 'result_path': str(result_path),
+        }))
         worker = core.read_namespaced_pod(os.environ['POD_NAME'], namespace)
         manifest = pod_manifest(name, worker, request_path, package_id, memory_limit, memory_request,
                                 cpu_limit, timeout, disk_limit)

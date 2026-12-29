@@ -64,6 +64,24 @@ class BuildPodTests(SimpleTestCase):
         self.assertEqual(container['resources']['requests']['cpu'], '1')
         self.assertEqual(container['resources']['limits']['ephemeral-storage'], '20Gi')
 
+    def test_compiler_jobs_follow_the_cpu_limit(self):
+        requests = []
+
+        def wait(_core, _namespace, name):
+            requests.append(json.loads((self.root / f'{name}.request.json').read_text()))
+
+        core = mock.MagicMock()
+        core.read_namespaced_pod.return_value = _worker()
+        with mock.patch.object(pod, '_clients', return_value=('reqpm', core)), \
+                mock.patch.object(pod, '_wait_for_pod', side_effect=wait), \
+                mock.patch.dict('os.environ', {'POD_NAME': 'reqpm-builds-abc'}):
+            pod.build_rpm_in_pod(
+                {'srpm_path': 'demo-1-1.src.rpm', 'output_dir': str(self.root / 'RPMS')},
+                memory_limit='8G', memory_request='1Gi', cpu_limit='1500m',
+            )
+
+        self.assertEqual(requests[0]['jobs'], 2)
+
     def test_pod_evicted_for_disk_use_is_reported_as_out_of_disk(self):
         finished = SimpleNamespace(status=SimpleNamespace(
             container_statuses=[], reason='Evicted',
