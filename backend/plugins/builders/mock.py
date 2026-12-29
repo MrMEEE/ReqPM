@@ -76,6 +76,7 @@ class MockBuilder(BaseBuilder):
         self.pod_memory_request = reqpm_config.get('BUILD_POD_MEMORY_REQUEST', '1Gi')
         self.pod_memory_limit = None
         self.pod_cpu_limit = reqpm_config.get('BUILD_POD_CPU_LIMIT') or '1'
+        self.pod_disk_limit = reqpm_config.get('BUILD_POD_DISK_LIMIT') or '20Gi'
         if self.executor == 'kubernetes':
             self.pod_memory_limit = self.memory_limit or reqpm_config.get('BUILD_POD_MEMORY_LIMIT', '8Gi')
             self.memory_limit = None
@@ -731,6 +732,7 @@ class MockBuilder(BaseBuilder):
                 package_id=package_id,
                 cpu_limit=self.pod_cpu_limit,
                 timeout=self.build_timeout,
+                disk_limit=self.pod_disk_limit,
             )
 
         start_time = time.time()

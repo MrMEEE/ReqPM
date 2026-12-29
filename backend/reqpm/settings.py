@@ -324,6 +324,7 @@ REQPM = {
     'BUILD_TIMEOUT_SECONDS': BUILD_TIMEOUT_SECONDS,
     'BUILD_POD_MEMORY_REQUEST': os.getenv('BUILD_POD_MEMORY_REQUEST', '1Gi'),
     'BUILD_POD_CPU_LIMIT': os.getenv('BUILD_POD_CPU_LIMIT', '1'),
+    'BUILD_POD_DISK_LIMIT': os.getenv('BUILD_POD_DISK_LIMIT', '20Gi'),
     # Used when no per-build memory limit is set in the application settings.
     'BUILD_POD_MEMORY_LIMIT': os.getenv('BUILD_POD_MEMORY_LIMIT', '8Gi'),
     

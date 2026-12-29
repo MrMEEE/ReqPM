@@ -28,14 +28,15 @@ running build with `oc logs -f <pod>` and list them with
 
 The **memory limit per build** application setting becomes the pod's limit
 (`BUILD_POD_MEMORY_LIMIT`, 8Gi, when empty), and `BUILD_POD_MEMORY_REQUEST` is
-what the scheduler reserves. Each build pod is limited to 1 CPU by default
-(`BUILD_POD_CPU_LIMIT`). **Maximum Concurrent Builds** controls how many
+what the scheduler reserves. Each build pod reserves and is limited to 1 CPU
+by default (`BUILD_POD_CPU_LIMIT`), and may use 20Gi of node disk
+(`BUILD_POD_DISK_LIMIT`). **Maximum Concurrent Builds** controls how many
 build pods run at once, up to `BUILD_WORKERS`. Restarting the builds deployment
 still interrupts active builds, and their pods are removed.
 
 A build may run for `BUILD_TIMEOUT_SECONDS` (14400, four hours). A build that
-times out or runs out of memory records that as its failure reason and is not
-sent to the automatic fixers.
+times out or runs out of memory or disk records that as its failure reason and
+is not sent to the automatic fixers.
 
 Application, MariaDB and Valkey containers use `catatonit` as PID 1 to reap
 orphaned processes and forward termination signals to their main process.

@@ -1780,10 +1780,13 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
 
 
 def _resource_failure_error(result) -> dict:
-    """Structured error for a build stopped by its time or memory limit."""
+    """Structured error for a build stopped by a resource limit."""
     if result.resource_failure == 'oom':
         category = 'Out of Memory'
         suggestion = 'Raise the per-build memory limit in Settings and rebuild.'
+    elif result.resource_failure == 'disk':
+        category = 'Out of Disk Space'
+        suggestion = 'Raise BUILD_POD_DISK_LIMIT or free disk space on the node and rebuild.'
     else:
         category = 'Build Timeout'
         suggestion = 'Raise BUILD_TIMEOUT_SECONDS or the build CPU limit and rebuild.'

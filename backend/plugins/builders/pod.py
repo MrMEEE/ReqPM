@@ -60,12 +60,8 @@ def _bytes(quantity):
     return int(quantity[:-2]) * 1024 ** ('KMGT'.index(quantity[-2]) + 1)
 
 
-def _millicpu(quantity):
-    return float(quantity[:-1]) if quantity.endswith('m') else float(quantity) * 1000
-
-
 def pod_manifest(name, worker, request_path, package_id, memory_limit, memory_request,
-                 cpu_limit='1', timeout=DEFAULT_TIMEOUT):
+                 cpu_limit='1', timeout=DEFAULT_TIMEOUT, disk_limit='20Gi'):
     """Build pod spec reusing the worker's image and persistent volumes."""
     container = worker.spec.containers[0]
     image = container.image
@@ -84,6 +80,9 @@ def pod_manifest(name, worker, request_path, package_id, memory_limit, memory_re
     request = memory_quantity(memory_request) or '1Gi'
     if _bytes(request) > _bytes(limit):
         request = limit
+    # The Mock chroot lives on the node's disk, shared with the whole cluster.
+    disk = memory_quantity(disk_limit) or '20Gi'
+    disk_request = '2Gi' if _bytes(disk) > _bytes('2Gi') else disk
 
     labels = {'app': 'reqpm-build', 'app.kubernetes.io/managed-by': 'reqpm'}
     if package_id is not None:
@@ -125,10 +124,11 @@ def pod_manifest(name, worker, request_path, package_id, memory_limit, memory_re
                 'env': [{'name': 'PYTHONUNBUFFERED', 'value': '1'}],
                 'securityContext': {'privileged': True, 'runAsUser': 0},
                 'resources': {
-                    # Never request more CPU than the limit allows.
-                    'requests': {'cpu': '500m' if _millicpu(cpu_limit) > 500 else cpu_limit,
-                                 'memory': request},
-                    'limits': {'cpu': cpu_limit, 'memory': limit},
+                    # A compiler uses all the CPU it gets, so reserve all of it
+                    # to avoid crowding out the node's other workloads.
+                    'requests': {'cpu': cpu_limit, 'memory': request,
+                                 'ephemeral-storage': disk_request},
+                    'limits': {'cpu': cpu_limit, 'memory': limit, 'ephemeral-storage': disk},
                 },
                 'volumeMounts': [
                     {'name': mount.name, 'mountPath': mount.mount_path} for mount in mounts
@@ -189,6 +189,8 @@ def _failure_reason(pod, memory_limit, timeout):
         return timeout_reason(timeout), 'timeout'
     if pod.status.reason == 'Evicted' and 'memory' in (pod.status.message or ''):
         return f'Build pod ran out of memory on its node: {pod.status.message}', 'oom'
+    if pod.status.reason == 'Evicted' and 'ephemeral' in (pod.status.message or ''):
+        return f'Build pod ran out of disk space: {pod.status.message}', 'disk'
     reason = pod.status.reason or pod.status.message or 'no result written'
     return f'Build pod failed: {reason}', ''
 
@@ -211,7 +213,7 @@ def delete_build_pods(package_id):
 
 
 def build_rpm_in_pod(build_args, memory_limit, memory_request, package_id=None, cpu_limit='1',
-                     timeout=DEFAULT_TIMEOUT):
+                     timeout=DEFAULT_TIMEOUT, disk_limit='20Gi'):
     """Run one ``MockBuilder.build_rpm`` call in a dedicated pod."""
     start = time.time()
     name = pod_name(build_args['srpm_path'])
@@ -227,7 +229,7 @@ def build_rpm_in_pod(build_args, memory_limit, memory_request, package_id=None, 
         request_path.write_text(json.dumps({**build_args, 'result_path': str(result_path)}))
         worker = core.read_namespaced_pod(os.environ['POD_NAME'], namespace)
         manifest = pod_manifest(name, worker, request_path, package_id, memory_limit, memory_request,
-                                cpu_limit, timeout)
+                                cpu_limit, timeout, disk_limit)
         core.create_namespaced_pod(namespace, manifest)
         logger.info('Started build pod %s', name)
 

@@ -61,6 +61,18 @@ class BuildPodTests(SimpleTestCase):
         small = pod.pod_manifest('p', _worker(), '/work/r.json', 7, '2G', '1Gi', '250m')
         resources = small['spec']['containers'][0]['resources']
         self.assertEqual(resources['requests']['cpu'], '250m')
+        self.assertEqual(container['resources']['requests']['cpu'], '1')
+        self.assertEqual(container['resources']['limits']['ephemeral-storage'], '20Gi')
+
+    def test_pod_evicted_for_disk_use_is_reported_as_out_of_disk(self):
+        finished = SimpleNamespace(status=SimpleNamespace(
+            container_statuses=[], reason='Evicted',
+            message='Pod ephemeral local storage usage exceeds the total limit of containers 20Gi.',
+        ))
+
+        outcome = self._run(finished)
+
+        self.assertEqual(outcome.resource_failure, 'disk')
 
     def _run(self, finished_pod, result=None):
         core = mock.MagicMock()
