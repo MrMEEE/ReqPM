@@ -58,7 +58,8 @@ class JobConcurrencyLimiter:
         self.orphan_suspect_key = f'{semaphore_key}:orphan_suspects'
         self.use_db_setting = use_db_setting
         self.slot_label = slot_label
-        self.lock_timeout = 7200  # 2 hours max per job
+        # A slot must outlive the longest build task holding it.
+        self.lock_timeout = max(7200, settings.BUILD_TASK_TIME_LIMIT + 600)
         self._acquire_script = self.redis_client.register_script(_ACQUIRE_LUA)
 
     @property

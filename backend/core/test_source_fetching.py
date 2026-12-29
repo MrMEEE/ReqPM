@@ -105,6 +105,24 @@ class SourceFetchingTests(SimpleTestCase):
         self.assertEqual(self.archive.read_bytes(), b'old incomplete data')
         self.assertEqual(list((self.directory / '.reqpm-downloads').glob('*.part')), [])
 
+    def test_shared_workspace_download_is_group_readable_and_writable(self):
+        self.builder.shared_workspace = True
+
+        class Response:
+            def raise_for_status(self):
+                pass
+
+            def close(self):
+                pass
+
+            def iter_content(self, chunk_size):
+                yield _source_tar()
+
+        with patch('requests.get', return_value=Response()):
+            result = self.fetch()
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(self.archive.stat().st_mode & 0o777, 0o660)
+
     def test_invalid_download_is_not_published_and_existing_invalid_archive_is_redownloaded(self):
         class Response:
             def __init__(self, content):

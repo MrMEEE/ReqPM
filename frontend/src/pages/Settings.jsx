@@ -445,9 +445,9 @@ export default function Settings() {
               className="w-full px-4 py-2 bg-gray-700 border border-gray-600 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:border-blue-500 disabled:opacity-50 disabled:cursor-not-allowed font-mono"
             />
             <p className="text-sm text-gray-400 mt-2">
-              Maximum physical RAM + swap each build job may use, enforced via cgroup (systemd-run).
+              Maximum memory each build job may use (on OpenShift, the limit of each build pod).
               Accepts standard memory units: <code className="text-gray-300">8G</code>, <code className="text-gray-300">4096M</code>, <code className="text-gray-300">512K</code>.
-              Leave empty for no limit.
+              Leave empty for the deployment default (8 GiB per build pod; no limit on local installs).
             </p>
           </div>
 
@@ -621,7 +621,7 @@ export default function Settings() {
           {/* Builtin backend: runtime status + model catalog */}
           {settings.ai_fixer_backend === 'builtin' && (
             <div className="space-y-4">
-              {aiStatus && !aiStatus.builtin_runtime_available && (
+              {aiStatus?.builtin_runtime_available === false && (
                 <div className="bg-yellow-900/50 border border-yellow-500 rounded-lg p-4">
                   <div className="flex items-center space-x-2 mb-1">
                     <AlertCircle className="text-yellow-500" size={18} />
@@ -634,6 +634,11 @@ export default function Settings() {
                     pip install llama-cpp-python && ./reqpm.sh restart
                   </code>
                 </div>
+              )}
+              {aiStatus?.builtin_runtime_available === null && (
+                <p className="text-sm text-gray-400">
+                  Built-in runtime status is unavailable while the AI worker is stopped or starting.
+                </p>
               )}
 
               <label className="block text-sm font-medium text-gray-300">

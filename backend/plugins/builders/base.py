@@ -20,6 +20,8 @@ class BuildResult:
     state_log_output: str = ""
     error_message: str = ""
     build_duration: int = 0  # seconds
+    # 'timeout' or 'oom' when the build was stopped by a resource limit.
+    resource_failure: str = ""
     
     def __post_init__(self):
         if self.rpm_paths is None:

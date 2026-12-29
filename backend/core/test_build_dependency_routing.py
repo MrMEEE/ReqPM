@@ -97,6 +97,23 @@ class BuildDependencyRoutingTests(TestCase):
         self.assertEqual(self.package.build_status, 'not_built')
         self.builder.build_srpm.assert_not_called()
 
+    def test_duplicate_does_not_restart_completed_build(self):
+        self.package.build_status = 'completed'
+        self.package.save(update_fields=['build_status'])
+        tasks.build_single_package_task.run(self.package.id)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'completed')
+        self.builder.build_srpm.assert_not_called()
+
+    def test_build_timeout_is_reported_instead_of_waiting_for_slot(self):
+        self.builder.build_srpm.side_effect = TimeoutError('builder timed out')
+
+        with patch.object(tasks.build_single_package_task, 'apply_async') as requeue:
+            self.run_build()
+        self.assertEqual(self.package.build_status, 'failed')
+        self.assertIn('builder timed out', self.package.build_error_message)
+        requeue.assert_not_called()
+
     def test_build_does_not_start_if_invalidated_before_claim(self):
         self.package.build_status = 'pending'
         self.package.save(update_fields=['build_status'])
@@ -484,13 +501,17 @@ class BuildDependencyRoutingTests(TestCase):
         self.assertEqual(len(blockers), 1)
         self.assertEqual(blockers[0]['candidates'], [])
 
-    def run_monitor(self, scheduled=None, active=None):
+    def run_monitor(self, scheduled=None, active=None, builds_queued=0, queue_error=None):
         from backend.apps.builds.tasks import monitor_pending_work
 
-        with patch('celery.current_app.control.inspect') as inspect:
+        with patch('celery.current_app.control.inspect') as inspect, \
+                patch('celery.current_app.connection_for_read') as connection:
             inspect.return_value.active.return_value = active or {}
             inspect.return_value.reserved.return_value = {}
             inspect.return_value.scheduled.return_value = scheduled or {}
+            declare = connection.return_value.__enter__.return_value.default_channel.queue_declare
+            declare.return_value.message_count = builds_queued
+            declare.side_effect = queue_error
             monitor_pending_work()
 
     def test_monitor_recovers_pending_metadata_status_with_existing_spec(self):
@@ -501,6 +522,27 @@ class BuildDependencyRoutingTests(TestCase):
             updated_at=timezone.now() - timezone.timedelta(minutes=5),
         )
         self.run_monitor()
+        self.queue.assert_called_once_with(self.package.id)
+
+    def test_monitor_does_not_duplicate_work_waiting_in_broker(self):
+        self.package.status = 'pending'
+        self.package.build_status = 'pending'
+        self.package.save()
+        Package.objects.filter(pk=self.package.pk).update(
+            updated_at=timezone.now() - timezone.timedelta(minutes=5),
+        )
+        self.run_monitor(builds_queued=1)
+        self.queue.assert_not_called()
+
+    def test_monitor_recovers_pending_build_when_redis_queue_is_empty(self):
+        from kombu.exceptions import ChannelError
+
+        self.package.build_status = 'pending'
+        self.package.save()
+        Package.objects.filter(pk=self.package.pk).update(
+            updated_at=timezone.now() - timezone.timedelta(minutes=5),
+        )
+        self.run_monitor(queue_error=ChannelError('NOT_FOUND', (50, 10), 'Channel.queue_declare', '404'))
         self.queue.assert_called_once_with(self.package.id)
 
     def test_slot_retry_preserves_dependency_blocked_state(self):
@@ -685,6 +727,21 @@ class BuildDependencyRoutingTests(TestCase):
         self.pypi.return_value.get_package_info.assert_called_once_with('cython')
         self.fixer_round.assert_not_called()
         self.ai_fixer.assert_not_called()
+        self.queue.assert_not_called()
+
+    def test_resource_failure_is_recorded_without_fixers_or_dependency_analysis(self):
+        reason = 'Build pod ran out of memory (limit 8Gi)'
+        self.builder.build_rpm.return_value = BuildResult(
+            success=False, log_output=self.missing_log, error_message=reason, resource_failure='oom',
+        )
+
+        self.run_build()
+
+        self.assertEqual(self.package.build_status, 'failed')
+        self.assertEqual(self.package.build_error_message, reason)
+        self.assertEqual([e['category'] for e in self.package.analyzed_errors], ['Out of Memory'])
+        self.fixer_round.assert_not_called()
+        self.ai_queue.assert_not_called()
         self.queue.assert_not_called()
 
     def test_packaging_failure_still_runs_spec_fixers(self):
@@ -906,6 +963,8 @@ class BuildDependencyRoutingTests(TestCase):
 
     def test_wrong_built_version_does_not_start_another_build(self):
         self.known_version_blocker()
+        self.package.build_status = 'pending'
+        self.package.save(update_fields=['build_status'])
 
         self.run_build()
 

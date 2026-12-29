@@ -85,7 +85,7 @@ MODEL_CATALOG = {
 
 
 def models_dir() -> Path:
-    d = Path(settings.BASE_DIR) / 'data' / 'models'
+    d = Path(settings.REQPM.get('AI_MODELS_DIR') or (Path(settings.BASE_DIR) / 'data' / 'models'))
     d.mkdir(parents=True, exist_ok=True)
     return d
 

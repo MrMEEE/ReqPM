@@ -5,6 +5,8 @@ import { useState, useEffect } from 'react';
 import { packagesAPI } from '../lib/api';
 import DependencyBlockers from '../components/DependencyBlockers';
 import DistributionAvailability, { DistributionConversionButton } from '../components/DistributionAvailability';
+import { packageListQueryOptions } from '../lib/packageListCache';
+import { usePackageListUpdates } from '../hooks/usePackageListUpdates';
 
 export default function Packages() {
   const [searchTerm, setSearchTerm] = useState('');
@@ -23,6 +25,7 @@ export default function Packages() {
   }, [searchTerm]);
 
   const { data, isLoading, error } = useQuery({
+    ...packageListQueryOptions,
     queryKey: ['packages', page, debouncedSearch],
     queryFn: async () => {
       const params = {
@@ -38,6 +41,7 @@ export default function Packages() {
   });
 
   const packages = data?.results || [];
+  usePackageListUpdates(packages.map(pkg => pkg.project).filter(Boolean));
   const totalCount = data?.count || 0;
   const totalPages = Math.ceil(totalCount / pageSize);
 
@@ -76,11 +80,16 @@ export default function Packages() {
       </div>
 
       {/* Content */}
+      {error && data && (
+        <div role="alert" className="bg-red-900/50 border border-red-700 rounded-lg p-4 text-red-200">
+          Could not refresh packages: {error.message}. Showing cached results.
+        </div>
+      )}
       {isLoading ? (
         <div className="flex items-center justify-center h-64">
           <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600"></div>
         </div>
-      ) : error ? (
+      ) : error && !data ? (
         <div className="bg-red-900/50 border border-red-700 rounded-lg p-4">
           <div className="flex items-center gap-2">
             <AlertCircle className="h-5 w-5 text-red-400" />

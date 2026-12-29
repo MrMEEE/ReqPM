@@ -46,6 +46,8 @@ class MockBuilder(BaseBuilder):
     
     Uses the Mock build system to create RPMs in clean chroot environments
     """
+    executor = 'local'
+    build_timeout = 14400
     
     def __init__(self, config: Dict):
         super().__init__(config)
@@ -55,6 +57,7 @@ class MockBuilder(BaseBuilder):
         self.cache_dir = reqpm_config.get('MOCK_CACHE_DIR', '/var/cache/mock')
         self.gpg_keys_cache_dir = reqpm_config.get('GPG_KEYS_CACHE_DIR', '/var/cache/reqpm/distribution-gpg-keys')
         self.auto_update_gpg_keys = reqpm_config.get('AUTO_UPDATE_GPG_KEYS', True)
+        self.shared_workspace = reqpm_config.get('SHARED_WORKSPACE', False)
         self._gpg_keys_checked = False  # Track if we've checked keys in this session
         # Per-build memory cap (physical RAM + swap) enforced via systemd-run cgroup.
         # DB setting (SystemSettings.mock_memory_limit) takes priority; falls back to
@@ -66,6 +69,16 @@ class MockBuilder(BaseBuilder):
         except Exception:
             db_limit = None
         self.memory_limit = db_limit or env_limit or None
+        # 'kubernetes' runs each RPM build in its own pod, where the limit is
+        # the pod's memory limit rather than a systemd-run scope.
+        self.executor = reqpm_config.get('BUILD_EXECUTOR', 'local')
+        self.build_timeout = reqpm_config.get('BUILD_TIMEOUT_SECONDS') or 14400
+        self.pod_memory_request = reqpm_config.get('BUILD_POD_MEMORY_REQUEST', '1Gi')
+        self.pod_memory_limit = None
+        self.pod_cpu_limit = reqpm_config.get('BUILD_POD_CPU_LIMIT') or '1'
+        if self.executor == 'kubernetes':
+            self.pod_memory_limit = self.memory_limit or reqpm_config.get('BUILD_POD_MEMORY_LIMIT', '8Gi')
+            self.memory_limit = None
     
     @property
     def name(self) -> str:
@@ -498,6 +511,8 @@ class MockBuilder(BaseBuilder):
                             if is_source_archive(filename) and not valid_source_archive(temp_path, filename):
                                 raise ValueError(f"Downloaded source archive is invalid or incomplete: {filename}")
                             file_size = temp_path.stat().st_size
+                            if getattr(self, 'shared_workspace', False):
+                                temp_path.chmod(0o660)
                             os.replace(temp_path, output_path)
                             log_lines.append(f"Downloaded: {filename} ({file_size} bytes)")
                             downloaded += 1
@@ -705,6 +720,19 @@ class MockBuilder(BaseBuilder):
         The uniqueext only affects the build chroot, not the bootstrap chroot.
         Uses --no-clean to reuse the bootstrap chroot (which is shared).
         """
+        package_id = kwargs.pop('package_id', None)
+        if self.executor == 'kubernetes':
+            from .pod import build_rpm_in_pod
+            return build_rpm_in_pod(
+                {'srpm_path': srpm_path, 'target': target, 'arch': arch,
+                 'output_dir': output_dir, **kwargs},
+                memory_limit=self.pod_memory_limit,
+                memory_request=self.pod_memory_request,
+                package_id=package_id,
+                cpu_limit=self.pod_cpu_limit,
+                timeout=self.build_timeout,
+            )
+
         start_time = time.time()
         
         # Ensure GPG keys are up to date before building
@@ -862,7 +890,7 @@ class MockBuilder(BaseBuilder):
 
         run_started_at = time.time()
         returncode, stdout, stderr = self._run_mock_command(
-            args, timeout=7200, memory_limit=self.memory_limit
+            args, timeout=self.build_timeout, memory_limit=self.memory_limit
         )
         log_output, root_log_output, state_log_output = _read_mock_logs(run_started_at)
 
@@ -893,7 +921,7 @@ class MockBuilder(BaseBuilder):
             if self._provision_newer_rust_toolchain(target, arch, unique_ext, required_rust):
                 run_started_at = time.time()
                 returncode, stdout, stderr = self._run_mock_command(
-                    args, timeout=7200, memory_limit=self.memory_limit
+                    args, timeout=self.build_timeout, memory_limit=self.memory_limit
                 )
                 log_output, root_log_output, state_log_output = _read_mock_logs(run_started_at)
             else:
@@ -970,9 +998,15 @@ class MockBuilder(BaseBuilder):
                 build_duration=build_duration
             )
         else:
+            error_message = f"Mock build failed with code {returncode}"
+            resource_failure = ''
+            if stderr == "Command timed out":
+                error_message = f"Build timed out after {self.build_timeout // 60} minutes"
+                resource_failure = 'timeout'
             return BuildResult(
                 success=False,
-                error_message=f"Mock build failed with code {returncode}",
+                error_message=error_message,
+                resource_failure=resource_failure,
                 log_output=log_output,
                 root_log_output=root_log_output,
                 state_log_output=state_log_output,

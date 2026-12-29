@@ -232,6 +232,11 @@ CELERY_TASK_IGNORE_RESULT = False  # Store all task results
 CELERY_TASK_STORE_ERRORS_EVEN_IF_IGNORED = True  # Store errors even if task ignores results
 CELERY_TASK_TIME_LIMIT = 3600  # 1 hour
 CELERY_TASK_SOFT_TIME_LIMIT = 3300  # 55 minutes
+# Longest a single RPM build may run. Build tasks override the Celery limits
+# above with this plus time for the SRPM and result handling.
+BUILD_TIMEOUT_SECONDS = int(os.getenv('BUILD_TIMEOUT_SECONDS') or 14400)
+BUILD_TASK_SOFT_TIME_LIMIT = BUILD_TIMEOUT_SECONDS + 900
+BUILD_TASK_TIME_LIMIT = BUILD_TASK_SOFT_TIME_LIMIT + 300
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 CELERY_WORKER_MAX_TASKS_PER_CHILD = 1000
 CELERY_RESULT_EXTENDED = True  # Store task arguments and more details
@@ -251,6 +256,7 @@ CELERY_TASK_ROUTES = {
     # Model requests have their own processes and never consume RPM build slots.
     'backend.apps.packages.tasks.ai_fix_package_task': {'queue': 'ai'},
     'packages.ai_fixer_reply': {'queue': 'ai'},
+    'backend.apps.core.tasks.test_ai_backend_task': {'queue': 'ai'},
 }
 
 # Some deployments isolate Mock privileges to a dedicated worker.
@@ -274,6 +280,9 @@ REQPM = {
     'MOCK_CONFIG_DIR': os.getenv('MOCK_CONFIG_DIR', '/etc/mock'),
     'BUILD_DIR': os.getenv('BUILD_DIR', str(BASE_DIR / 'build_artifacts')),
     'BUILD_ARTIFACTS_DIR': os.getenv('BUILD_ARTIFACTS_DIR', str(BASE_DIR / 'build_artifacts')),
+    'SHARED_WORKSPACE': os.getenv('REQPM_SHARED_WORKSPACE', '').lower() == 'true',
+    'AI_KUBERNETES_MANAGED': os.getenv('AI_KUBERNETES_MANAGED', '').lower() == 'true',
+    'AI_MODELS_DIR': os.getenv('AI_MODELS_DIR', ''),
     'RETAINED_ARTIFACTS_DIR': os.getenv('RETAINED_ARTIFACTS_DIR', ''),
     'PROJECT_REPOSITORY_DIR': os.getenv('PROJECT_REPOSITORY_DIR', ''),
     'RELEASE_REPOSITORY_DIR': os.getenv('RELEASE_REPOSITORY_DIR', ''),
@@ -310,6 +319,13 @@ REQPM = {
     # Per-build memory limit enforced via systemd-run cgroup (e.g. '8G', '4096M').
     # Set to None / leave unset to apply no limit.
     'MOCK_MEMORY_LIMIT': os.getenv('MOCK_MEMORY_LIMIT') or None,
+    # 'local' runs Mock inside the build worker; 'kubernetes' starts a pod per RPM build.
+    'BUILD_EXECUTOR': os.getenv('BUILD_EXECUTOR', 'local'),
+    'BUILD_TIMEOUT_SECONDS': BUILD_TIMEOUT_SECONDS,
+    'BUILD_POD_MEMORY_REQUEST': os.getenv('BUILD_POD_MEMORY_REQUEST', '1Gi'),
+    'BUILD_POD_CPU_LIMIT': os.getenv('BUILD_POD_CPU_LIMIT', '1'),
+    # Used when no per-build memory limit is set in the application settings.
+    'BUILD_POD_MEMORY_LIMIT': os.getenv('BUILD_POD_MEMORY_LIMIT', '8Gi'),
     
     # GPG key management
     'GPG_KEYS_CACHE_DIR': os.getenv('GPG_KEYS_CACHE_DIR', str(BASE_DIR / 'data' / 'gpg_keys_cache')),

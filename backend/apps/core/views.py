@@ -135,6 +135,7 @@ class SystemSettingsViewSet(viewsets.ViewSet):
         """AI fixer status: runtime availability, model catalog, download progress"""
         from backend.core import ai_fixer
         from backend.apps.core.tasks import get_download_status
+        from backend.apps.core.ai_worker import managed_ai_worker
 
         models = []
         for key, entry in ai_fixer.MODEL_CATALOG.items():
@@ -150,7 +151,10 @@ class SystemSettingsViewSet(viewsets.ViewSet):
         return Response({
             'enabled': cfg['enabled'],
             'backend': cfg['backend'],
-            'builtin_runtime_available': ai_fixer.builtin_runtime_available(),
+            'builtin_runtime_available': (
+                cache.get('reqpm:ai-worker:builtin-runtime')
+                if managed_ai_worker() else ai_fixer.builtin_runtime_available()
+            ),
             'builtin_install_hint': 'pip install llama-cpp-python',
             'models': models,
         })
@@ -191,19 +195,14 @@ class SystemSettingsViewSet(viewsets.ViewSet):
                 status=status.HTTP_403_FORBIDDEN
             )
 
-        from backend.core import ai_fixer
-        import time
+        from backend.apps.core.ai_worker import managed_ai_worker
+        from backend.apps.core.tasks import run_ai_backend_test, test_ai_backend_task
 
         try:
-            start = time.time()
-            raw = ai_fixer._query_llm(
-                'Test request. Respond with exactly: '
-                '{"error_category": "test", "reasoning": "ok", "actions": [{"op": "no_fix", "value": ""}]}'
-            )
-            elapsed = round(time.time() - start, 1)
-            ai_fixer.parse_actions(raw)  # validates JSON shape
-            return Response({'ok': True, 'seconds': elapsed,
-                             'detail': f'Backend responded with valid JSON in {elapsed}s'})
+            if not managed_ai_worker():
+                return Response(run_ai_backend_test())
+            task = test_ai_backend_task.apply_async()
+            return Response(task.get(timeout=135))
         except Exception as e:
             return Response({'ok': False, 'detail': str(e)[:500]})
 

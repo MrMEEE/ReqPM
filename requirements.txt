@@ -37,7 +37,7 @@ pyyaml==6.0.1
 kubernetes==32.0.1
 
 # AI build fixer (built-in backend, CPU inference)
-llama-cpp-python==0.3.9
+-r deploy/openshift/ai-runtime/requirements.txt
 
 # Mock and RPM tools (system dependencies, documented here)
 # - mock

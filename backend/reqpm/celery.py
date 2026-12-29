@@ -3,7 +3,7 @@ Celery configuration for ReqPM project.
 """
 import os
 from celery import Celery
-from celery.signals import setup_logging, worker_ready
+from celery.signals import setup_logging, task_postrun, task_revoked, worker_ready
 from celery.schedules import crontab
 from django.conf import settings
 
@@ -27,6 +27,25 @@ def config_loggers(*args, **kwargs):
 
 BUILD_QUEUE = 'builds'
 DEFAULT_QUEUE = 'celery'
+AI_TASKS = {
+    'backend.apps.packages.tasks.ai_fix_package_task',
+    'packages.ai_fixer_reply',
+    'backend.apps.core.tasks.test_ai_backend_task',
+}
+
+
+@task_postrun.connect
+def track_ai_completion(task_id=None, task=None, state=None, **kwargs):
+    from backend.apps.core.ai_worker import finish_ai_work, managed_ai_worker
+    if managed_ai_worker() and task and task.name in AI_TASKS and task_id and state != 'RETRY':
+        finish_ai_work(task_id)
+
+
+@task_revoked.connect
+def track_ai_revocation(sender=None, request=None, **kwargs):
+    from backend.apps.core.ai_worker import finish_ai_work, managed_ai_worker
+    if managed_ai_worker() and sender and sender.name in AI_TASKS and request and request.id:
+        finish_ai_work(request.id)
 
 
 def _worker_queues(sender) -> set[str] | None:
@@ -50,6 +69,10 @@ def reset_orphaned_builds(sender=None, **kwargs):
     """
     import logging
     logger = logging.getLogger(__name__)
+    if os.getenv('REQPM_COMPONENT') == 'ai':
+        from django.core.cache import cache
+        from backend.core.ai_fixer import builtin_runtime_available
+        cache.set('reqpm:ai-worker:builtin-runtime', builtin_runtime_available(), timeout=60)
     queues = _worker_queues(sender)
     owns_builds = queues is None or BUILD_QUEUE in queues
     owns_tasks = queues is None or DEFAULT_QUEUE in queues

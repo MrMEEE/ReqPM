@@ -2,6 +2,9 @@
 set -euo pipefail
 
 export DISABLE_COLLECTSTATIC=1
+if [[ "${REQPM_WITH_BUILTIN_AI:-true}" != "true" ]]; then
+    sed -i '\|-r deploy/openshift/ai-runtime/requirements.txt|d' /tmp/src/requirements.txt
+fi
 /usr/libexec/s2i/assemble
 cd /opt/app-root/src
 mkdir -p logs

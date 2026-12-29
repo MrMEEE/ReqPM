@@ -2,6 +2,8 @@
 Celery tasks for package operations
 """
 from celery import shared_task
+from celery.exceptions import SoftTimeLimitExceeded
+from contextlib import ExitStack, contextmanager
 from django.conf import settings
 import logging
 import os
@@ -9,6 +11,7 @@ import time
 
 from backend.core.spec_generator import SpecFileGenerator
 from backend.core.pypi_client import PyPIClient
+from backend.apps.core.ai_worker import AIWorkTask
 from backend.plugins.builders.mock import mock_target
 
 logger = logging.getLogger(__name__)
@@ -877,6 +880,29 @@ def fetch_package_source_task(self, package_id: int, auto_build: bool = False):
 _SLOT_WAIT_STATUSES = ('pending', 'waiting_for_deps', 'dep_build_pending', 'missing_packages')
 
 
+@shared_task
+def delete_build_pods_task(package_id: int):
+    """Stop a cancelled build's pod (the web pod has no Kubernetes credentials)."""
+    from backend.plugins.builders.pod import delete_build_pods
+    delete_build_pods(package_id)
+
+
+class _BuildSlotUnavailable(Exception):
+    pass
+
+
+@contextmanager
+def _claim_build_slot(package_id):
+    from backend.apps.builds.concurrency import limiter
+
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(limiter.try_acquire(f"build_package_{package_id}"))
+        except TimeoutError as exc:
+            raise _BuildSlotUnavailable from exc
+        yield
+
+
 def _still_waiting_for_build_slot(package_id: int) -> bool:
     """A re-queued slot wait continues only while the package is still queued.
 
@@ -892,7 +918,11 @@ def _still_waiting_for_build_slot(package_id: int) -> bool:
     return True
 
 
-@shared_task(bind=True, max_retries=3)
+@shared_task(
+    bind=True, max_retries=3,
+    soft_time_limit=settings.BUILD_TASK_SOFT_TIME_LIMIT,
+    time_limit=settings.BUILD_TASK_TIME_LIMIT,
+)
 def build_single_package_task(self, package_id: int, slot_wait: bool = False, autofix_token: str = ''):
     """
     Build a single package and update its build status
@@ -902,7 +932,6 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
         slot_wait: True when re-queued while waiting for a free build slot
         autofix_token: Identifies a queued AI rebuild; stale requests are ignored.
     """
-    from backend.apps.builds.concurrency import limiter
     from backend.plugins.builders import get_builder
     from backend.core.error_analyzer import BuildErrorAnalyzer
     from pathlib import Path
@@ -923,7 +952,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
 
     try:
         # Non-blocking slot acquisition — don't tie up the Celery worker waiting
-        with limiter.try_acquire(f"build_package_{package_id}"):
+        with _claim_build_slot(package_id):
             from backend.apps.packages.models import Package, SpecFileRevision
             from backend.apps.projects.tasks import log_project
             
@@ -943,7 +972,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             if package.distribution_selection:
                 logger.info("Ignoring build for distribution-provided package %s", package_id)
                 return
-            if package.build_status == 'not_built':
+            if package.build_status not in _SLOT_WAIT_STATUSES:
                 logger.info("Ignoring unqueued build for package %s", package_id)
                 return
             continuation = package.autofix_context
@@ -987,8 +1016,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                     package.version != previous_version
                     or package.git_commit != previous_git_commit
                     or package.distribution_selection
-                    or package.build_status == 'not_built'
-                    or (package.git_requirement and package.build_status in ('building', 'fixing', 'completed'))
+                    or package.build_status not in _SLOT_WAIT_STATUSES
                     or (autofix_token and (
                         package.build_status != 'pending'
                         or package.autofix_context.get('token') != autofix_token
@@ -1420,6 +1448,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                 unique_ext=build_unique_ext,
                 local_repo_dir=local_repo_dir,
                 project_id=project.id,
+                package_id=package_id,
                 enable_network=_release_network,
                 prefer_local_repo=package.is_release,
                 external_repositories=project.build_repositories,
@@ -1441,6 +1470,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                 )
             while (
                 not rpm_result.success
+                and not rpm_result.resource_failure
                 and package.autofix_enabled
                 and _fix_attempt < _MAX_FIX_ATTEMPTS
             ):
@@ -1581,6 +1611,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                     unique_ext=build_unique_ext,
                     local_repo_dir=local_repo_dir,
                     project_id=project.id,
+                    package_id=package_id,
                     enable_network=_release_network,
                     prefer_local_repo=package.is_release,
                     external_repositories=project.build_repositories,
@@ -1595,18 +1626,24 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                 package.build_log = rpm_result.log_output
                 package.build_root_log = rpm_result.root_log_output
                 package.build_state_log = rpm_result.state_log_output or ''
-                # Analyze build log for structured errors (combine build.log + root.log)
-                try:
-                    analyzer = BuildErrorAnalyzer()
-                    combined_log = (rpm_result.log_output or '') + '\n' + (rpm_result.root_log_output or '')
-                    errors = analyzer.analyze(combined_log)
-                    package.analyzed_errors = [
-                        {'category': e.category, 'message': e.message, 'suggestion': e.suggestion, 'items': e.items}
-                        for e in errors
-                    ]
-                except Exception as analyze_err:
-                    logger.warning(f"Error analyzing build log for {package.name}: {analyze_err}")
-                    package.analyzed_errors = []
+                # A build stopped by a time or memory limit says nothing about
+                # the spec or its dependencies, so the logs are not analyzed.
+                if rpm_result.resource_failure:
+                    package.build_error_message = rpm_result.error_message
+                    package.analyzed_errors = [_resource_failure_error(rpm_result)]
+                else:
+                    # Analyze build log for structured errors (combine build.log + root.log)
+                    try:
+                        analyzer = BuildErrorAnalyzer()
+                        combined_log = (rpm_result.log_output or '') + '\n' + (rpm_result.root_log_output or '')
+                        errors = analyzer.analyze(combined_log)
+                        package.analyzed_errors = [
+                            {'category': e.category, 'message': e.message, 'suggestion': e.suggestion, 'items': e.items}
+                            for e in errors
+                        ]
+                    except Exception as analyze_err:
+                        logger.warning(f"Error analyzing build log for {package.name}: {analyze_err}")
+                        package.analyzed_errors = []
                 # Use specific status if missing packages were detected
                 missing_cats = {'Missing Packages', 'Missing Dependencies', 'Missing Python Modules', 'Missing Header Files', 'Missing Rust/Cargo', 'Missing Python Wheel', 'Missing GCC'}
                 if any(e.get('category') in missing_cats for e in package.analyzed_errors):
@@ -1697,16 +1734,14 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             # Check if any packages waiting for this dependency can now build
             trigger_waiting_builds(package_id)
     
-    except TimeoutError as e:
-        # No build slot available — set to pending and retry later
-        # This frees the Celery worker immediately instead of blocking
+    except _BuildSlotUnavailable:
+        # A duplicate task must not reset an active or completed build.
         try:
             from backend.apps.packages.models import Package
             pkg = Package.objects.get(id=package_id)
             if pkg.build_status not in _SLOT_WAIT_STATUSES:
-                pkg.build_status = 'pending'
-                pkg.save()
-                send_package_update(package_id)
+                logger.info("Not retrying build %s in state %s", package_id, pkg.build_status)
+                return
         except Package.DoesNotExist:
             logger.info("Package %s was removed while waiting for a build slot", package_id)
             return
@@ -1728,16 +1763,32 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
         logger.error(f"Package {package_id} not found")
     except Exception as e:
         logger.exception(f"Error building package {package_id}: {e}")
+        message = (
+            'Build timed out' if isinstance(e, SoftTimeLimitExceeded)
+            else f"Unexpected error: {str(e)}"
+        )
         try:
             package = Package.objects.get(id=package_id)
             package.build_status = 'failed'
             package.build_completed_at = timezone.now()
-            package.build_error_message = f"Unexpected error: {str(e)}"
+            package.build_error_message = message
             package.save()
             send_package_update(package_id)
-            log_package(package_id, 'error', f"Build error: {str(e)}")
+            log_package(package_id, 'error', f"Build error: {message}")
         except:
             pass
+
+
+def _resource_failure_error(result) -> dict:
+    """Structured error for a build stopped by its time or memory limit."""
+    if result.resource_failure == 'oom':
+        category = 'Out of Memory'
+        suggestion = 'Raise the per-build memory limit in Settings and rebuild.'
+    else:
+        category = 'Build Timeout'
+        suggestion = 'Raise BUILD_TIMEOUT_SECONDS or the build CPU limit and rebuild.'
+    return {'category': category, 'message': result.error_message,
+            'suggestion': suggestion, 'items': []}
 
 
 def _delete_build_log_files(build_dir):
@@ -1827,7 +1878,7 @@ def _queue_ai_fix(package, state, ai_attempt, fix_attempt, revision_ids):
     ai_fix_package_task.delay(package.id, context['token'])
 
 
-@shared_task
+@shared_task(base=AIWorkTask)
 def ai_fix_package_task(package_id: int, token: str):
     """Run model requests without acquiring an RPM build slot."""
     from django.core.cache import cache
@@ -4686,7 +4737,7 @@ def _detect_and_fix_with_ai(package_id: int, build_log: str, root_log: str = '',
         return False
 
 
-@shared_task(name='packages.ai_fixer_reply')
+@shared_task(name='packages.ai_fixer_reply', base=AIWorkTask)
 def ai_fixer_reply_task(attempt_id: int):
     """Send a user's reply to the AI fixer and optionally rebuild with the result."""
     from django.utils import timezone

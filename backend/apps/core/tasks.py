@@ -7,6 +7,8 @@ from pathlib import Path
 from celery import shared_task
 from django.core.cache import cache
 
+from backend.apps.core.ai_worker import AIWorkTask
+
 logger = logging.getLogger(__name__)
 
 DOWNLOAD_STATUS_KEY = 'ai_model_download:{key}'
@@ -20,6 +22,25 @@ def get_download_status(model_key: str) -> dict:
 
 def _set_status(model_key: str, **status):
     cache.set(DOWNLOAD_STATUS_KEY.format(key=model_key), status, DOWNLOAD_STATUS_TTL)
+
+
+def run_ai_backend_test():
+    from backend.core import ai_fixer
+    import time
+
+    start = time.monotonic()
+    raw = ai_fixer._query_llm(
+        'Test request. Respond with exactly: '
+        '{"error_category": "test", "reasoning": "ok", "actions": [{"op": "no_fix", "value": ""}]}'
+    )
+    ai_fixer.parse_actions(raw)
+    elapsed = round(time.monotonic() - start, 1)
+    return {'ok': True, 'seconds': elapsed, 'detail': f'Backend responded with valid JSON in {elapsed}s'}
+
+
+@shared_task(base=AIWorkTask)
+def test_ai_backend_task():
+    return run_ai_backend_test()
 
 
 @shared_task(bind=True)

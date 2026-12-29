@@ -3,6 +3,8 @@ ViewSets for Packages app
 """
 import logging
 import os
+from django.conf import settings
+from django.core.cache import cache
 from django.db.models import Q
 from django.http import FileResponse, Http404
 from django.utils import timezone
@@ -91,7 +93,10 @@ class PackageViewSet(viewsets.ModelViewSet):
         user = self.request.user
         
         queryset = Package.objects.select_related('project')
-        if self.action in ('list', 'retrieve'):
+        if self.action == 'list':
+            from backend.apps.packages.list_cache import package_list_queryset
+            queryset = package_list_queryset(queryset)
+        elif self.action == 'retrieve':
             queryset = queryset.prefetch_related('dependents', 'extras')
         if user.is_staff:
             return queryset
@@ -100,6 +105,20 @@ class PackageViewSet(viewsets.ModelViewSet):
         return queryset.filter(
             Q(project__owner=user) | Q(project__collaborators__user=user)
         ).distinct()
+
+    def list(self, request, *args, **kwargs):
+        from backend.apps.packages.list_cache import LIST_CACHE_SECONDS, package_list_cache_key
+
+        # Recheck access even on a hit, including collaborator removal.
+        project_ids = sorted(self.get_queryset().order_by().values_list('project_id', flat=True).distinct())
+        scope = f'{request.user.pk}:{project_ids}:{request.query_params.urlencode()}'
+        key = package_list_cache_key(scope=scope)
+        data = cache.get(key)
+        if data is None:
+            response = super().list(request, *args, **kwargs)
+            cache.set(key, response.data, timeout=LIST_CACHE_SECONDS)
+            return response
+        return Response(data)
     
     def get_serializer_class(self):
         """Return appropriate serializer based on action"""
@@ -693,6 +712,10 @@ class PackageViewSet(viewsets.ModelViewSet):
                                 args = task.get('args', [])
                                 if args and args[0] == package.id:
                                     current_app.control.revoke(task['id'], terminate=True, signal='SIGKILL')
+
+                if settings.REQPM.get('BUILD_EXECUTOR') == 'kubernetes':
+                    from backend.apps.packages.tasks import delete_build_pods_task
+                    delete_build_pods_task.delay(package.id)
 
                 from backend.apps.builds.concurrency import limiter
                 limiter.force_release(f"build_package_{package.id}")

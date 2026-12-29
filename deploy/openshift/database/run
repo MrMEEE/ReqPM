@@ -68,6 +68,6 @@ SQL
     trap - EXIT
     touch "$data/.reqpm-initialized"
 fi
-exec mariadbd --no-defaults --datadir="$data" --bind-address=0.0.0.0 \
+exec /usr/libexec/catatonit/catatonit -- mariadbd --no-defaults --datadir="$data" --bind-address=0.0.0.0 \
     --port=3306 --socket=/tmp/mysql.sock --pid-file=/tmp/mysql.pid \
     --skip-name-resolve

@@ -358,34 +358,20 @@ class ProjectViewSet(viewsets.ModelViewSet):
         
         GET /api/projects/{id}/packages/
         """
-        from django.db.models import Count, Prefetch, Q, Case, When, Value, BooleanField
-        from backend.apps.packages.models import Package, PackageDependency, PackageExtra
+        from django.core.cache import cache
+        from backend.apps.packages.models import Package
+        from backend.apps.packages.list_cache import (
+            LIST_CACHE_SECONDS, package_list_cache_key, package_list_queryset,
+        )
         from backend.apps.packages.serializers import PackageListSerializer
         
         project = self.get_object()
-        
-        # Optimize query with annotations, deferred fields, and efficient prefetches
-        # Defer large text fields that aren't needed in list view
-        base_queryset = Package.objects.filter(project=project).exclude_releases().select_related('project').defer(
-            'build_log'  # Don't load build logs in list view - can be 100s of KB per package
-        ).annotate(
-            dependency_count=Count('dependencies', distinct=True),
-            spec_files_count=Count('spec_revisions', distinct=True),
-            # Annotate has_build_log without loading the field
-            _has_build_log=Case(
-                When(build_log='', then=Value(False)),
-                When(build_log__isnull=True, then=Value(False)),
-                default=Value(True),
-                output_field=BooleanField()
-            )
-        ).prefetch_related(
-            Prefetch('dependencies', queryset=PackageDependency.objects.select_related('depends_on').only(
-                'id', 'package_id', 'depends_on_id', 'depends_on__name', 'depends_on__build_status'
-            )),
-            Prefetch('dependents', queryset=PackageDependency.objects.select_related('package').only(
-                'id', 'package_id', 'depends_on_id', 'version_constraint', 'package__name'
-            )),
-            Prefetch('extras', queryset=PackageExtra.objects.only('id', 'package_id', 'name', 'enabled'))
+        key = package_list_cache_key(project.pk)
+        data = cache.get(key)
+        if data is not None:
+            return Response(data)
+        base_queryset = package_list_queryset(
+            Package.objects.filter(project=project).exclude_releases(),
         ).order_by('name')
         
         # Get direct and transitive dependencies separately
@@ -399,14 +385,16 @@ class ProjectViewSet(viewsets.ModelViewSet):
         # Combine for total count and backward compatibility
         all_packages = list(direct_serializer.data) + list(transitive_serializer.data)
         
-        return Response({
+        data = {
             'packages': all_packages,
             'direct_dependencies': direct_serializer.data,
             'transitive_dependencies': transitive_serializer.data,
             'count': len(all_packages),
             'direct_count': len(direct_serializer.data),
             'transitive_count': len(transitive_serializer.data),
-        })
+        }
+        cache.set(key, data, timeout=LIST_CACHE_SECONDS)
+        return Response(data)
 
     @action(detail=True, methods=['get'], url_path='dependency-cycles')
     def dependency_cycles(self, request, pk=None):

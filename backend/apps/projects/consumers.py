@@ -83,15 +83,23 @@ class ProjectConsumer(AsyncWebsocketConsumer):
     def get_project_data(self):
         """Get current project and packages data"""
         from backend.apps.projects.models import Project
-        from backend.apps.packages.models import Package
+        from django.db.models import Exists, OuterRef, Prefetch
+        from backend.apps.packages.models import Package, PackageDependency, SpecFileRevision
         
         try:
             project = Project.objects.get(id=self.project_id)
-            packages = Package.objects.filter(project=project).exclude_releases().select_related('project').prefetch_related('dependents')
+            packages = Package.objects.filter(project=project).exclude_releases().annotate(
+                has_spec=Exists(SpecFileRevision.objects.filter(package_id=OuterRef('pk'))),
+            ).prefetch_related(Prefetch(
+                'dependents',
+                queryset=PackageDependency.objects.select_related('package').only(
+                    'id', 'package_id', 'depends_on_id', 'package__name',
+                ),
+            ))
             
             packages_data = []
             for pkg in packages:
-                dependents = list(pkg.dependents.select_related('package').values_list('package__name', flat=True))
+                dependents = [relation.package.name for relation in pkg.dependents.all()]
                 packages_data.append({
                     'id': pkg.id,
                     'name': pkg.name,
@@ -100,7 +108,7 @@ class ProjectConsumer(AsyncWebsocketConsumer):
                     'status_message': pkg.status_message,
                     'package_type': pkg.package_type,
                     'build_order': pkg.build_order,
-                    'has_spec': pkg.spec_revisions.exists(),
+                    'has_spec': pkg.has_spec,
                     'requirements_file': pkg.requirements_file,
                     'is_direct_dependency': pkg.is_direct_dependency,
                     'dependent_packages': dependents,

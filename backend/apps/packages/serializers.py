@@ -80,7 +80,10 @@ def _collect_dependency_blockers(package, node_cache):
                 'requirement': item, 'candidates': candidates,
             })
         if current.build_status == 'waiting_for_deps':
-            for relation in current.dependencies.select_related('depends_on'):
+            relations = current.dependencies.all()
+            if 'dependencies' not in getattr(current, '_prefetched_objects_cache', {}):
+                relations = relations.select_related('depends_on__project')
+            for relation in relations:
                 dep = relation.depends_on
                 if dependency_satisfied(dep):
                     continue

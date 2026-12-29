@@ -12,7 +12,8 @@ import DependencyCycles from '../components/DependencyCycles';
 import UnusedDependencies from '../components/UnusedDependencies';
 import DistributionAvailability, { DistributionBulkConversion, DistributionConversionButton, DistributionRefreshButton } from '../components/DistributionAvailability';
 import { useToast } from '../contexts/ToastContext';
-import { hasCompatibleDistributionCandidate, hasVersionConflict, matchesPackageFilters } from '../lib/packageFilters';
+import { hasCompatibleDistributionCandidate, hasIncompatibleDistributionCandidate, hasVersionConflict, matchesPackageFilters } from '../lib/packageFilters';
+import { packageListQueryOptions, updatePackageList } from '../lib/packageListCache';
 
 const StatusBadge = ({ status }) => {
   const statusConfig = {
@@ -205,13 +206,14 @@ export default function ProjectDetail() {
   });
 
   const { data: packagesData } = useQuery({
+    ...packageListQueryOptions,
     queryKey: ['project-packages', id],
     queryFn: async () => {
       const response = await projectsAPI.packages(id);
       return response.data;
     },
-    enabled: !!project,
-    refetchInterval: fetchAllSourcesPending ? 3000 : false,
+    enabled: !!id,
+    refetchInterval: fetchAllSourcesPending ? 3000 : packageListQueryOptions.refetchInterval,
   });
 
   useEffect(() => {
@@ -282,6 +284,7 @@ export default function ProjectDetail() {
       ws.onopen = () => {
         console.log('WebSocket connected for project', id);
         setWsConnected(true);
+        queryClient.invalidateQueries({ queryKey: ['project-packages', id] });
       };
 
       ws.onmessage = (event) => {
@@ -305,37 +308,8 @@ export default function ProjectDetail() {
           }
           prevPkgStatusRef.current[updatedPkg.id] = updatedPkg.build_status;
 
-          // Update the package in cache across all arrays
-          queryClient.setQueryData(['project-packages', id], (oldData) => {
-            if (!oldData) return oldData;
-            
-            const updated = data.package;
-            const resolved = updated.build_status === 'completed'
-              || (updated.build_status === 'not_required' && updated.distribution_usable === true);
-            const refreshBlockers = (blockers) => {
-              if (!blockers?.some(b => b.candidates?.some(c => c.id === updated.id))) return blockers;
-              return blockers
-                .map(b => {
-                  const candidates = b.candidates
-                    .map(c => (c.id === updated.id ? { ...c, build_status: updated.build_status } : c))
-                    .filter(c => !(c.id === updated.id && resolved && c.reason === 'Dependency is not built'));
-                  return candidates.length || !b.candidates.length ? { ...b, candidates } : null;
-                })
-                .filter(Boolean);
-            };
-            const updatePackage = (pkg) => {
-              if (pkg.id === updated.id) return { ...pkg, ...updated };
-              const dependency_blockers = refreshBlockers(pkg.dependency_blockers);
-              return dependency_blockers === pkg.dependency_blockers ? pkg : { ...pkg, dependency_blockers };
-            };
-            
-            return {
-              ...oldData,
-              packages: oldData.packages?.map(updatePackage),
-              direct_dependencies: oldData.direct_dependencies?.map(updatePackage),
-              transitive_dependencies: oldData.transitive_dependencies?.map(updatePackage),
-            };
-          });
+          queryClient.setQueryData(['project-packages', id], old => updatePackageList(old, updatedPkg));
+          queryClient.setQueriesData({ queryKey: ['packages'] }, old => updatePackageList(old, updatedPkg));
         } else if (data.type === 'project_update') {
           queryClient.invalidateQueries({ queryKey: ['project-packages', id] });
         } else if (data.type === 'initial_data' || data.type === 'refresh') {
@@ -950,6 +924,7 @@ export default function ProjectDetail() {
           { key: 'completed',         label: 'Built',            n: count(['completed']),                          color: 'text-green-400',  ring: 'ring-green-500',  bg: 'bg-green-500/10',  dot: 'bg-green-400' },
           { key: 'not_required',      label: 'Distribution',     n: count(['not_required']),                       color: 'text-blue-300',   ring: 'ring-blue-500',   bg: 'bg-blue-500/10',   dot: 'bg-blue-300' },
           { key: 'distribution_candidate', label: 'Distribution compatible', n: all.filter(hasCompatibleDistributionCandidate).length, color: 'text-green-400', ring: 'ring-green-500', bg: 'bg-green-500/10', dot: 'bg-green-400' },
+          { key: 'distribution_incompatible', label: 'Distribution Incompatible', n: all.filter(hasIncompatibleDistributionCandidate).length, color: 'text-red-400', ring: 'ring-red-500', bg: 'bg-red-500/10', dot: 'bg-red-400' },
           { key: 'building',          label: 'Building',         n: count(['building', 'fixing']),                color: 'text-blue-400',   ring: 'ring-blue-500',   bg: 'bg-blue-500/10',   dot: 'bg-blue-400', pulse: true },
           { key: 'failed',            label: 'Failed',           n: count(['failed']),                              color: 'text-red-400',    ring: 'ring-red-500',    bg: 'bg-red-500/10',    dot: 'bg-red-400' },
           { key: 'missing_packages',  label: 'Missing deps',     n: count(['missing_packages']),                    color: 'text-amber-400',  ring: 'ring-amber-500',  bg: 'bg-amber-500/10',  dot: 'bg-amber-400' },
@@ -982,7 +957,7 @@ export default function ProjectDetail() {
             </div>
             {/* Stat cards */}
             <div className="flex flex-wrap gap-2">
-              {stats.filter(s => s.n > 0 || ['version_conflict', 'distribution_candidate'].includes(s.key)).map(s => (
+              {stats.filter(s => s.n > 0 || ['version_conflict', 'distribution_candidate', 'distribution_incompatible'].includes(s.key)).map(s => (
                 <button
                   key={s.key}
                   onClick={() => handleStatusFilterClick(s.key)}

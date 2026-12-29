@@ -1,14 +1,46 @@
 # OKD / OpenShift
 
 The deployment uses UBI 10 S2I images, MariaDB and Valkey. The application
-containers share an ephemeral scratch volume; RPM artifacts, repositories,
+components share a temporary scratch volume; RPM artifacts, repositories,
 MariaDB and Valkey data use persistent volumes. The Mock worker and temporary
 release-test pods require the privileged SCC. Only deploy this in a trusted,
 isolated project: builds and test containers execute package-provided code.
 
-The included storage configuration uses the `nfs-backup` storage class. The
-application runs one pod because its workers share scratch space. Restarts
-discard scratch files and interrupt active builds and release tests.
+The included storage configuration uses `nfs-backup` for results and `nfs-temp`
+for shared scratch. Web, builds, tasks, projects, AI and beat run as separate
+single-replica deployments. The `reqpm-work` PVC survives pod restarts; it is
+not backed up and must be deleted explicitly when no longer needed. Mock's
+cache and GPG key checkout remain pod-local. Restarting the builds deployment interrupts active
+builds.
+
+## Build pods
+
+With `BUILD_EXECUTOR=kubernetes`, every RPM build runs in its own privileged pod
+named `reqpm-build-<package>-<random>`. Build pods are spread over the nodes:
+their count per node differs by at most one, ignoring cordoned or failed nodes,
+so a build waits if the only eligible node has no free resources.
+The `reqpm-builds` worker
+prepares the source RPM, creates the pod, waits for it and records the result.
+The pod uses the worker's image and persistent volumes, but has no secrets or
+API token. It is deleted when the build finishes or is cancelled; follow a
+running build with `oc logs -f <pod>` and list them with
+`oc get pods -l app=reqpm-build -w`.
+
+The **memory limit per build** application setting becomes the pod's limit
+(`BUILD_POD_MEMORY_LIMIT`, 8Gi, when empty), and `BUILD_POD_MEMORY_REQUEST` is
+what the scheduler reserves. Each build pod is limited to 1 CPU by default
+(`BUILD_POD_CPU_LIMIT`). **Maximum Concurrent Builds** controls how many
+build pods run at once, up to `BUILD_WORKERS`. Restarting the builds deployment
+still interrupts active builds, and their pods are removed.
+
+A build may run for `BUILD_TIMEOUT_SECONDS` (14400, four hours). A build that
+times out or runs out of memory records that as its failure reason and is not
+sent to the automatic fixers.
+
+Application, MariaDB and Valkey containers use `catatonit` as PID 1 to reap
+orphaned processes and forward termination signals to their main process.
+The MariaDB readiness probe replaces its shell with the client and allows ten
+seconds for the query, reducing orphaned clients and timeout-driven failures.
 
 ## Initial installation
 
@@ -26,10 +58,13 @@ oc process -f deploy/openshift/builds.yaml | oc apply -f -
 The build template defaults to the `main` branch of this repository; override
 `SOURCE_REPOSITORY_URL` and `SOURCE_REPOSITORY_REF` when necessary. Build the
 bootstrap images before their S2I images, then the frontend:
+The image builds have a one-CPU limit to reduce cluster load.
 
 ```sh
 oc start-build reqpm-runtime-builder --follow
+oc start-build reqpm-ai-builder --follow
 oc start-build reqpm-server --follow
+oc start-build reqpm-ai --follow
 oc start-build reqpm-db-builder --follow
 oc start-build reqpm-db --follow
 oc start-build reqpm-valkey-builder --follow
@@ -50,10 +85,20 @@ one failed build.
 
 ## Upgrades and package targets
 
-Push the desired source revision, rebuild the changed bootstrap and S2I images,
-and restart `deployment/reqpm` after rebuilding the server image. Migrations
-run automatically before application containers start. Back up persistent data
-and secrets before upgrading.
+Push the desired source revision, then rebuild `reqpm-server` and `reqpm-ai`
+after application code changes. Rebuild `reqpm-ai-builder` only when the
+runtime base or its pinned AI dependencies change. The server image excludes
+llama.cpp; the AI S2I image reuses the prebuilt AI dependencies. Restart the
+web, builds, tasks, projects, beat and AI-controller deployments after
+rebuilding the server image, and restart the AI deployment after rebuilding its
+image. Migrations run in the web deployment; workers wait for the web service.
+Back up persistent data and secrets before upgrading.
+
+The AI controller scales `reqpm-ai` to one replica when the AI fixer is enabled
+or AI work is queued or running. Otherwise it scales the deployment to zero.
+An administrator's **Test AI Backend** request starts it on demand, even if the
+fixer is disabled. Interrupted work is held for up to two hours before its
+startup reservation expires. Built-in models are stored under the results PVC.
 
 OKD uses CentOS Stream Mock repositories because RHEL build repositories require
 subscription credentials. CentOS Stream package versions can differ from RHEL;
@@ -66,3 +111,10 @@ Requirements discovery uses an isolated shallow checkout of the selected
 branch. The API route allows 150 seconds so Git discovery can return an explicit
 error before the router times out. Distribution availability refreshes show
 queued/running progress and reject another manual refresh until the task ends.
+
+Package lists use a 30-second Valkey response cache, invalidated after package,
+dependency, extra, spec, build or project changes commit. Browser lists stay
+cached across navigation and receive incremental WebSocket updates; a
+30-second background refresh recovers missed events and bulk database updates.
+The project package filters include **Distribution Incompatible** for fresh
+provider results where every available provider is incompatible.

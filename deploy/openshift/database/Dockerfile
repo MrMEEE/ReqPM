@@ -2,7 +2,7 @@ FROM registry.access.redhat.com/ubi10/ubi:latest
 
 COPY mariadb.repo /etc/yum.repos.d/reqpm-mariadb.repo
 RUN dnf -y --setopt=install_weak_deps=False install \
-      MariaDB-server MariaDB-client nss_wrapper-libs \
+      MariaDB-server MariaDB-client nss_wrapper-libs catatonit \
     && dnf clean all \
     && mkdir -p /opt/app-root/src /usr/libexec/s2i /var/lib/reqpm-db \
     && chgrp -R 0 /opt/app-root /var/lib/reqpm-db \

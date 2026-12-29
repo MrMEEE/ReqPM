@@ -35,6 +35,8 @@ class BuildSlotWaitTests(TestCase):
         return requeue
 
     def test_no_slot_requeues_without_consuming_retries(self):
+        self.package.build_status = 'pending'
+        self.package.save(update_fields=['build_status'])
         requeue = self._run()
 
         requeue.assert_called_once_with(
@@ -60,3 +62,13 @@ class BuildSlotWaitTests(TestCase):
         requeue.assert_not_called()
         self.package.refresh_from_db()
         self.assertEqual(self.package.build_status, 'not_built')
+
+    def test_duplicate_does_not_reset_or_retry_active_or_finished_build(self):
+        for state in ('building', 'completed', 'failed', 'fixing', 'not_built'):
+            with self.subTest(state=state):
+                self.package.build_status = state
+                self.package.save(update_fields=['build_status'])
+                requeue = self._run()
+                requeue.assert_not_called()
+                self.package.refresh_from_db()
+                self.assertEqual(self.package.build_status, state)

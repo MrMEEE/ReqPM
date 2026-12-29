@@ -1,7 +1,7 @@
 FROM registry.access.redhat.com/ubi10/ubi:latest
 
 COPY repos.repo /etc/yum.repos.d/reqpm-centos.repo
-RUN dnf -y --setopt=install_weak_deps=False install valkey \
+RUN dnf -y --setopt=install_weak_deps=False install valkey catatonit \
     && dnf clean all \
     && mkdir -p /opt/app-root/src /usr/libexec/s2i /var/lib/reqpm-valkey \
     && chgrp -R 0 /opt/app-root /var/lib/reqpm-valkey \

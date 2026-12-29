@@ -13,6 +13,10 @@ parameters:
     value: 1Gi
   - name: RESULTS_VOLUME_SIZE
     value: 50Gi
+  - name: SCRATCH_STORAGE_CLASS
+    value: nfs-temp
+  - name: SCRATCH_VOLUME_SIZE
+    value: 40Gi
 objects:
   - apiVersion: v1
     kind: PersistentVolumeClaim
@@ -35,6 +39,13 @@ objects:
       storageClassName: ${STORAGE_CLASS}
       accessModes: [ReadWriteMany]
       resources: {requests: {storage: "${RESULTS_VOLUME_SIZE}"}}
+  - apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata: {name: reqpm-work}
+    spec:
+      storageClassName: ${SCRATCH_STORAGE_CLASS}
+      accessModes: [ReadWriteMany]
+      resources: {requests: {storage: "${SCRATCH_VOLUME_SIZE}"}}
   - apiVersion: apps/v1
     kind: Deployment
     metadata:
@@ -61,7 +72,8 @@ objects:
               startupProbe: {tcpSocket: {port: database}, periodSeconds: 5, failureThreshold: 120}
               readinessProbe:
                 exec:
-                  command: [/bin/bash, -ec, 'MYSQL_PWD="$DB_PASSWORD" mariadb --no-defaults -h 127.0.0.1 -u "$DB_USER" "$DB_NAME" -e "SELECT 1" >/dev/null']
+                  command: [/bin/bash, -ec, 'export MYSQL_PWD="$DB_PASSWORD"; exec mariadb --no-defaults -h 127.0.0.1 -u "$DB_USER" "$DB_NAME" -e "SELECT 1" >/dev/null']
+                timeoutSeconds: 10
                 periodSeconds: 10
               resources:
                 requests: {cpu: 100m, memory: 256Mi}

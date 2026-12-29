@@ -123,7 +123,11 @@ def _scrub_stale_unique_mock_roots(cutoff_ts: float) -> dict:
     }
 
 
-@shared_task(bind=True, max_retries=3)
+@shared_task(
+    bind=True, max_retries=3,
+    soft_time_limit=settings.BUILD_TASK_SOFT_TIME_LIMIT,
+    time_limit=settings.BUILD_TASK_TIME_LIMIT,
+)
 def build_package_task(self, build_queue_id: int):
     """
     Build a single package
@@ -804,6 +808,7 @@ def monitor_pending_work():
     )
     from celery import current_app
     from datetime import timedelta
+    from kombu.exceptions import ChannelError
     
     # Get all active/reserved tasks
     inspector = current_app.control.inspect()
@@ -811,6 +816,19 @@ def monitor_pending_work():
     active_tasks = active_reply or {}
     reserved_tasks = inspector.reserved() or {}
     scheduled_tasks = inspector.scheduled() or {}
+
+    try:
+        with current_app.connection_for_read() as connection:
+            queue = connection.default_channel.queue_declare(queue='builds', passive=True)
+            builds_queued = queue.message_count > 0
+    except ChannelError as exc:
+        # Redis removes empty lists, so an empty queue is reported as missing.
+        builds_queued = str(exc.reply_code) != '404'
+        if builds_queued:
+            logger.exception("Could not inspect build queue; skipping pending build recovery")
+    except Exception:
+        logger.exception("Could not inspect build queue; skipping pending build recovery")
+        builds_queued = True
 
     if active_reply is not None:
         executing = {}
@@ -889,7 +907,7 @@ def monitor_pending_work():
     active_build_ids = active_task_map.get('backend.apps.builds.tasks.build_package_task', set())
     
     for queue_item in pending_builds:
-        if queue_item.id not in active_build_ids:
+        if not builds_queued and queue_item.id not in active_build_ids:
             logger.info(f"Triggering stuck pending build for queue item {queue_item.id}")
             build_package_task.delay(queue_item.id)
             triggered_count += 1
@@ -944,6 +962,8 @@ def monitor_pending_work():
     ).distinct()[:100]
 
     for pkg in pending_package_builds:
+        if builds_queued:
+            break
         if pkg.id in active_single_build_ids:
             continue
         if pkg.id in active_spec_ids or (pkg.status == 'pending' and not pkg.source_fetched):

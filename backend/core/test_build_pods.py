@@ -1,0 +1,142 @@
+"""Running Mock builds in their own Kubernetes pods."""
+import json
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from django.test import SimpleTestCase
+
+from backend.plugins.builders import pod
+from backend.plugins.builders.base import BuildResult
+from backend.plugins.builders.mock import MockBuilder
+
+
+def _worker():
+    def volume(name, claim=None):
+        source = SimpleNamespace(claim_name=claim) if claim else None
+        return SimpleNamespace(name=name, persistent_volume_claim=source)
+
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name='reqpm-builds-abc', uid='uid-1'),
+        spec=SimpleNamespace(
+            containers=[SimpleNamespace(
+                name='builds', image='registry/reqpm-server:latest',
+                volume_mounts=[
+                    SimpleNamespace(name='work', mount_path='/work'),
+                    SimpleNamespace(name='cache', mount_path='/work/cache'),
+                    SimpleNamespace(name='token', mount_path='/var/run/secrets'),
+                ],
+            )],
+            volumes=[volume('work', 'reqpm-work'), volume('cache'), volume('token')],
+        ),
+        status=SimpleNamespace(container_statuses=[SimpleNamespace(
+            name='builds', image_id='registry/reqpm-server@sha256:1234',
+        )]),
+    )
+
+
+class BuildPodTests(SimpleTestCase):
+    def test_pod_name_contains_the_package_and_is_a_valid_name(self):
+        name = pod.pod_name('/x/python3-Azure_Key.Vault-4.10.0-1.el10.src.rpm')
+
+        self.assertRegex(name, r'^reqpm-build-python3-azure-key-vault-[0-9a-f]{6}$')
+        self.assertLessEqual(len(pod.pod_name(f'/x/{"a-" * 60}-1-1.src.rpm')), 63)
+
+    def test_manifest_shares_only_persistent_volumes_and_no_credentials(self):
+        spec = pod.pod_manifest('p', _worker(), '/work/r.json', 7, '2G', '4Gi')['spec']
+        container = spec['containers'][0]
+
+        self.assertEqual(container['image'], 'registry/reqpm-server@sha256:1234')
+        self.assertEqual(container['volumeMounts'], [{'name': 'work', 'mountPath': '/work'}])
+        self.assertFalse(spec['automountServiceAccountToken'])
+        self.assertNotIn('envFrom', container)
+        # The request may never exceed the configured limit.
+        self.assertEqual(container['resources']['limits']['memory'], '2Gi')
+        self.assertEqual(container['resources']['requests']['memory'], '2Gi')
+        self.assertEqual(container['resources']['limits']['cpu'], '1')
+        self.assertEqual(spec['topologySpreadConstraints'][0]['whenUnsatisfiable'], 'DoNotSchedule')
+
+        small = pod.pod_manifest('p', _worker(), '/work/r.json', 7, '2G', '1Gi', '250m')
+        resources = small['spec']['containers'][0]['resources']
+        self.assertEqual(resources['requests']['cpu'], '250m')
+
+    def _run(self, finished_pod, result=None):
+        core = mock.MagicMock()
+        core.read_namespaced_pod_log.return_value = 'last output'
+        core.read_namespaced_pod.return_value = _worker()
+
+        def wait(_core, _namespace, name):
+            if result:
+                (self.root / f'{name}.result.json').write_text(json.dumps(result))
+            return finished_pod
+
+        with mock.patch.object(pod, '_clients', return_value=('reqpm', core)), \
+                mock.patch.object(pod, '_wait_for_pod', side_effect=wait), \
+                mock.patch.dict('os.environ', {'POD_NAME': 'reqpm-builds-abc'}):
+            outcome = pod.build_rpm_in_pod(
+                {'srpm_path': 'demo-1-1.src.rpm', 'output_dir': str(self.root / 'RPMS')},
+                memory_limit='8G', memory_request='1Gi',
+            )
+        core.create_namespaced_pod.assert_called_once()
+        core.delete_namespaced_pod.assert_called_once()
+        self.assertEqual(list(self.root.glob('*.json')), [])
+        return outcome
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_returns_the_result_written_by_the_pod_and_removes_it(self):
+        outcome = self._run(None, {'success': True, 'rpm_paths': ['a.rpm']})
+
+        self.assertTrue(outcome.success)
+        self.assertEqual(outcome.rpm_paths, ['a.rpm'])
+
+    def test_out_of_memory_pod_is_reported_with_its_log(self):
+        terminated = SimpleNamespace(reason='OOMKilled')
+        finished = SimpleNamespace(status=SimpleNamespace(container_statuses=[
+            SimpleNamespace(state=SimpleNamespace(terminated=terminated)),
+        ]))
+
+        outcome = self._run(finished)
+
+        self.assertFalse(outcome.success)
+        self.assertEqual(outcome.error_message, 'Build pod ran out of memory (limit 8Gi)')
+        self.assertEqual(outcome.resource_failure, 'oom')
+        self.assertIn('last output', outcome.log_output)
+
+    def test_pod_past_its_deadline_is_reported_as_a_timeout(self):
+        finished = SimpleNamespace(status=SimpleNamespace(
+            container_statuses=[], reason='DeadlineExceeded', message='',
+        ))
+
+        outcome = self._run(finished)
+
+        self.assertEqual(outcome.error_message, 'Build timed out after 240 minutes')
+        self.assertEqual(outcome.resource_failure, 'timeout')
+
+    def test_kubernetes_executor_dispatches_without_running_mock_locally(self):
+        builder = MockBuilder(SimpleNamespace(REQPM={'BUILD_EXECUTOR': 'kubernetes'}))
+        with mock.patch.object(pod, 'build_rpm_in_pod', return_value=BuildResult(success=True)) as run, \
+                mock.patch.object(builder, '_run_mock_command') as local:
+            builder.build_rpm('a.src.rpm', 'target', 'x86_64', '/out', package_id=3, unique_ext='u')
+
+        local.assert_not_called()
+        self.assertEqual(run.call_args.kwargs['package_id'], 3)
+        self.assertNotIn('package_id', run.call_args.args[0])
+
+    def test_pod_entrypoint_writes_the_build_result(self):
+        request = self.root / 'r.json'
+        request.write_text(json.dumps({
+            'result_path': str(self.root / 'r.result.json'),
+            'output_dir': str(self.root), 'srpm_path': 'a.src.rpm',
+        }))
+        failed = BuildResult(success=False, error_message='nope')
+
+        with mock.patch.object(MockBuilder, 'build_rpm', return_value=failed):
+            self.assertEqual(pod.main(str(request)), 1)
+
+        written = json.loads((self.root / 'r.result.json').read_text())
+        self.assertEqual(written['error_message'], 'nope')

@@ -8,6 +8,7 @@ outdated or incorrect GPG keys.
 Repository: https://github.com/rpm-software-management/distribution-gpg-keys
 """
 import os
+import fcntl
 import logging
 import subprocess
 import tempfile
@@ -95,28 +96,24 @@ class GPGKeyManager:
         Returns:
             Tuple of (success, message)
         """
-        if not force and not self.is_update_needed():
-            return True, "GPG keys are up to date"
-        
-        logger.info("Updating GPG keys from distribution-gpg-keys repository")
-        
         try:
-            # Clone or update repository
-            if not self._update_repository():
-                return False, "Failed to clone/update distribution-gpg-keys repository"
-            
-            # Copy keys to cache
-            if not self._copy_keys_to_cache():
-                return False, "Failed to copy keys to cache"
-            
-            # Update timestamp
-            timestamp_file = Path(self.cache_dir) / ".last_update"
-            with open(timestamp_file, 'w') as f:
-                f.write(datetime.now().isoformat())
-            
-            logger.info("Successfully updated GPG keys in cache directory")
-            return True, "GPG keys updated successfully"
-            
+            with (Path(self.cache_dir) / '.update.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not force and not self.is_update_needed():
+                    return True, "GPG keys are up to date"
+
+                logger.info("Updating GPG keys from distribution-gpg-keys repository")
+                if not self._update_repository():
+                    return False, "Failed to clone/update distribution-gpg-keys repository"
+                if not self._copy_keys_to_cache():
+                    return False, "Failed to copy keys to cache"
+
+                timestamp_file = Path(self.cache_dir) / ".last_update"
+                with open(timestamp_file, 'w') as f:
+                    f.write(datetime.now().isoformat())
+
+                logger.info("Successfully updated GPG keys in cache directory")
+                return True, "GPG keys updated successfully"
         except Exception as e:
             error_msg = f"Error updating GPG keys: {e}"
             logger.error(error_msg)
