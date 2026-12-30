@@ -201,8 +201,16 @@ export function DistributionConversion({ pkg, onConverted }) {
           {hasDistributionUpdate(pkg) && (
             <div className="space-y-2 rounded border border-amber-700 p-3">
               <p className="text-sm text-amber-300">Newer distribution RPM available. Updates are never applied automatically.</p>
+              {providers.length > 0 && (
+                <p className="text-sm text-gray-300">
+                  Last checked newer RPMs: {providers.map((item) => `${item.name} ${item.evr} (${item.repository})`).join(', ')}.
+                </p>
+              )}
               {pkg.distribution_stale ? (
-                <p className="text-sm text-amber-300">Refresh availability before updating.</p>
+                <>
+                  <p className="text-sm text-amber-300">Refresh availability to recheck these candidates before updating.</p>
+                  <DistributionRefreshButton projectId={pkg.project} />
+                </>
               ) : (
                 <>
                   <label htmlFor={`distribution-update-${pkg.id}`} className="block text-sm text-gray-300">Update to</label>
