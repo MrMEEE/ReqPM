@@ -31,6 +31,7 @@ class _FakeRevisionStore:
 
     def add(self, content):
         rev = SimpleNamespace(id=len(self.revisions) + 1, content=content)
+        rev.ai_attempts = SimpleNamespace(filter=lambda **kwargs: SimpleNamespace(update=lambda **fields: None))
         rev.delete = lambda r=rev: self.revisions.remove(r)
         self.revisions.append(rev)
         return rev
@@ -110,6 +111,32 @@ class UnpackagedFileFixTests(TestCase):
         user = get_user_model().objects.create_user(username='unpackaged-fix', email='unpackaged-fix@example.com')
         project = Project.objects.create(name='unpackaged-fix', owner=user)
         self.package = Package.objects.create(project=project, name='demo', version='1')
+
+    def test_discarded_repeated_ai_spec_is_not_reported_as_applied(self):
+        from backend.apps.packages.models import AIFixAttempt
+
+        SpecFileRevision.objects.create(package=self.package, content='previously tried')
+        current = SpecFileRevision.objects.create(package=self.package, content='current spec')
+        state = {
+            'tried_specs': {_spec_fingerprint('previously tried'), _spec_fingerprint('current spec')},
+            'fixer_counts': {}, 'exhausted': set(),
+        }
+        attempt = AIFixAttempt.objects.create(package=self.package, status='running')
+
+        def repeat():
+            revision = SpecFileRevision.objects.create(package=self.package, content='previously tried')
+            attempt.status = 'applied'
+            attempt.revision = revision
+            attempt.save()
+            return True
+
+        with patch('backend.apps.packages.tasks.log_package'):
+            self.assertIsNone(_run_autofix_round(self.package, [(_AI_FIXER_NAME, repeat)], state))
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, 'unchanged')
+        self.assertIn('already tried', attempt.error_message)
+        self.assertIsNone(attempt.revision_id)
+        self.assertEqual(self.package.spec_revisions.order_by('-id').first(), current)
 
     def test_sitearch_paths_use_named_save_files_and_keep_other_entries(self):
         spec = '%install\n%pyproject_save_files demo\n\n%files -f %{pyproject_files}\n'

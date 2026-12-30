@@ -153,8 +153,8 @@ function AttemptCard({ attempt, isLast, onReply, automaticFollowup, parentAttemp
                 </div>
               )}
               {attempt.applied_changes?.length > 0 && (
-                <p className="text-xs text-green-300 mb-2">
-                  Applied: {attempt.applied_changes.join('; ')}
+                <p className={`text-xs ${attempt.status === 'applied' ? 'text-green-300' : 'text-amber-300'} mb-2`}>
+                  {attempt.status === 'applied' ? 'Applied: ' : 'Proposed spec changes (not saved): '}{attempt.applied_changes.join('; ')}
                   {attempt.revision_ai_feedback && attempt.revision_ai_feedback !== 'unknown'
                     ? ` (feedback: ${attempt.revision_ai_feedback})`
                     : ''}

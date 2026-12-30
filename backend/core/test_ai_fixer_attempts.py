@@ -550,6 +550,33 @@ class OpenAICompletionBudgetTests(SimpleTestCase):
         response.json.assert_not_called()
 
 
+class SpecValidationTests(SimpleTestCase):
+    @skipUnless(shutil.which('rpmspec'), 'rpmspec is required')
+    def test_duplicate_buildarch_is_rejected_with_rpm_diagnostic(self):
+        spec = (
+            'Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n'
+            'BuildArch: noarch\nBuildArch: x86_64\n\n%description\ndemo\n\n%files\n'
+        )
+        errors = []
+        self.assertFalse(ai_fixer.validate_spec(spec, errors=errors))
+        self.assertIn('Duplicate BuildArch', errors[0])
+
+    def test_failed_or_timed_out_validator_reports_error_and_cleans_up(self):
+        for result in (
+            subprocess.CompletedProcess([], 1, stderr='error: invalid spec'),
+            subprocess.TimeoutExpired('rpmspec', 30),
+        ):
+            with self.subTest(result=result), mock.patch.object(ai_fixer.subprocess, 'run') as run:
+                if isinstance(result, Exception):
+                    run.side_effect = result
+                else:
+                    run.return_value = result
+                errors = []
+                self.assertFalse(ai_fixer.validate_spec(SPEC, errors=errors))
+                self.assertTrue(errors)
+                self.assertFalse(Path(run.call_args.args[0][-1]).exists())
+
+
 class AIFixAttemptTests(TestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_user(username='u', email='u@example.com', password='p')
@@ -890,6 +917,41 @@ class AIFixAttemptTests(TestCase):
         self.assertEqual(attempt.parent.status, 'unchanged')
         self.assertEqual(self.package.spec_revisions.count(), 2)
         self.assertEqual(attempt.revision.fix_context['ai_attempt_id'], attempt.id)
+
+    def test_validation_failure_is_recorded_and_sent_for_one_reconsideration(self):
+        responses = [
+            json.dumps({'actions': [{'op': 'add_buildrequires', 'value': 'gcc'}]}),
+            json.dumps({'actions': [{'op': 'add_files_entry', 'value': '%{_bindir}/demo'}]}),
+        ]
+        diagnostic = 'error: line 7: Duplicate BuildArch entry: BuildArch: x86_64'
+
+        def validate(content, errors):
+            if 'BuildRequires: gcc' in content:
+                errors.append(diagnostic)
+                return False
+            return True
+
+        with mock.patch.object(ai_fixer, 'validate_spec', side_effect=validate), \
+                mock.patch.object(ai_fixer, '_query_llm_messages', side_effect=responses) as query:
+            attempt = ai_fixer.attempt_ai_fix_detailed(self.package.id, self.package.build_log)
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual(attempt.status, 'applied')
+        self.assertEqual(attempt.parent.status, 'validation_failed')
+        self.assertIn(diagnostic, attempt.parent.error_message)
+        self.assertIsNone(attempt.parent.revision_id)
+        self.assertIn(diagnostic, query.call_args.args[0][-1]['content'])
+        self.assertIn('still the original spec', query.call_args.args[0][-1]['content'])
+        self.assertNotIn('BuildRequires: gcc', attempt.revision.content)
+        self.assertEqual(self.package.spec_revisions.count(), 2)
+
+    def test_repeated_spec_validation_failure_stops_without_saving_a_revision(self):
+        response = json.dumps({'actions': [{'op': 'add_buildrequires', 'value': 'gcc'}]})
+        with mock.patch.object(ai_fixer, 'validate_spec', return_value=False):
+            attempt, query = self._run(response)
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual(attempt.status, 'validation_failed')
+        self.assertEqual(attempt.parent.status, 'validation_failed')
+        self.assertEqual(self.package.spec_revisions.count(), 1)
 
     def test_repeated_unusable_proposal_is_bounded(self):
         response = json.dumps({

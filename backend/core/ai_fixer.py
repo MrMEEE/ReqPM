@@ -246,6 +246,7 @@ Additional enabled op:
   Action example: {"op": "insert_lines", "value": {"anchor": "%build", "position": "after", "lines": ["export SOME_FLAG=1"]}}.
   The anchor must match exactly one line in the full spec. Supply 1-40 lines, including at least one non-blank line; never send an empty lines array.
   This operation only inserts content: it cannot delete or replace its anchor. Do not use it as an empty placeholder alongside another action.
+  Never insert a second BuildArch tag to change noarch to a native build. Use rewrite_spec if enabled to replace or remove the existing tag; otherwise use no_fix and explain the required replacement.
   Do not change Name, Version, Release or Epoch.
   Use it for build/install command or RPM macro changes that the specific ops cannot express. Prefer specific ops when they suffice."""
 
@@ -1188,7 +1189,7 @@ def apply_actions(spec_content: str, actions: list, package_name: str = '') -> t
     return content, descriptions
 
 
-def validate_spec(spec_content: str) -> bool:
+def validate_spec(spec_content: str, errors: list[str] | None = None) -> bool:
     """Best-effort spec syntax validation via rpmspec --parse."""
     try:
         with tempfile.NamedTemporaryFile('w', suffix='.spec', delete=False) as f:
@@ -1200,7 +1201,10 @@ def validate_spec(spec_content: str) -> bool:
                 capture_output=True, text=True, timeout=30,
             )
             if result.returncode != 0:
-                logger.warning(f"AI fixer: rpmspec validation failed: {result.stderr[:500]}")
+                detail = (result.stderr or '').strip() or f'rpmspec exited with status {result.returncode}.'
+                if errors is not None:
+                    errors.append(detail[:2000])
+                logger.warning(f"AI fixer: rpmspec validation failed: {detail[:500]}")
                 return False
             return True
         finally:
@@ -1208,9 +1212,12 @@ def validate_spec(spec_content: str) -> bool:
     except FileNotFoundError:
         logger.info('AI fixer: rpmspec not available, skipping syntax validation')
         return True
-    except Exception as e:
-        logger.warning(f'AI fixer: spec validation error: {e}')
-        return True
+    except (OSError, subprocess.SubprocessError) as e:
+        detail = f'Could not validate spec with rpmspec: {e}'
+        if errors is not None:
+            errors.append(detail[:2000])
+        logger.warning('AI fixer: %s', detail)
+        return False
 
 
 # ─── Past-fix retrieval (few-shot RAG) ──────────────────────────────────────
@@ -1879,8 +1886,12 @@ def _run_exchange(attempt, messages: list[dict], current_spec, error_ctx: str = 
         )
         return False
 
-    if not validate_spec(new_content):
-        _finish_attempt(attempt, 'validation_failed')
+    validation_errors = []
+    if not validate_spec(new_content, errors=validation_errors):
+        _finish_attempt(
+            attempt, 'validation_failed',
+            error_message=('Proposed spec rejected: ' + '\n'.join(validation_errors))[:2000],
+        )
         return False
 
     fix_context = {
@@ -1953,7 +1964,7 @@ def _run_exchange_with_reconsideration(attempt, messages, current_spec, error_ct
 
     original_user_message = attempt.user_message
     _run_exchange(attempt, messages, current_spec, error_ctx, examples)
-    if attempt.status not in ('unchanged', 'invalid_response'):
+    if attempt.status not in ('unchanged', 'invalid_response', 'validation_failed'):
         return attempt
 
     token = attempt.package.autofix_context.get('token') if attempt.source == 'autofix' else None
@@ -1963,7 +1974,18 @@ def _run_exchange_with_reconsideration(attempt, messages, current_spec, error_ct
     ).exists():
         return attempt
 
-    if attempt.status == 'invalid_response':
+    if attempt.status == 'validation_failed':
+        correction = (
+            'Your proposed spec failed RPM validation:\n'
+            f'{attempt.error_message}\n'
+            'None of its changes was saved. The current spec is still the original spec. '
+            'Return a complete replacement proposal that fixes the build without '
+            'repeating the validation error. insert_lines only inserts: it cannot '
+            'replace or remove an existing tag. Do not add a second BuildArch tag. '
+            'If replacing a tag is necessary, use rewrite_spec only if enabled; '
+            'otherwise use no_fix and explain the required edit.'
+        )
+    elif attempt.status == 'invalid_response':
         correction = (
             'Your previous response was rejected:\n'
             f'{attempt.error_message}\n'

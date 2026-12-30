@@ -1999,6 +1999,10 @@ def _run_autofix_round(package, fixers, state) -> str | None:
                 logger.warning(f'Auto-fixer {name} recreated an already-tried spec for {package.name}; discarding')
                 log_package(package.id, 'warning',
                             f'Auto-fixer "{name}" produced a spec that was already tried; skipping it and trying other fixes')
+                after.ai_attempts.filter(status='applied').update(
+                    status='unchanged',
+                    error_message='The proposed spec was already tried; it was discarded without queueing another build.',
+                )
                 after.delete()
                 state['exhausted'].add(name)
                 continue

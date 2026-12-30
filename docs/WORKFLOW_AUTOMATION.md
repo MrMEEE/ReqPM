@@ -38,6 +38,15 @@ reply is malformed, ambiguous, empty, or produces no applicable change, the
 fixer asks the model to reconsider once. Both exchanges remain visible in AI Conversations;
 the retry still uses the normal action and spec validation. If it also fails,
 the failure is reported rather than choosing an ambiguous proposal.
+The same bounded reconsideration applies when `rpmspec` rejects the proposed
+spec: its diagnostic is shown in AI Conversations and sent back to the model.
+Rejected changes are marked as not saved, rather than applied. For example,
+adding `BuildArch: x86_64` after `BuildArch: noarch` is invalid; replacing or
+removing the existing tag requires the enabled spec-rewrite action. Validator
+timeouts and execution errors reject the proposal; a missing `rpmspec` retains
+the logged best-effort validation behavior.
+When the repeat guard discards a previously tried spec, the associated AI
+exchange is marked unchanged with an explanation, not left as "Fix applied".
 
 The existing build worker concurrency and maximum simultaneous builds settings
 are unchanged. **AI Fix Worker Concurrency** defaults to **2** and is independently
