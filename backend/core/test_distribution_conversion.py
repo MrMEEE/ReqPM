@@ -1,4 +1,5 @@
 import tempfile
+import subprocess
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -638,6 +639,26 @@ class DistributionConversionTests(TestCase):
         self.assertIn('cleanup failed', response.data['detail'])
         self.package.refresh_from_db()
         self.assertFalse(self.package.distribution_selection)
+
+    def test_failed_metadata_update_preserves_cleanup_information_for_retry(self):
+        self.relation.delete()
+        repo = self.root / 'projects' / str(self.project.pk) / 'el10'
+        repo.mkdir(parents=True)
+        (repo / Path(self.package.rpm_path).name).write_bytes(b'rpm')
+        provider = self.scan()
+        original_path = self.package.rpm_path
+        error = subprocess.SubprocessError('metadata is locked')
+        with patch('backend.apps.packages.artifact_cleanup.refresh_project_repository', side_effect=error):
+            response = self.convert(provider)
+        self.assertEqual(response.status_code, 500)
+        self.assertIn('metadata is locked', response.data['detail'])
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.rpm_path, original_path)
+        self.assertFalse(self.package.distribution_selection)
+        with patch('backend.apps.packages.artifact_cleanup.refresh_project_repository') as update:
+            response = self.convert(provider)
+        self.assertEqual(response.status_code, 200, response.data)
+        update.assert_called()
 
     def test_cycle_does_not_prevent_compatible_conversion(self):
         PackageDependency.objects.create(

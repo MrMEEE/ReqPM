@@ -133,6 +133,7 @@ def get_dependency_blockers(package):
 class PackageStatusSerializer(serializers.ModelSerializer):
     distribution_stale = serializers.SerializerMethodField()
     distribution_usable = serializers.SerializerMethodField()
+    distribution_newer = serializers.SerializerMethodField()
 
     def get_distribution_stale(self, obj):
         from backend.apps.packages.distribution_conversion import snapshot_stale
@@ -151,6 +152,24 @@ class PackageStatusSerializer(serializers.ModelSerializer):
             return None
         from backend.apps.packages.distribution_conversion import dependency_satisfied
         return dependency_satisfied(obj)
+
+    def get_distribution_newer(self, obj):
+        from packaging.version import InvalidVersion, Version
+
+        if obj.distribution_selection or self.get_distribution_stale(obj):
+            return False
+        try:
+            local = Version(obj.git_python_version or obj.version)
+        except InvalidVersion:
+            return None
+        unknown = False
+        for provider in obj.distribution_providers:
+            try:
+                if Version(provider['version']) > local:
+                    return True
+            except (InvalidVersion, KeyError, TypeError):
+                unknown = True
+        return None if unknown else False
 
     def get_dependency_blockers(self, obj):
         cache = self.context.setdefault('dependency_blockers', {})
@@ -296,7 +315,7 @@ class PackageListSerializer(PackageStatusSerializer):
         fields = [
             'id', 'name', 'version', 'package_type',
             'distribution_providers', 'distribution_checked_at', 'distribution_error', 'distribution_stale',
-            'distribution_selection', 'distribution_usable', 'distribution_update_available',
+            'distribution_selection', 'distribution_usable', 'distribution_update_available', 'distribution_newer',
             'git_requirement', 'git_commit', 'git_python_version',
             'status', 'project', 'project_name',
             'dependency_count', 'spec_files_count', 'requirements_file',
@@ -425,7 +444,7 @@ class PackageDetailSerializer(PackageStatusSerializer):
         fields = [
             'id', 'name', 'version', 'package_type',
             'distribution_providers', 'distribution_checked_at', 'distribution_error', 'distribution_stale',
-            'distribution_selection', 'distribution_usable', 'distribution_update_available',
+            'distribution_selection', 'distribution_usable', 'distribution_update_available', 'distribution_newer',
             'git_requirement', 'git_commit', 'git_python_version', 'git_build_sources',
             'status', 'build_order', 'summary', 'description', 'license', 'homepage',
             'build_system', 'autofix_enabled',

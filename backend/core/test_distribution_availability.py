@@ -6,7 +6,7 @@ from rest_framework.test import APIClient
 
 from backend.apps.packages.distribution import DistributionQueryError
 from backend.apps.packages.models import Package, PackageDependency, PackageExtra
-from backend.apps.packages.serializers import PackageDetailSerializer
+from backend.apps.packages.serializers import PackageDetailSerializer, PackageStatusSerializer
 from backend.apps.projects.models import Project
 from backend.apps.projects.serializers import ProjectUpdateSerializer
 from backend.apps.projects.tasks import refresh_distribution_availability_task
@@ -70,6 +70,37 @@ class DistributionAvailabilityTests(TestCase):
             project=self.project, name='requests', version='2.32.4',
             is_direct_dependency=True, direct_requirements=['requests>=2,<3'],
         )
+
+    def test_newer_distribution_compares_python_versions_for_local_builds(self):
+        serializer = PackageStatusSerializer()
+        self.package.version = '2.9'
+        self.package.distribution_providers = [
+            {**PROVIDER, 'version': '2.10', 'compatible': False},
+        ]
+        with patch.object(serializer, 'get_distribution_stale', return_value=False):
+            self.assertTrue(serializer.get_distribution_newer(self.package))
+            self.package.version = '2.10'
+            self.assertFalse(serializer.get_distribution_newer(self.package))
+            self.package.git_python_version = '2.10rc1'
+            self.assertTrue(serializer.get_distribution_newer(self.package))
+            self.package.distribution_selection = {'provider': PROVIDER}
+            self.assertFalse(serializer.get_distribution_newer(self.package))
+            self.package.distribution_selection = {}
+            self.package.git_python_version = 'invalid'
+            self.assertIsNone(serializer.get_distribution_newer(self.package))
+        with patch.object(serializer, 'get_distribution_stale', return_value=True):
+            self.assertFalse(serializer.get_distribution_newer(self.package))
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_project_package_list_includes_newer_distribution_indicator(self, query, _send):
+        self.package.version = '2.9'
+        self.package.save(update_fields=['version'])
+        query.return_value = {'requests': [{**PROVIDER, 'version': '2.10'}]}
+        refresh_distribution_availability_task.run(self.project.pk)
+        response = self.client.get(f'/api/projects/{self.project.pk}/packages/')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data['packages'][0]['distribution_newer'])
 
     @patch('backend.apps.projects.tasks.refresh_distribution_availability_task.apply_async')
     @patch('backend.reqpm.celery.app.AsyncResult')

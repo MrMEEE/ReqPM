@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { hasCompatibleDistributionCandidate, hasDistributionUpdate, hasIncompatibleDistributionCandidate, hasVersionConflict, matchesPackageFilters } from './packageFilters.js';
+import { hasCompatibleDistributionCandidate, hasDistributionUpdate, hasIncompatibleDistributionCandidate, hasNewerDistribution, hasVersionConflict, matchesPackageFilters } from './packageFilters.js';
 
 const statuses = {
   failed: ['failed'],
@@ -12,6 +12,13 @@ const conflict = {
     { package_id: 2, candidates: [{ reason: 'Version conflict' }] },
   ],
 };
+
+test('filters packages with a newer distribution version', () => {
+  assert.equal(hasNewerDistribution({ distribution_newer: true }), true);
+  assert.equal(matchesPackageFilters({ distribution_newer: true }, ['distribution_newer'], statuses), true);
+  assert.equal(hasNewerDistribution({ distribution_newer: null }), false);
+  assert.equal(matchesPackageFilters({ distribution_newer: false }, ['distribution_newer'], statuses), false);
+});
 
 test('distribution update filter requires a selected RPM with an available update', () => {
   const pkg = { distribution_selection: { provider: { evr: '1-1' } }, distribution_update_available: true };

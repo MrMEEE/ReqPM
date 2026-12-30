@@ -149,12 +149,18 @@ neither they nor their dependents have builds or build history; otherwise review
 the result manually. Unrecorded requirements and Git sources are not assumed
 compatible. The project overview's **Distribution compatible** filter shows
 local packages with a fresh, compatible provider; **Distribution** shows those
-already using a distribution package.
+already using a distribution package. **Distribution newer** shows local
+packages with a fresh provider whose Python version is newer than the local
+version, regardless of compatibility.
 
 After a build completes, waiting packages in the project are reconsidered.
 Only packages whose recorded and previously reported dependency blockers are
 satisfied are queued; version conflicts, missing extras, stale distribution
 checks and failed dependencies remain visible and are not bypassed.
+Project repository changes and metadata refreshes are serialized across
+workers. If an interrupted metadata generator leaves a temporary
+`.repodata` directory, an administrator must verify that no generator is
+running before removing the temporary directory and retrying the update.
 
 Package details and the package lists allow conversion to a verified distribution provider and back.
 The project overview can also convert all currently listed, freshly verified

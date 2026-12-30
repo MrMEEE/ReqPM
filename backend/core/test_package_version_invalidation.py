@@ -1,11 +1,15 @@
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.db import close_old_connections
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from backend.apps.builds.models import BuildJob, BuildQueue
@@ -51,7 +55,7 @@ class PackageVersionInvalidationTests(TestCase):
             'backend.apps.projects.tasks.resolve_dependencies_task.delay',
             'backend.apps.packages.tasks.log_package',
             'backend.apps.packages.tasks.send_package_update',
-            'backend.apps.packages.artifact_cleanup.subprocess.run',
+            'backend.apps.packages.project_repository.subprocess.run',
         ):
             mocker = patch(target)
             mocker.start()
@@ -242,7 +246,7 @@ class PackageVersionInvalidationTests(TestCase):
 
     def test_repository_metadata_failure_is_reported(self):
         with patch(
-            'backend.apps.packages.artifact_cleanup.subprocess.run',
+            'backend.apps.packages.project_repository.subprocess.run',
             side_effect=subprocess.CalledProcessError(1, 'createrepo_c'),
         ):
             response = self.change()
@@ -252,3 +256,87 @@ class PackageVersionInvalidationTests(TestCase):
         self.assertEqual(self.root.version, '1')
         self.assertEqual(self.direct.build_status, 'not_built')
         self.assertIn('Could not remove invalidated build artifacts', self.direct.build_error_message)
+
+    def test_metadata_failure_can_be_retried_after_repo_files_were_removed(self):
+        error = subprocess.CalledProcessError(1, 'createrepo_c', stderr='metadata is locked')
+        with patch('backend.apps.packages.project_repository.subprocess.run', side_effect=error):
+            response = self.change()
+        self.assertEqual(response.status_code, 500)
+        self.assertIn('metadata is locked', str(response.data))
+        with patch('backend.apps.packages.project_repository.subprocess.run') as update:
+            response = self.change()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(update.called)
+
+    def test_cleanup_and_build_updates_hold_project_lock_through_metadata_refresh(self):
+        from backend.apps.packages.artifact_cleanup import wipe_package_build_artifacts_for_rebuild
+        from backend.apps.packages.tasks import _update_project_local_repo
+
+        locked = []
+        calls = []
+
+        @contextmanager
+        def lock(project_id):
+            self.assertEqual(project_id, self.project.pk)
+            self.assertFalse(locked)
+            locked.append(project_id)
+            try:
+                yield
+            finally:
+                locked.pop()
+
+        def refresh(*args, **kwargs):
+            self.assertTrue(locked)
+            calls.append(args[0][-1])
+
+        with patch('backend.apps.packages.version_invalidation.lock_project_builds', lock), \
+             patch('backend.apps.packages.project_repository.subprocess.run', side_effect=refresh):
+            wipe_package_build_artifacts_for_rebuild(self.direct, strict=True)
+            _update_project_local_repo(self.project.pk, [self.unrelated.rpm_path], rhel_version=10)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(locked)
+
+
+@skipUnlessDBFeature('has_select_for_update')
+class ProjectRepositoryLockTests(TransactionTestCase):
+    def test_project_lock_waits_and_does_not_block_another_project(self):
+        from backend.apps.packages.version_invalidation import lock_project_builds
+
+        owner = get_user_model().objects.create_user(username='repo-lock', email='repo-lock@example.com')
+        project = Project.objects.create(name='locked', owner=owner)
+        other = Project.objects.create(name='independent', owner=owner)
+        acquired = threading.Event()
+        release = threading.Event()
+        waiting_acquired = threading.Event()
+
+        def hold():
+            close_old_connections()
+            try:
+                with lock_project_builds(project.pk):
+                    acquired.set()
+                    if not release.wait(10):
+                        raise TimeoutError('Lock test timed out')
+            finally:
+                close_old_connections()
+
+        def wait():
+            close_old_connections()
+            try:
+                with lock_project_builds(project.pk):
+                    waiting_acquired.set()
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(hold)
+            try:
+                self.assertTrue(acquired.wait(5))
+                second = executor.submit(wait)
+                self.assertFalse(waiting_acquired.wait(0.3))
+                with lock_project_builds(other.pk):
+                    self.assertFalse(waiting_acquired.is_set())
+            finally:
+                release.set()
+            first.result(timeout=5)
+            second.result(timeout=5)
+        self.assertTrue(waiting_acquired.is_set())

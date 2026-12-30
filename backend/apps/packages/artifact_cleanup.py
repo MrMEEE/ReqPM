@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 from pathlib import Path
 import logging
 import os
+import re
 
 from django.conf import settings
 
 from backend.apps.packages.artifact_paths import project_repository_root
 from backend.apps.packages.models import PackageBuild
+from backend.apps.packages.project_repository import refresh_project_repository
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,13 @@ def wipe_package_artifacts_for_rebuild(package, reason: str = "") -> dict:
     This is used when metadata changes (version/extras) invalidate previous
     build outputs.
     """
+    from backend.apps.packages.version_invalidation import lock_project_builds
+
+    with lock_project_builds(package.project_id):
+        return _wipe_package_artifacts_for_rebuild_locked(package, reason)
+
+
+def _wipe_package_artifacts_for_rebuild_locked(package, reason: str) -> dict:
     deleted_files = 0
     deleted_dirs = 0
     removed_repo_files = 0
@@ -115,16 +123,7 @@ def wipe_package_artifacts_for_rebuild(package, reason: str = "") -> dict:
                 logger.warning("Could not remove local-repo artifact %s: %s", repo_file, e)
 
         for repo_dir in touched_repo_dirs:
-            try:
-                subprocess.run(
-                    ["createrepo_c", "--update", str(repo_dir)],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-            except Exception as e:
-                logger.warning("Could not refresh repo metadata for %s: %s", repo_dir, e)
+            refresh_project_repository(repo_dir)
 
     PackageBuild.objects.filter(package=package).delete()
 
@@ -146,6 +145,13 @@ def wipe_package_build_artifacts_for_rebuild(package, reason: str = "", *, stric
     Use this for explicit rebuild operations where stale RPM/SRPM outputs must
     be removed immediately, but source archives should stay intact.
     """
+    from backend.apps.packages.version_invalidation import lock_project_builds
+
+    with lock_project_builds(package.project_id):
+        return _wipe_package_build_artifacts_for_rebuild_locked(package, reason, strict=strict)
+
+
+def _wipe_package_build_artifacts_for_rebuild_locked(package, reason: str, *, strict: bool) -> dict:
     deleted_files = 0
     deleted_dirs = 0
     removed_repo_files = 0
@@ -250,6 +256,13 @@ def wipe_package_build_artifacts_for_rebuild(package, reason: str = "", *, stric
 
     project_repo_root = project_repository_root(package.project_id)
     if project_repo_root.exists() and artifact_basenames:
+        if strict:
+            touched_repo_dirs.update(
+                directory for directory in project_repo_root.iterdir()
+                if directory.is_dir() and (
+                    directory.name == "common" or re.fullmatch(r"el\d+", directory.name)
+                )
+            )
         repo_files = (
             (Path(directory) / name for directory, _, filenames in os.walk(project_repo_root)
              for name in filenames if name in artifact_basenames)
@@ -270,18 +283,7 @@ def wipe_package_build_artifacts_for_rebuild(package, reason: str = "", *, stric
                 logger.warning("Could not remove local-repo artifact %s: %s", repo_file, e)
 
         for repo_dir in touched_repo_dirs:
-            try:
-                subprocess.run(
-                    ["createrepo_c", "--update", str(repo_dir)],
-                    check=strict,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-            except Exception as e:
-                if strict:
-                    raise
-                logger.warning("Could not refresh repo metadata for %s: %s", repo_dir, e)
+            refresh_project_repository(repo_dir)
 
     PackageBuild.objects.filter(package=package).delete()
 

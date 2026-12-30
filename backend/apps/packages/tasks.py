@@ -183,6 +183,7 @@ def send_package_update(package_id: int):
                         'distribution_error': package.distribution_error,
                         'distribution_stale': status_serializer.get_distribution_stale(package),
                         'distribution_usable': status_serializer.get_distribution_usable(package),
+                        'distribution_newer': status_serializer.get_distribution_newer(package),
                         'build_started_at': package.build_started_at.isoformat() if package.build_started_at else None,
                         'build_completed_at': package.build_completed_at.isoformat() if package.build_completed_at else None,
                         'build_error_message': package.build_error_message,
@@ -1421,11 +1422,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
 
             # Ensure all already-built packages in this project are available
             # as build dependencies by pointing mock at the project-local repo.
-            try:
-                local_repo_dir = _update_project_local_repo(project.id, [], rhel_version=rhel_version)
-            except Exception as e:
-                logger.warning(f"Could not prepare project local repo for {package.name}: {e}")
-                local_repo_dir = None
+            local_repo_dir = _update_project_local_repo(project.id, [], rhel_version=rhel_version)
 
             if local_repo_dir and Path(local_repo_dir).exists():
                 package.build_dependency_repo_url = f"file://{Path(local_repo_dir).resolve()}"
@@ -1726,6 +1723,8 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                     log_package(package_id, 'info', "RPMs added to project local repo")
                 except Exception as e:
                     logger.warning(f"Could not update project local repo after build of {package.name}: {e}")
+                    log_package(package_id, 'error', f"Could not update project local repo: {e}")
+                    raise
 
             log_project(project.id, 'info', f"Build completed for {package.name}")
             log_package(package_id, 'info', f"Build completed successfully")
@@ -5011,13 +5010,13 @@ def _update_project_local_repo_locked(project_id: int, rpm_paths: list, rhel_ver
     """
     import re
     import shutil
-    import subprocess
     import hashlib
     from pathlib import Path
     from django.conf import settings
     from backend.apps.packages.models import Package
 
     from backend.apps.packages.artifact_paths import project_repository_root
+    from backend.apps.packages.project_repository import refresh_project_repository
     base = project_repository_root(project_id)
 
     def _repo_dir_for_version(ver):
@@ -5096,15 +5095,7 @@ def _update_project_local_repo_locked(project_id: int, rpm_paths: list, rhel_ver
 
     # Rebuild repo metadata for every affected directory
     for repo_dir in dirs_to_update:
-        try:
-            result = subprocess.run(
-                ['createrepo_c', '--update', str(repo_dir)],
-                capture_output=True, text=True, timeout=120,
-            )
-            if result.returncode != 0:
-                logger.warning(f"createrepo_c failed for {repo_dir}: {result.stderr}")
-        except Exception as e:
-            logger.warning(f"createrepo_c exception for {repo_dir}: {e}")
+        refresh_project_repository(repo_dir)
 
     return str(primary_dir)
 

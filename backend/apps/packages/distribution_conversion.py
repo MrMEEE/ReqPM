@@ -252,7 +252,9 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
             try:
                 wipe_package_build_artifacts_for_rebuild(package, reason='distribution-conversion', strict=True)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                reset_package_build_state(package)
+                package.build_status = 'not_built'
+                package.build_error_message = f'Could not remove build artifacts: {exc}'[:2000]
+                package.save(update_fields=['build_status', 'build_error_message'])
                 errors.append(f'{package.name}: {exc}')
             else:
                 reset_package_build_state(package)

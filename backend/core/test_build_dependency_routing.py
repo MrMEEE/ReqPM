@@ -634,6 +634,20 @@ class BuildDependencyRoutingTests(TestCase):
         self.assertEqual(self.dependency.build_status, 'pending')
         self.queue.assert_called_once_with(self.dependency.id)
 
+    def test_repository_failure_does_not_queue_waiting_dependents(self):
+        self.dependency.build_status = 'waiting_for_deps'
+        self.dependency.save(update_fields=['build_status'])
+        PackageDependency.objects.create(package=self.dependency, depends_on=self.package)
+        self.builder.build_rpm.return_value = BuildResult(success=True, rpm_paths=['demo.rpm'])
+
+        with patch.object(tasks, '_update_project_local_repo', side_effect=[None, RuntimeError('metadata failed')]):
+            self.run_build()
+        self.dependency.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'failed')
+        self.assertIn('metadata failed', self.package.build_error_message)
+        self.assertEqual(self.dependency.build_status, 'waiting_for_deps')
+        self.queue.assert_not_called()
+
     def test_completion_reconsiders_explicit_inferred_and_transitive_waiters(self):
         self.prepare_waiting_package()
         inferred = Package.objects.create(

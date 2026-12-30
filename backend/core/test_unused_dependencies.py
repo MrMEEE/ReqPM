@@ -126,7 +126,7 @@ class UnusedDependencyTests(TestCase):
         parent.rpm_path = str(rpm)
         parent.save(update_fields=['rpm_path'])
         with patch('backend.apps.projects.tasks.scan_unused_dependencies_task.delay'), \
-             patch('backend.apps.packages.artifact_cleanup.subprocess.run') as update_repo:
+             patch('backend.apps.packages.project_repository.subprocess.run') as update_repo:
             response = self.client.post(self.review_url, {'decision': 'remove', 'package_ids': [child.pk]}, format='json')
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data['detail'], '2 package(s) removed.')
