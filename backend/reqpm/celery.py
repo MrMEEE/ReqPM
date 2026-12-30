@@ -64,7 +64,8 @@ def reset_orphaned_builds(sender=None, **kwargs):
 
     Build worker: reset packages that were actively building when the worker
     died, plus pending rows that already had a recorded start time (plain
-    queued pending builds must survive restarts), and clear the build slots.
+    queued pending builds must survive restarts). Kubernetes workers preserve
+    builds and slots still owned by another worker, including draining workers.
     Tasks worker: clear the fetch/spec slots.
     """
     import logging
@@ -87,17 +88,29 @@ def reset_orphaned_builds(sender=None, **kwargs):
         django.setup()
         from backend.apps.packages.models import Package
         from django.db.models import Q
+        from backend.apps.builds.concurrency import limiter
+        kubernetes_builds = settings.REQPM.get('BUILD_EXECUTOR') == 'kubernetes'
+        active_package_ids = set()
+        if kubernetes_builds:
+            from backend.plugins.builders.pod import active_build_package_ids
+            active_package_ids = active_build_package_ids(exclude_worker=os.getenv('POD_NAME'))
+            for worker_tasks in (app.control.inspect(timeout=5).active() or {}).values():
+                for task in worker_tasks:
+                    if (task.get('name') == 'backend.apps.packages.tasks.build_single_package_task'
+                            and task.get('args')):
+                        active_package_ids.add(task['args'][0])
+            limiter.preserve_build_slots(active_package_ids)
         # Only reset packages that were actively running when the worker died.
         # Plain queued 'pending' rows are legitimate backlog and should survive
         # a worker restart. 'waiting_for_deps' is also intentional queued state.
         stuck = Package.objects.filter(
             Q(build_status='building') | Q(build_status='fixing', autofix_context={}),
-        )
+        ).exclude(pk__in=active_package_ids)
         stuck_pending_started = Package.objects.filter(
             build_status='pending',
             build_started_at__isnull=False,
             autofix_context={},
-        )
+        ).exclude(pk__in=active_package_ids)
         count = stuck.count()
         count += stuck_pending_started.count()
         if count:
@@ -116,11 +129,16 @@ def reset_orphaned_builds(sender=None, **kwargs):
                 ])
             logger.warning(f"Reset {count} orphaned builds on worker startup: {ids}")
 
-        from backend.apps.builds.concurrency import limiter
-        limiter.clear_all()
-        logger.info("Cleared build concurrency semaphore on worker startup")
+        if kubernetes_builds:
+            logger.info("Preserved build slots for active packages on worker startup: %s", sorted(active_package_ids))
+        else:
+            limiter.clear_all()
+            logger.info("Cleared build concurrency semaphore on worker startup")
     except Exception as e:
         logger.error(f"Failed to reset orphaned builds: {e}")
+        if owns_builds and settings.REQPM.get('BUILD_EXECUTOR') == 'kubernetes':
+            from celery.exceptions import WorkerShutdown
+            raise WorkerShutdown(1) from e
 
 
 # Load task modules from all registered Django apps.

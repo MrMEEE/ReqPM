@@ -163,6 +163,17 @@ class JobConcurrencyLimiter:
     def get_active_count(self):
         """Get number of currently active jobs"""
         return self.redis_client.scard(self.semaphore_key)
+
+    def preserve_build_slots(self, package_ids):
+        """Restore and renew slots for builds confirmed to be executing."""
+        jobs = [f'build_package_{pk}' for pk in package_ids]
+        if not jobs:
+            return
+        pipe = self.redis_client.pipeline()
+        pipe.sadd(self.semaphore_key, *jobs)
+        pipe.expire(self.semaphore_key, self.lock_timeout)
+        pipe.srem(self.orphan_suspect_key, *jobs)
+        pipe.execute()
     
     # Slot job-id prefix -> Celery task whose first argument is the id suffix.
     SLOT_OWNER_TASKS = (

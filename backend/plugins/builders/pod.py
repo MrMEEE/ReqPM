@@ -37,7 +37,27 @@ def _clients():
     from kubernetes import client, config
 
     config.load_incluster_config()
-    return os.environ['POD_NAMESPACE'], client.CoreV1Api()
+    namespace = os.environ.get('POD_NAMESPACE') or Path(
+        '/var/run/secrets/kubernetes.io/serviceaccount/namespace',
+    ).read_text().strip()
+    return namespace, client.CoreV1Api()
+
+
+def active_build_package_ids(exclude_worker=None):
+    """Include builds whose draining worker no longer answers Celery inspect."""
+    namespace, core = _clients()
+    packages = set()
+    for build in core.list_namespaced_pod(
+        namespace, label_selector=f'app=reqpm-build,{PACKAGE_LABEL}',
+    ).items:
+        if build.metadata.deletion_timestamp or build.status.phase not in ('Pending', 'Running'):
+            continue
+        if exclude_worker and any(
+            owner.name == exclude_worker for owner in build.metadata.owner_references or []
+        ):
+            continue
+        packages.add(int(build.metadata.labels[PACKAGE_LABEL]))
+    return packages
 
 
 def pod_name(srpm_path):

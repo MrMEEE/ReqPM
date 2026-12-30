@@ -67,6 +67,16 @@ class WorkerQueueRoutingTests(TestCase):
 
 
 class SeparateSlotTests(TestCase):
+    def test_confirmed_builds_restore_slots_and_remove_orphan_suspicions(self):
+        with patch.object(limiter, 'redis_client') as redis:
+            limiter.preserve_build_slots({62})
+        pipe = redis.pipeline.return_value
+        pipe.sadd.assert_called_once_with(limiter.semaphore_key, 'build_package_62')
+        pipe.expire.assert_called_once_with(limiter.semaphore_key, limiter.lock_timeout)
+        pipe.srem.assert_called_once_with(limiter.orphan_suspect_key, 'build_package_62')
+        pipe.delete.assert_not_called()
+        pipe.execute.assert_called_once()
+
     def test_fetch_and_spec_slots_are_independent_of_build_slots(self):
         self.assertNotEqual(limiter.semaphore_key, task_limiter.semaphore_key)
         self.assertNotEqual(limiter.orphan_suspect_key, task_limiter.orphan_suspect_key)
@@ -141,6 +151,43 @@ class WorkerStartupResetTests(TestCase):
         self.assertEqual(self.package.build_status, 'not_built')
         clear_builds.assert_called_once()
         clear_tasks.assert_not_called()
+
+    def test_kubernetes_worker_preserves_draining_build_and_resets_actual_orphan(self):
+        orphan = Package.objects.create(
+            project=self.package.project, name='orphan', build_status='building',
+        )
+        with override_settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
+                patch('backend.plugins.builders.pod.active_build_package_ids', return_value={self.package.pk}), \
+                patch.object(app.control, 'inspect') as inspect, \
+                patch.object(limiter, 'preserve_build_slots') as preserve:
+            inspect.return_value.active.return_value = {'tasks@host': []}
+            clear_builds, _ = self._start(_sender('builds'))
+        self.assertEqual(self.package.build_status, 'building')
+        orphan.refresh_from_db()
+        self.assertEqual(orphan.build_status, 'not_built')
+        preserve.assert_called_once_with({self.package.pk})
+        clear_builds.assert_not_called()
+
+    def test_kubernetes_worker_preserves_build_still_preparing_its_pod(self):
+        with override_settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
+                patch('backend.plugins.builders.pod.active_build_package_ids', return_value=set()), \
+                patch.object(app.control, 'inspect') as inspect, \
+                patch.object(limiter, 'preserve_build_slots') as preserve:
+            inspect.return_value.active.return_value = {'builds@other': [{
+                'name': tasks.build_single_package_task.name, 'args': [self.package.pk],
+            }]}
+            self._start(_sender('builds'))
+        self.assertEqual(self.package.build_status, 'building')
+        preserve.assert_called_once_with({self.package.pk})
+
+    def test_kubernetes_worker_refuses_to_start_if_live_build_discovery_fails(self):
+        from celery.exceptions import WorkerShutdown
+        with override_settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
+                patch('backend.plugins.builders.pod.active_build_package_ids', side_effect=OSError('API unavailable')):
+            with self.assertRaises(WorkerShutdown):
+                self._start(_sender('builds'))
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'building')
 
     def test_build_worker_restart_preserves_dedicated_ai_fix(self):
         self.package.build_status = 'fixing'

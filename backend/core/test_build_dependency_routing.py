@@ -888,6 +888,16 @@ class BuildDependencyRoutingTests(TestCase):
             }]})
         self.ai_queue.assert_not_called()
 
+    def test_monitor_keeps_draining_pod_build_out_of_orphan_reclamation(self):
+        with self.settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
+                patch('backend.plugins.builders.pod.active_build_package_ids', return_value={self.package.pk}), \
+                patch('backend.apps.builds.concurrency.limiter.preserve_build_slots') as preserve, \
+                patch('backend.apps.builds.concurrency.limiter.reclaim_orphaned_slots') as reclaim, \
+                patch('backend.apps.builds.concurrency.task_limiter.reclaim_orphaned_slots'):
+            self.run_monitor(active={'tasks@host': []})
+        preserve.assert_called_once_with({self.package.pk})
+        self.assertIn(self.package.pk, reclaim.call_args.args[0][tasks.build_single_package_task.name])
+
     def test_missing_import_or_compiler_remains_eligible_for_spec_fix(self):
         for log in (
             "ModuleNotFoundError: No module named 'cython'",

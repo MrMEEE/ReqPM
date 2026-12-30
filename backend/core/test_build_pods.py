@@ -38,6 +38,24 @@ def _worker():
 
 
 class BuildPodTests(SimpleTestCase):
+    def test_active_build_discovery_includes_draining_workers_but_not_own_or_finished_pods(self):
+        def build(pk, phase='Running', owner='old-worker', deleting=None):
+            return SimpleNamespace(
+                metadata=SimpleNamespace(
+                    labels={pod.PACKAGE_LABEL: str(pk)}, deletion_timestamp=deleting,
+                    owner_references=[SimpleNamespace(name=owner)],
+                ),
+                status=SimpleNamespace(phase=phase),
+            )
+        core = mock.Mock()
+        core.list_namespaced_pod.return_value.items = [
+            build(1), build(2, 'Pending'), build(3, 'Succeeded'),
+            build(4, owner='new-worker'), build(5, deleting='now'),
+        ]
+        with mock.patch.object(pod, '_clients', return_value=('reqpm', core)):
+            self.assertEqual(pod.active_build_package_ids(exclude_worker='new-worker'), {1, 2})
+            self.assertEqual(pod.active_build_package_ids(), {1, 2, 4})
+
     def test_pod_name_contains_the_package_and_is_a_valid_name(self):
         name = pod.pod_name('/x/python3-Azure_Key.Vault-4.10.0-1.el10.src.rpm')
 

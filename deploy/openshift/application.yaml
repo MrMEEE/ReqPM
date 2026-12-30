@@ -173,7 +173,7 @@ objects:
     kind: Deployment
     metadata: {name: reqpm-builds}
     spec:
-      replicas: 1
+      replicas: 2
       strategy: {type: Recreate}
       selector: {matchLabels: {app: reqpm-builds}}
       template:

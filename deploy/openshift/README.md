@@ -7,11 +7,23 @@ release-test pods require the privileged SCC. Only deploy this in a trusted,
 isolated project: builds and test containers execute package-provided code.
 
 The included storage configuration uses `nfs-backup` for results and `nfs-temp`
-for shared scratch. Web, builds, tasks, projects, AI and beat run as separate
-single-replica deployments. The `reqpm-work` PVC survives pod restarts; it is
+for shared scratch. Web, tasks, projects, AI and beat run as separate
+single-replica deployments; builds has two orchestration replicas sharing the
+global build limit. The `reqpm-work` PVC survives pod restarts; it is
 not backed up and must be deleted explicitly when no longer needed. Mock's
 cache and GPG key checkout remain pod-local. Restarting the builds deployment interrupts active
 builds.
+
+When replacing a draining build worker, start its replacement before terminating
+the old pod. Kubernetes build pods and responding Celery tasks preserve their
+package state and shared build slots, so the replacement can use spare capacity
+without restarting active builds. The periodic monitor renews slots for live
+build pods even when a draining worker no longer answers Celery inspection.
+The two orchestration replicas do not double **Maximum Concurrent Builds**:
+both acquire slots from the same global semaphore.
+If live build discovery fails, a new Kubernetes build worker refuses to start
+rather than risking duplicate builds. Do not delete the old worker pod until
+its builds finish: build pods are owned by it and are garbage-collected with it.
 
 ## Build pods
 

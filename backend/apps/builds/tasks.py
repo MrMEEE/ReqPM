@@ -817,6 +817,20 @@ def monitor_pending_work():
     reserved_tasks = inspector.reserved() or {}
     scheduled_tasks = inspector.scheduled() or {}
 
+    if settings.REQPM.get('BUILD_EXECUTOR') == 'kubernetes':
+        try:
+            from backend.plugins.builders.pod import active_build_package_ids
+            from backend.apps.builds.concurrency import limiter
+            pod_package_ids = active_build_package_ids()
+            limiter.preserve_build_slots(pod_package_ids)
+        except Exception:
+            logger.exception("Could not verify live build pods; skipping recovery to preserve active builds")
+            return 0
+        active_tasks['kubernetes-build-pods'] = [
+            {'name': 'backend.apps.packages.tasks.build_single_package_task', 'args': [pk]}
+            for pk in pod_package_ids
+        ]
+
     try:
         with current_app.connection_for_read() as connection:
             queue = connection.default_channel.queue_declare(queue='builds', passive=True)
