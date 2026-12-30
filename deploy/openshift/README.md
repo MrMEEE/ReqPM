@@ -137,3 +137,5 @@ confirm **Update & Rebuild** to select the new RPM and queue all direct and
 transitive locally built dependents for rebuilding. Distribution-provided
 dependents retain their selection and are not rebuilt. Active builds block
 updates; stale availability must be refreshed first.
+The update flag retains a database default so existing workers can still insert
+packages while a migration and worker rollout overlap.

@@ -95,7 +95,7 @@ class Package(models.Model):
     distribution_config = models.JSONField(default=dict, blank=True)
     distribution_input_hash = models.CharField(max_length=64, blank=True)
     distribution_selection = models.JSONField(default=dict, blank=True)
-    distribution_update_available = models.BooleanField(default=False, db_index=True)
+    distribution_update_available = models.BooleanField(default=False, db_default=False, db_index=True)
     distribution_auto_select_pending = models.BooleanField(default=False)
     git_requirement = models.TextField(
         blank=True,

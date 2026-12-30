@@ -6,6 +6,7 @@ from unittest.mock import patch, PropertyMock
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import connection
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
@@ -191,6 +192,23 @@ class DistributionConversionTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['count'], 1)
         self.assertEqual(response.data['results'][0]['id'], self.package.pk)
+
+    def test_old_workers_can_insert_packages_without_the_new_update_column(self):
+        legacy = Package(project=self.project, name='legacy-worker-package')
+        fields = [
+            field for field in Package._meta.local_concrete_fields
+            if field.name not in ('id', 'distribution_update_available')
+        ]
+        columns = ', '.join(connection.ops.quote_name(field.column) for field in fields)
+        placeholders = ', '.join(['%s'] * len(fields))
+        values = [
+            field.get_db_prep_save(field.pre_save(legacy, add=True), connection)
+            for field in fields
+        ]
+        table = connection.ops.quote_name(Package._meta.db_table)
+        with connection.cursor() as cursor:
+            cursor.execute(f'INSERT INTO {table} ({columns}) VALUES ({placeholders})', values)
+        self.assertFalse(Package.objects.get(name=legacy.name).distribution_update_available)
 
     def test_refreshed_compatible_provider_resumes_waiters_after_graph_change(self):
         provider = self.scan()
