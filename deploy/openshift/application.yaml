@@ -121,8 +121,8 @@ objects:
     metadata:
       name: reqpm
     spec:
-      replicas: 1
-      strategy: {type: Recreate}
+      replicas: 2
+      strategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 0, maxSurge: 1}}
       selector: {matchLabels: {app: reqpm}}
       template:
         metadata: {labels: {app: reqpm}}
@@ -130,6 +130,13 @@ objects:
           serviceAccountName: reqpm-runtime
           automountServiceAccountToken: false
           terminationGracePeriodSeconds: 60
+          affinity:
+            podAntiAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  podAffinityTerm:
+                    labelSelector: {matchLabels: {app: reqpm}}
+                    topologyKey: kubernetes.io/hostname
           initContainers:
             - name: migrate
               image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-server:latest
@@ -161,9 +168,10 @@ objects:
               env: [{name: REQPM_COMPONENT, value: web}]
               ports: [{name: http, containerPort: 8080}]
               volumeMounts: *applicationMounts
-              readinessProbe: {tcpSocket: {port: http}, periodSeconds: 10}
-              livenessProbe: {tcpSocket: {port: http}, initialDelaySeconds: 30, periodSeconds: 20}
-              resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 2Gi}}
+              startupProbe: {tcpSocket: {port: http}, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 30}
+              readinessProbe: {tcpSocket: {port: http}, periodSeconds: 10, timeoutSeconds: 5}
+              livenessProbe: {tcpSocket: {port: http}, periodSeconds: 20, timeoutSeconds: 5, failureThreshold: 6}
+              resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 2Gi}}
           volumes: &applicationVolumes
             - name: work
               persistentVolumeClaim: {claimName: reqpm-work}
@@ -368,18 +376,26 @@ objects:
         image.openshift.io/triggers: >-
           [{"from":{"kind":"ImageStreamTag","name":"reqpm-frontend:latest"},"fieldPath":"spec.template.spec.containers[?(@.name==\"frontend\")].image"}]
     spec:
-      replicas: 1
+      replicas: 2
+      strategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 0, maxSurge: 1}}
       selector: {matchLabels: {app: reqpm-frontend}}
       template:
         metadata: {labels: {app: reqpm-frontend}}
         spec:
           automountServiceAccountToken: false
+          affinity:
+            podAntiAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  podAffinityTerm:
+                    labelSelector: {matchLabels: {app: reqpm-frontend}}
+                    topologyKey: kubernetes.io/hostname
           containers:
             - name: frontend
               image: image-registry.openshift-image-registry.svc:5000/${NAMESPACE}/reqpm-frontend:latest
               ports: [{name: http, containerPort: 8080}]
-              readinessProbe: {httpGet: {path: /, port: http}, periodSeconds: 10}
-              livenessProbe: {httpGet: {path: /, port: http}, initialDelaySeconds: 15, periodSeconds: 20}
+              readinessProbe: {httpGet: {path: /, port: http}, periodSeconds: 10, timeoutSeconds: 5}
+              livenessProbe: {httpGet: {path: /, port: http}, initialDelaySeconds: 15, periodSeconds: 20, timeoutSeconds: 5, failureThreshold: 6}
               resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 512Mi}}
   - apiVersion: v1
     kind: Service

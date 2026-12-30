@@ -112,6 +112,12 @@ rebuilding the server image, and restart the AI deployment after rebuilding its
 image. Migrations run in the web deployment; workers wait for the web service.
 Back up persistent data and secrets before upgrading.
 
+The web API and frontend each run two replicas, preferably on separate nodes,
+with rolling updates that retain available replicas. Their probes tolerate
+short node stalls, but sustained node overload or DNS failures still require
+cluster attention. Both application workspace volumes must support
+`ReadWriteMany` for web replicas on different nodes.
+
 The AI controller scales `reqpm-ai` to one replica when the AI fixer is enabled
 or AI work is queued or running. Otherwise it scales the deployment to zero.
 An administrator's **Test AI Backend** request starts it on demand, even if the

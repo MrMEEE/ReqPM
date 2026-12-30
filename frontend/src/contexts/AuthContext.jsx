@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect } from 'react';
+import { createContext, useCallback, useContext, useState, useEffect } from 'react';
 import { authAPI } from '../lib/api';
 import { useQueryClient } from '@tanstack/react-query';
 
@@ -7,9 +7,10 @@ const AuthContext = createContext(null);
 export const AuthProvider = ({ children }) => {
   const queryClient = useQueryClient();
   const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => Boolean(localStorage.getItem('access_token')));
+  const [sessionError, setSessionError] = useState(false);
 
-  useEffect(() => {
+  const restoreSession = useCallback(() => {
     const token = localStorage.getItem('access_token');
     if (token) {
       // Fetch user profile with permissions
@@ -25,18 +26,34 @@ export const AuthProvider = ({ children }) => {
             last_name: response.data.last_name,
           });
         })
-        .catch(() => {
-          // Token invalid, clear storage
-          authAPI.logout();
-          setUser(null);
+        .catch(error => {
+          if (error.response?.status === 401 ||
+              (!localStorage.getItem('access_token') && !localStorage.getItem('refresh_token'))) {
+            authAPI.logout();
+            setUser(null);
+          } else {
+            setSessionError(true);
+          }
         })
         .finally(() => {
           setLoading(false);
         });
-    } else {
-      setLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    restoreSession();
+  }, [restoreSession]);
+
+  const retrySession = () => {
+    if (!localStorage.getItem('access_token')) {
+      logout();
+      return;
+    }
+    setLoading(true);
+    setSessionError(false);
+    restoreSession();
+  };
 
   const login = async (username, password) => {
     const response = await authAPI.login(username, password);
@@ -57,6 +74,7 @@ export const AuthProvider = ({ children }) => {
       first_name: profileResponse.data.first_name,
       last_name: profileResponse.data.last_name,
     });
+    setSessionError(false);
     
     return response.data;
   };
@@ -65,6 +83,7 @@ export const AuthProvider = ({ children }) => {
     queryClient.clear();
     authAPI.logout();
     setUser(null);
+    setSessionError(false);
   };
 
   const register = async (data) => {
@@ -73,7 +92,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   return (
-    <AuthContext.Provider value={{ user, login, logout, register, loading }}>
+    <AuthContext.Provider value={{ user, login, logout, register, loading, sessionError, retrySession }}>
       {children}
     </AuthContext.Provider>
   );
