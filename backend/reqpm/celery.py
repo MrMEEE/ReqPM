@@ -165,7 +165,7 @@ app.conf.beat_schedule = {
     },
     'refresh-distribution-availability': {
         'task': 'backend.apps.projects.tasks.refresh_all_distribution_availability_task',
-        'schedule': crontab(minute='0', hour='4'),
+        'schedule': crontab(minute='0', hour='*/3'),
     },
     'cleanup-old-repos': {
         'task': 'backend.apps.projects.tasks.cleanup_old_repos_task',

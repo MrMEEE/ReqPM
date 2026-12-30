@@ -9,11 +9,32 @@ from backend.apps.packages.models import (
 from backend.apps.users.serializers import UserSerializer
 
 
+def _distribution_blocker_reason(package):
+    from backend.apps.packages.distribution_conversion import _same_provider, snapshot_stale
+
+    if package.distribution_error:
+        return 'Distribution availability check failed; refresh required'
+    if snapshot_stale(package):
+        return 'Distribution availability is stale; refresh required'
+    selected = package.distribution_selection.get('provider', {})
+    provider = next(
+        (item for item in package.distribution_providers if _same_provider(item, selected)),
+        None,
+    )
+    if not provider:
+        return 'Selected distribution RPM is no longer available'
+    reasons = provider.get('compatibility_reasons') or provider.get('rpm_compatibility_reasons') or []
+    if reasons:
+        return 'Distribution provider incompatible: ' + '; '.join(reasons)
+    return 'Distribution provider requires review'
+
+
 def _collect_dependency_blockers(package, node_cache):
     """Include blockers of waiting dependencies, visiting each package once."""
     from backend.apps.packages.tasks import (
         _analyze_missing_item_resolution, _normalize_dep_names,
         _is_self_dependency_item, _satisfies_dep_version_constraint, _built_for_rhel,
+        _dependency_relation_blocker,
     )
     from backend.apps.packages.distribution_conversion import dependency_satisfied
 
@@ -57,7 +78,7 @@ def _collect_dependency_blockers(package, node_cache):
                 if dep.pk == current.pk or dep.name.lower() not in names:
                     continue
                 if dep.distribution_selection and not dependency_satisfied(dep):
-                    reason = 'Distribution provider requires review'
+                    reason = _distribution_blocker_reason(dep)
                 elif not _satisfies_dep_version_constraint(
                     item, dep.distribution_selection.get('provider', {}).get('version')
                     or dep.git_python_version or dep.version,
@@ -85,8 +106,11 @@ def _collect_dependency_blockers(package, node_cache):
                 relations = relations.select_related('depends_on__project')
             for relation in relations:
                 dep = relation.depends_on
-                if dependency_satisfied(dep):
+                reason = _dependency_relation_blocker(relation, current.project)
+                if not reason:
                     continue
+                if reason == 'Distribution provider requires review':
+                    reason = _distribution_blocker_reason(dep)
                 blockers.append({
                     'package_id': current.pk, 'package_name': current.name,
                     'requirement': relation.version_constraint or dep.name,
@@ -94,7 +118,7 @@ def _collect_dependency_blockers(package, node_cache):
                         'id': dep.pk, 'name': dep.name,
                         'version': dep.distribution_selection.get('provider', {}).get('version') or dep.version,
                         'build_status': dep.build_status,
-                        'reason': 'Distribution provider requires review' if dep.distribution_selection else 'Dependency is not built',
+                        'reason': reason,
                     }],
                 })
                 queue.append(dep)

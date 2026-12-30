@@ -253,7 +253,42 @@ class DistributionConversionTests(TestCase):
         Package.objects.filter(pk=self.package.pk).update(distribution_error='repository unavailable')
         blocker = get_dependency_blockers(self.consumer)[0]['candidates'][0]
         self.assertEqual(blocker['version'], PROVIDER['version'])
-        self.assertEqual(blocker['reason'], 'Distribution provider requires review')
+        self.assertEqual(blocker['reason'], 'Distribution availability check failed; refresh required')
+
+    def test_waiting_blocker_identifies_stale_distribution_availability(self):
+        from backend.apps.packages.serializers import get_dependency_blockers
+
+        self.assertEqual(self.convert(self.scan()).status_code, 200)
+        self.consumer.build_status = 'waiting_for_deps'
+        self.consumer.save(update_fields=['build_status'])
+        Package.objects.filter(pk=self.package.pk).update(
+            distribution_checked_at=timezone.now() - timedelta(hours=7),
+        )
+        blocker = get_dependency_blockers(self.consumer)[0]['candidates'][0]
+        self.assertEqual(blocker['reason'], 'Distribution availability is stale; refresh required')
+
+    def test_waiting_blocker_explains_fresh_distribution_version_conflict(self):
+        from backend.apps.packages.serializers import get_dependency_blockers
+
+        self.assertEqual(self.convert(self.scan()).status_code, 200)
+        self.consumer.build_status = 'waiting_for_deps'
+        self.consumer.save(update_fields=['build_status'])
+        self.relation.version_constraint = 'requests>=3'
+        self.relation.save(update_fields=['version_constraint'])
+        self.scan()
+        blocker = get_dependency_blockers(self.consumer)[0]['candidates'][0]
+        self.assertIn('Distribution provider incompatible:', blocker['reason'])
+        self.assertIn('requests>=3', blocker['reason'])
+
+    def test_forced_provider_with_valid_override_does_not_block_waiter(self):
+        from backend.apps.packages.serializers import get_dependency_blockers
+
+        self.relation.version_constraint = 'requests>=3'
+        self.relation.save(update_fields=['version_constraint'])
+        self.assertEqual(self.convert(self.scan(), force=True).status_code, 200)
+        self.consumer.build_status = 'waiting_for_deps'
+        self.consumer.save(update_fields=['build_status'])
+        self.assertEqual(get_dependency_blockers(self.consumer), [])
 
     def test_conversion_preserves_distribution_selected_dependents_with_build_history(self):
         consumer_provider = {
@@ -344,7 +379,7 @@ class DistributionConversionTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(len(response.data['converted']), 2)
         self.assertEqual(response.data['failed'], [])
-        self.assertEqual(trigger.call_count, 2)
+        self.assertEqual(trigger.call_count, 1)
 
     def test_bulk_conversion_requires_confirmation_and_project_membership(self):
         self.scan()

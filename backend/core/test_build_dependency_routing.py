@@ -615,7 +615,112 @@ class BuildDependencyRoutingTests(TestCase):
 
     def test_dependency_completion_marks_ready_waiter_pending(self):
         self.prepare_waiting_package()
-        tasks.trigger_waiting_builds(self.dependency.id)
+        with self.captureOnCommitCallbacks(execute=True):
+            tasks.trigger_waiting_builds(self.dependency.id)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'pending')
+        self.queue.assert_called_once_with(self.package.id)
+
+    def test_successful_build_reconsiders_its_waiting_dependents(self):
+        self.dependency.build_status = 'waiting_for_deps'
+        self.dependency.save(update_fields=['build_status'])
+        PackageDependency.objects.create(package=self.dependency, depends_on=self.package)
+        self.builder.build_rpm.return_value = BuildResult(success=True, rpm_paths=['demo.rpm'])
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.run_build()
+        self.dependency.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'completed')
+        self.assertEqual(self.dependency.build_status, 'pending')
+        self.queue.assert_called_once_with(self.dependency.id)
+
+    def test_completion_reconsiders_explicit_inferred_and_transitive_waiters(self):
+        self.prepare_waiting_package()
+        inferred = Package.objects.create(
+            project=self.project, name='inferred', build_status='dep_build_pending',
+            analyzed_errors=[{'category': 'Missing Packages', 'items': ['python3dist(cython) >= 3']}],
+        )
+        transitive = Package.objects.create(project=self.project, name='transitive', build_status='waiting_for_deps')
+        PackageDependency.objects.create(package=transitive, depends_on=self.package)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            tasks.trigger_waiting_builds(self.dependency.id)
+            tasks.trigger_waiting_builds(self.dependency.id)
+        self.package.refresh_from_db()
+        inferred.refresh_from_db()
+        transitive.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'pending')
+        self.assertEqual(inferred.build_status, 'pending')
+        self.assertEqual(transitive.build_status, 'waiting_for_deps')
+        self.assertCountEqual([call.args[0] for call in self.queue.call_args_list], [self.package.id, inferred.id])
+
+        self.package.build_status = 'completed'
+        self.package.save(update_fields=['build_status'])
+        with self.captureOnCommitCallbacks(execute=True):
+            tasks.trigger_waiting_builds(self.package.id)
+        transitive.refresh_from_db()
+        self.assertEqual(transitive.build_status, 'pending')
+        self.assertEqual(self.queue.call_args.args, (transitive.id,))
+
+    def test_waiter_is_not_queued_while_an_inferred_dependency_is_unresolved(self):
+        self.prepare_waiting_package()
+        other = Package.objects.create(project=self.project, name='other', version='1', build_status='not_built')
+        self.package.analyzed_errors = [{
+            'category': 'Missing Packages', 'items': ['python3dist(other) >= 2'],
+        }]
+        self.package.save(update_fields=['analyzed_errors'])
+
+        with self.captureOnCommitCallbacks(execute=True):
+            tasks.trigger_waiting_builds(self.dependency.id)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'waiting_for_deps')
+        self.queue.assert_not_called()
+
+        other.build_status = 'completed'
+        other.save(update_fields=['build_status'])
+        with self.captureOnCommitCallbacks(execute=True):
+            tasks.trigger_waiting_builds(other.id)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'waiting_for_deps')
+        self.queue.assert_not_called()
+
+        other.version = '2'
+        other.save(update_fields=['version'])
+        with self.captureOnCommitCallbacks(execute=True):
+            tasks.trigger_waiting_builds(other.id)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'pending')
+        self.queue.assert_called_once_with(self.package.id)
+
+    def test_completed_dependency_with_wrong_version_remains_a_visible_blocker(self):
+        from backend.apps.packages.serializers import get_dependency_blockers
+
+        self.prepare_waiting_package()
+        relation = self.package.dependencies.get(depends_on=self.dependency)
+        relation.version_constraint = 'cython>=4'
+        relation.save(update_fields=['version_constraint'])
+        with self.captureOnCommitCallbacks(execute=True):
+            tasks.trigger_waiting_builds(self.dependency.id)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'waiting_for_deps')
+        self.assertEqual(get_dependency_blockers(self.package)[0]['candidates'][0]['reason'], 'Version conflict')
+        self.queue.assert_not_called()
+
+        self.dependency.version = '4.0'
+        self.dependency.save(update_fields=['version'])
+        with self.captureOnCommitCallbacks(execute=True):
+            tasks.trigger_waiting_builds(self.dependency.id)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'pending')
+        self.queue.assert_called_once_with(self.package.id)
+
+    def test_dependency_excluded_by_target_marker_does_not_block_waiter(self):
+        self.prepare_waiting_package('not_built')
+        relation = self.package.dependencies.get(depends_on=self.dependency)
+        relation.version_constraint = 'cython>=4; python_version < "3.0"'
+        relation.save(update_fields=['version_constraint'])
+        with self.captureOnCommitCallbacks(execute=True):
+            tasks.trigger_waiting_builds(self.dependency.id)
         self.package.refresh_from_db()
         self.assertEqual(self.package.build_status, 'pending')
         self.queue.assert_called_once_with(self.package.id)

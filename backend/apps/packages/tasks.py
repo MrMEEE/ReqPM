@@ -5441,6 +5441,48 @@ def _satisfies_dep_version_constraint(item: str, package_version: str) -> bool:
         return False
 
 
+def _dependency_relation_blocker(relation, project):
+    """Return why a recorded dependency is not ready, or None when satisfied."""
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.version import InvalidVersion, Version
+    from backend.apps.packages.distribution_conversion import dependency_satisfied
+    from backend.core.requirement_markers import requirement_applies_to_project
+
+    dep = relation.depends_on
+    raw = (relation.version_constraint or '').strip()
+    requirement = None
+    if raw:
+        if raw[0] in '<>=!~(':
+            raw = f'{dep.python_name or dep.name}{raw}'
+        try:
+            requirement = Requirement(raw)
+        except InvalidRequirement:
+            logger.warning("Cannot evaluate dependency requirement %r for package %s", raw, relation.package_id)
+            return 'Dependency requirement cannot be evaluated'
+        if not requirement_applies_to_project(requirement, project):
+            return None
+
+    if not dependency_satisfied(dep):
+        return 'Distribution provider requires review' if dep.distribution_selection else 'Dependency is not built'
+    if not _built_for_rhel(dep, project.rhel_version):
+        return 'Built for a different RHEL version'
+    if requirement:
+        forced_override = (
+            dep.distribution_selection.get('forced')
+            and str(relation.package_id) in dep.distribution_selection.get('overrides', {})
+        )
+        if requirement.specifier and not forced_override:
+            version = dep.distribution_selection.get('provider', {}).get('version') or dep.git_python_version or dep.version
+            try:
+                if Version(version) not in requirement.specifier:
+                    return 'Version conflict'
+            except (InvalidVersion, TypeError):
+                return 'Dependency version cannot be evaluated'
+        if not _has_required_extras_enabled(dep, {extra.lower() for extra in requirement.extras}):
+            return 'Required RPM extras are missing or not enabled'
+    return None
+
+
 def _extract_required_extras(item: str) -> set[str]:
     """
     Extract required extras from a missing dependency token.
@@ -6204,103 +6246,56 @@ def auto_add_missing_dependencies(package_id: int):
 
 
 def trigger_waiting_builds(completed_package_id: int):
-    """
-    After a package build completes, check if any packages in waiting_for_deps
-    or dep_build_pending state now have all their dependencies satisfied and can be built.
-    """
+    """Reconsider project packages waiting for dependencies after a provider becomes available."""
+    from django.db import transaction
     from backend.apps.packages.models import Package
-    from backend.apps.packages.distribution_conversion import dependency_satisfied
-    
+    from backend.apps.packages.version_invalidation import lock_project_builds
+
     try:
         completed_pkg = Package.objects.get(id=completed_package_id)
-        
-        # --- Handle waiting_for_deps (explicit PackageDependency links) ---
-        waiting_pkgs = Package.objects.filter(
-            build_status='waiting_for_deps',
-            dependencies__depends_on=completed_pkg
-        ).distinct()
-        
-        for pkg in waiting_pkgs:
-            # Check if ALL dependencies are now satisfied
-            unbuilt = []
-            for dep in pkg.dependencies.all():
-                dep_pkg = dep.depends_on
-                if dep_pkg and not dependency_satisfied(dep_pkg):
-                    unbuilt.append(dep_pkg.name)
-            
-            if not unbuilt:
-                # All deps ready — trigger the build
-                logger.info(f"All deps satisfied for {pkg.name} (id={pkg.id}), triggering build")
-                log_package(pkg.id, 'info', f"All dependencies are now built, starting build...")
+        missing_cats = {
+            'Missing Packages', 'Missing Dependencies', 'Missing Python Modules',
+            'Missing Header Files', 'Missing Rust/Cargo', 'Missing Python Wheel', 'Missing GCC',
+        }
+
+        def dispatch(package_id):
+            send_package_update(package_id)
+            log_package(package_id, 'info', 'All dependency blockers resolved; build queued.')
+            build_single_package_task.delay(package_id)
+
+        with lock_project_builds(completed_pkg.project_id):
+            waiting_pkgs = Package.objects.filter(
+                project_id=completed_pkg.project_id,
+                build_status__in=['waiting_for_deps', 'dep_build_pending', 'missing_packages'],
+            ).exclude(pk=completed_pkg.pk).select_related('project').select_for_update()
+
+            for pkg in waiting_pkgs:
+                relations = list(pkg.dependencies.select_related('depends_on__project'))
+                if any(_dependency_relation_blocker(link, pkg.project) for link in relations):
+                    continue
+
+                latest_spec = pkg.spec_revisions.order_by('-created_at', '-id').first()
+                spec_changed = bool(
+                    pkg.build_started_at and latest_spec and latest_spec.created_at > pkg.build_started_at
+                )
+                missing_items = [] if spec_changed else [
+                    item
+                    for error in (pkg.analyzed_errors or [])
+                    if error.get('category') in missing_cats
+                    for item in (error.get('items') or [])
+                    if not _is_self_dependency_item(pkg, item) and _normalize_dep_names(item)
+                ]
+                if missing_items:
+                    resolution = _analyze_missing_item_resolution(pkg, pkg.project, missing_items)
+                    if resolution['unresolved_with_project_match'] or resolution['unresolved_without_project_match']:
+                        continue
+                elif pkg.build_status != 'waiting_for_deps' and not relations and not spec_changed:
+                    continue
+
                 pkg.build_status = 'pending'
                 pkg.save(update_fields=['build_status'])
-                send_package_update(pkg.id)
-                build_single_package_task.delay(pkg.id)
-            else:
-                logger.debug(f"{pkg.name} still waiting for: {unbuilt}")
-
-        # --- Handle dependency-blocked packages inferred from analyzed missing deps ---
-        # Include both dep_build_pending and missing_packages. A package may have
-        # been marked missing_packages even though the blocker already exists in
-        # project scope; when that blocker completes, wake it up here.
-        dep_pending_pkgs = Package.objects.filter(
-            project=completed_pkg.project,
-            build_status__in=['dep_build_pending', 'missing_packages'],
-        ).exclude(id=completed_pkg.id)
-
-        for pkg in dep_pending_pkgs:
-            missing_cats = {
-                'Missing Packages', 'Missing Dependencies', 'Missing Python Modules',
-                'Missing Header Files', 'Missing Rust/Cargo', 'Missing Python Wheel', 'Missing GCC'
-            }
-            missing_items = []
-            for e in (pkg.analyzed_errors or []):
-                if e.get('category') in missing_cats:
-                    missing_items.extend(e.get('items', []))
-
-            # Ignore self-referential and non-actionable malformed dependency items.
-            missing_items = [
-                i for i in missing_items
-                if not _is_self_dependency_item(pkg, i) and _normalize_dep_names(i)
-            ]
-            if not missing_items:
-                if pkg.build_status == 'missing_packages':
-                    pkg.build_status = 'failed'
-                    pkg.save(update_fields=['build_status'])
-                    send_package_update(pkg.id)
-                    log_package(
-                        pkg.id,
-                        'info',
-                        'Cleared stale missing_packages state: no actionable missing dependency items remain',
-                    )
-                continue
-
-            # Check if the completed package name is one of the blockers
-            blocker_names = set()
-            for item in missing_items:
-                for name in _normalize_dep_names(item):
-                    blocker_names.add(name.lower())
-            if completed_pkg.name.lower() not in blocker_names:
-                continue  # Not related to this package
-
-            # Re-evaluate all blockers; only wake when every missing item is resolved.
-            resolution = _analyze_missing_item_resolution(pkg, completed_pkg.project, missing_items)
-            unresolved_items = (
-                resolution['unresolved_with_project_match']
-                + resolution['unresolved_without_project_match']
-            )
-            if not unresolved_items:
-                logger.info(f"All dependency blockers resolved for {pkg.name}, triggering build")
-                log_package(pkg.id, 'info',
-                    f"{completed_pkg.name} is now built — all blockers resolved, starting build...")
-                pkg.build_status = 'pending'
-                pkg.save()
-                send_package_update(pkg.id)
-                build_single_package_task.delay(pkg.id)
-            else:
-                remaining = ', '.join(unresolved_items)
-                logger.debug(f"{pkg.name} still waiting for dependency blockers: {remaining}")
-
+                logger.info("All dependency blockers resolved for %s; queuing build", pkg.name)
+                transaction.on_commit(lambda package_id=pkg.pk: dispatch(package_id))
     except Package.DoesNotExist:
         logger.error(f"Package {completed_package_id} not found in trigger_waiting_builds")
     except Exception as e:

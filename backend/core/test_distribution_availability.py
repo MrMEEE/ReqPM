@@ -19,6 +19,14 @@ PROVIDER = {
 
 
 class DistributionAvailabilityTests(TestCase):
+    def test_scheduled_refresh_runs_before_provider_checks_expire(self):
+        from backend.reqpm.celery import app
+
+        schedule = app.conf.beat_schedule['refresh-distribution-availability']['schedule']
+        minutes = sorted(hour * 60 + minute for hour in schedule.hour for minute in schedule.minute)
+        gaps = [later - earlier for earlier, later in zip(minutes, minutes[1:] + [minutes[0] + 1440])]
+        self.assertLess(max(gaps), 6 * 60)
+
     @patch('backend.apps.projects.tasks.send_project_update')
     @patch('backend.apps.packages.distribution.query_distribution')
     def test_selected_rpm_requirements_replace_stale_source_constraints(self, query, _send):

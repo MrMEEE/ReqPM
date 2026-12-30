@@ -499,8 +499,8 @@ class ProjectViewSet(viewsets.ModelViewSet):
                 continue
             converted.append({'id': package_id, 'name': package.name})
 
-        for item in converted:
-            trigger_waiting_builds(item['id'])
+        if converted:
+            trigger_waiting_builds(converted[0]['id'])
         return Response({'converted': converted, 'failed': failed})
 
     @action(detail=True, methods=['post'], url_path='review-unused-dependencies')

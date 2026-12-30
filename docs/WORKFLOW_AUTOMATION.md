@@ -139,8 +139,10 @@ and HTTPS verification, and both builds and provider scans use the same entries.
 Checks are isolated and cached separately for each repository configuration.
 
 Distribution availability is refreshed after dependency resolution, on demand,
-and periodically. Results compare versioned Python RPM capabilities with the
-recorded requirements, extras, architecture and target Python version. Existing
+and every three hours, before the six-hour verification expires. Stale or failed
+checks are shown as dependency blockers until refreshed. Results compare
+versioned Python RPM capabilities with the recorded requirements, extras,
+architecture and target Python version. Existing
 packages remain local until explicitly converted. Newly imported or discovered
 packages may be selected automatically only when compatibility is verified and
 neither they nor their dependents have builds or build history; otherwise review
@@ -148,6 +150,11 @@ the result manually. Unrecorded requirements and Git sources are not assumed
 compatible. The project overview's **Distribution compatible** filter shows
 local packages with a fresh, compatible provider; **Distribution** shows those
 already using a distribution package.
+
+After a build completes, waiting packages in the project are reconsidered.
+Only packages whose recorded and previously reported dependency blockers are
+satisfied are queued; version conflicts, missing extras, stale distribution
+checks and failed dependencies remain visible and are not bypassed.
 
 Package details and the package lists allow conversion to a verified distribution provider and back.
 The project overview can also convert all currently listed, freshly verified

@@ -210,9 +210,10 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
     log_project(project_id, 'info', f'Distribution availability checked for {len(packages)} package(s)')
     from backend.apps.packages.distribution_conversion import DistributionConversionError, convert_distribution
     from backend.apps.packages.tasks import send_package_update, trigger_waiting_builds
+    available_id = None
     for candidate in packages:
-        if candidate.distribution_selection and dependency_satisfied(candidate):
-            trigger_waiting_builds(candidate.pk)
+        if available_id is None and candidate.distribution_selection and dependency_satisfied(candidate):
+            available_id = candidate.pk
         if not candidate.distribution_auto_select_pending:
             continue
         compatible = next((provider for provider in candidate.distribution_providers if provider.get('compatible') is True), None)
@@ -225,12 +226,14 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                     log_project(project_id, 'info', f'{candidate.name}: selected {compatible["name"]} from the distribution')
                     for package_id in changed:
                         send_package_update(package_id)
-                    trigger_waiting_builds(selected.pk)
+                    available_id = selected.pk
             except DistributionConversionError as exc:
                 log_project(project_id, 'info', f'{candidate.name}: distribution provider needs review: {exc}')
         Package.objects.filter(pk=candidate.pk, distribution_auto_select_pending=True).update(
             distribution_auto_select_pending=False,
         )
+    if available_id is not None:
+        trigger_waiting_builds(available_id)
     send_project_update(project_id)
     return len(packages)
 
