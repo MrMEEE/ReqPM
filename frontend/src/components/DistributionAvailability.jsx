@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { packagesAPI, projectsAPI } from '../lib/api';
 import { useToast } from '../contexts/ToastContext';
-import { hasCompatibleDistributionCandidate } from '../lib/packageFilters';
+import { hasCompatibleDistributionCandidate, hasDistributionUpdate } from '../lib/packageFilters';
 import ConfirmDialog from './ConfirmDialog';
 
 export function DistributionRefreshButton({ projectId }) {
@@ -114,7 +114,12 @@ export default function DistributionAvailability({ pkg, compact = false }) {
   const selected = pkg.distribution_selection?.provider;
   const provider = providers[0];
   if (compact && selected) {
-    return <p className="mt-1 text-xs text-blue-300">Distribution: {selected.name} {selected.version}{pkg.distribution_usable === false ? ' (needs review)' : ''}</p>;
+    return (
+      <div className="mt-1 text-xs text-blue-300">
+        <p>Distribution: {selected.name} {selected.evr || selected.version}{pkg.distribution_usable === false ? ' (needs review)' : ''}</p>
+        {hasDistributionUpdate(pkg) && <p className="text-amber-300">Distribution update available</p>}
+      </div>
+    );
   }
   if (compact && (!provider || pkg.distribution_stale)) return null;
   if (!pkg.distribution_checked_at && !pkg.distribution_error) {
@@ -151,8 +156,10 @@ export default function DistributionAvailability({ pkg, compact = false }) {
 }
 
 export function DistributionConversion({ pkg, onConverted }) {
-  const providers = pkg.distribution_providers || [];
   const selected = pkg.distribution_selection?.provider;
+  const providers = (pkg.distribution_providers || []).filter((item) => !selected || (
+    item.newer_than_selected && item.update_from_evr === selected.evr
+  ));
   const [index, setIndex] = useState(0);
   const [confirm, setConfirm] = useState(null);
   const toast = useToast();
@@ -161,8 +168,8 @@ export function DistributionConversion({ pkg, onConverted }) {
   const provider = providers[selectedIndex];
   const convert = useMutation({
     mutationFn: (data) => packagesAPI.convertDistribution(pkg.id, data),
-    onSuccess: () => {
-      toast.success('Package source changed.');
+    onSuccess: (response) => {
+      toast.success(response.data.detail);
       queryClient.invalidateQueries({ queryKey: ['package', String(pkg.id)] });
       queryClient.invalidateQueries({ queryKey: ['packages'] });
       queryClient.invalidateQueries({ queryKey: ['project-packages'] });
@@ -171,8 +178,11 @@ export function DistributionConversion({ pkg, onConverted }) {
     },
     onError: (error) => toast.error(error.response?.data?.detail || error.message),
   });
-  const force = confirm === 'force';
-  const message = selected
+  const upgrade = confirm === 'upgrade' || confirm === 'upgrade-force';
+  const force = confirm === 'force' || confirm === 'upgrade-force';
+  const message = upgrade
+    ? `Update ${selected?.name} from ${selected?.evr} to ${provider?.evr}? All direct and transitive local dependent artifacts will be removed and their builds queued. Distribution RPMs will not be rebuilt.${force ? ` This overrides local version constraints and may cause build or runtime failures. ${provider?.compatibility_reasons?.join(' ') || ''}` : ''}`
+    : selected
     ? 'Convert back to a local package? Dependent build artifacts will be removed and forced version overrides restored. Invalidated packages are not automatically rebuilt.'
     : `Use ${provider?.name} ${provider?.version} from ${provider?.repository}? Local and dependent build artifacts will be removed. Invalidated packages are not automatically rebuilt.${force ? ' Compatibility checks are being overridden, including unverified environment markers or missing extras. Required optional dependencies may be absent, and this may cause build or runtime failures. Incompatible version requirements in affected dependent specs will be relaxed.' : ''}${force && provider?.compatibility_reasons?.length ? ` Warnings: ${provider.compatibility_reasons.join(' ')}` : ''}${force && provider?.missing_direct_requirement ? ' The direct project requirement is not recorded, so its version and extras cannot be verified; they may be incompatible.' : ''}`;
 
@@ -181,13 +191,39 @@ export function DistributionConversion({ pkg, onConverted }) {
       {selected ? (
         <>
           <p className="text-sm text-blue-300">
-            Using {selected.name} {selected.version} from {selected.repository}
+            Using {selected.name} {selected.evr || selected.version} from {selected.repository}
             {pkg.distribution_selection.forced ? ' (forced override)' : ''}.
           </p>
           {pkg.distribution_usable === false && <p className="text-sm text-amber-300">This selection needs review before dependent builds can run. Refresh availability or convert back to a local package.</p>}
           <button type="button" disabled={convert.isPending} onClick={() => setConfirm('local')} className="rounded bg-gray-700 px-3 py-1 text-sm text-white hover:bg-gray-600 disabled:opacity-50">
             Convert to local package
           </button>
+          {hasDistributionUpdate(pkg) && (
+            <div className="space-y-2 rounded border border-amber-700 p-3">
+              <p className="text-sm text-amber-300">Newer distribution RPM available. Updates are never applied automatically.</p>
+              {pkg.distribution_stale ? (
+                <p className="text-sm text-amber-300">Refresh availability before updating.</p>
+              ) : (
+                <>
+                  <label htmlFor={`distribution-update-${pkg.id}`} className="block text-sm text-gray-300">Update to</label>
+                  <select id={`distribution-update-${pkg.id}`} value={selectedIndex} onChange={(event) => setIndex(Number(event.target.value))} className="w-full rounded bg-gray-700 px-2 py-1 text-sm text-white">
+                    {providers.map((item, i) => <option key={`${item.evr}-${item.repository}`} value={i}>
+                      {item.evr} ({item.repository}) - {item.compatible === true ? 'compatible' : 'requires review'}
+                    </option>)}
+                  </select>
+                  {provider?.compatibility_reasons?.map((reason) => <p key={reason} className="text-xs text-amber-300">{reason}</p>)}
+                  <button type="button" disabled={provider?.compatible !== true || convert.isPending} onClick={() => setConfirm('upgrade')} className="rounded bg-blue-700 px-3 py-1 text-sm text-white disabled:opacity-50">
+                    Update and rebuild affected packages
+                  </button>
+                  {provider?.compatible !== true && provider?.can_force_version && (
+                    <button type="button" disabled={convert.isPending} onClick={() => setConfirm('upgrade-force')} className="rounded bg-amber-700 px-3 py-1 text-sm text-white disabled:opacity-50">
+                      Force update and rebuild affected packages
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
         </>
       ) : providers.length > 0 && !pkg.distribution_stale ? (
         <>
@@ -216,13 +252,13 @@ export function DistributionConversion({ pkg, onConverted }) {
         isOpen={confirm !== null}
         onClose={() => setConfirm(null)}
         onConfirm={() => convert.mutate({
-          mode: selected ? 'local' : 'distribution',
-          ...(selected ? {} : { provider, force }),
+          mode: selected && !upgrade ? 'local' : 'distribution',
+          ...(selected && !upgrade ? {} : { provider, force, upgrade }),
           confirm: true,
         })}
-        title={selected ? 'Convert to local package' : force ? 'Force distribution package' : 'Use distribution package'}
+        title={upgrade ? 'Update distribution RPM and rebuild' : selected ? 'Convert to local package' : force ? 'Force distribution package' : 'Use distribution package'}
         message={message}
-        confirmText="Confirm conversion"
+        confirmText={upgrade ? 'Confirm update and rebuild' : 'Confirm conversion'}
         variant="warning"
       />
     </div>

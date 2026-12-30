@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -28,12 +29,38 @@ _CAPABILITY = re.compile(
     r'(?:\[(?P<extras>[A-Za-z0-9._,-]+)\])?\)\s*=\s*(?P<version>\S+)$',
     re.IGNORECASE,
 )
+_RPM_REQUIREMENT_NAME = re.compile(r'python\d+(?:\.\d+)?dist\(([^)]+)\)')
+
+
+def rpm_requirement_names(requirements):
+    return {
+        canonicalize_name(match.split('[', 1)[0])
+        for requirement in requirements
+        for match in _RPM_REQUIREMENT_NAME.findall(requirement)
+    }
+
+
+def effective_incoming(package, incoming, selections):
+    """Replace selected consumers' source edges with their RPM requirements."""
+    links = [(pk, raw) for pk, raw in incoming if pk not in selections
+             or 'requires' not in selections[pk].get('provider', {})]
+    name = canonicalize_name(package.python_name or package.name)
+    for pk, selection in selections.items():
+        if pk == package.pk:
+            continue
+        requirements = selection.get('provider', {}).get('requires', [])
+        relevant = [raw for raw in requirements if name in rpm_requirement_names([raw])]
+        if relevant:
+            links.append((pk, '\n'.join(relevant)))
+    return links
 
 
 def parse_mock_repoquery(log):
     """Return providers keyed by normalized Python distribution name."""
     records = {}
     current = None
+    current_entries = []
+    reading_requires = False
     header_count = 0
     for line in log.splitlines():
         match = _OUTPUT_LINE.match(line)
@@ -50,7 +77,26 @@ def parse_mock_repoquery(log):
                 'name': parts[1], 'arch': parts[2], 'evr': parts[3],
                 'repository': parts[4],
             }
+            current_entries = []
+            reading_requires = False
             value = parts[5]
+        elif value.startswith('REQPM-REQUIRES|') and current:
+            reading_requires = True
+            current['requires'] = []
+            # Capabilities already recorded share these metadata lists.
+            for entry in current_entries:
+                entry['requires'] = current['requires']
+            value = value.partition('|')[2]
+        elif value == 'REQPM-END':
+            current = None
+            reading_requires = False
+            continue
+        if current and reading_requires:
+            if value and value != '(none)':
+                current['requires'].append(value)
+            continue
+        if current:
+            current.setdefault('provides', []).append(value)
         capability = _CAPABILITY.fullmatch(value) if current else None
         if not capability:
             continue
@@ -69,12 +115,14 @@ def parse_mock_repoquery(log):
         }
         if provider not in records.setdefault(name, []):
             records[name].append(provider)
+            current_entries.append(provider)
     if not header_count or not records:
         raise DistributionQueryError('Mock returned no recognizable Python RPM capabilities')
     return records
 
 
-def evaluate_providers(providers, *, package_name, python_version, requirements, extras=(), git=False, missing_direct=False):
+def evaluate_providers(providers, *, package_name, python_version, requirements, extras=(), git=False,
+                       missing_direct=False, rpm_consumers=(), selected=None):
     """Assess explicit requirements conservatively against versioned RPM provides."""
     constraints = []
     wanted_extras = {canonicalize_name(extra) for extra in extras}
@@ -82,7 +130,7 @@ def evaluate_providers(providers, *, package_name, python_version, requirements,
     force_blocked = git
     if git:
         unknown_reasons.append('The package uses a Git source, so its identity cannot be verified.')
-    if not requirements and not missing_direct:
+    if not requirements and not missing_direct and not rpm_consumers:
         unknown_reasons.append('No requirements are recorded for this package.')
     direct_reason = 'The direct project requirement is not recorded; its version and extras are unknown.'
     expected_name = canonicalize_name(package_name)
@@ -112,7 +160,7 @@ def evaluate_providers(providers, *, package_name, python_version, requirements,
         if provider['python'] != python or provider['arch'] not in ('x86_64', 'noarch'):
             continue
         key = (provider['name'], provider['arch'], provider['evr'], provider['repository'], provider['version'])
-        group = grouped.setdefault(key, {'base': False, 'extras': set()})
+        group = grouped.setdefault(key, {'base': False, 'extras': set(), 'metadata': provider})
         group['base'] |= not provider['extras']
         group['extras'].update(provider['extras'])
     results = []
@@ -143,15 +191,35 @@ def evaluate_providers(providers, *, package_name, python_version, requirements,
             'can_force_version': not force_blocked and compatible is not True,
             'compatibility_reasons': reasons,
             'missing_direct_requirement': missing_direct,
+            **{key: group['metadata'][key] for key in ('requires', 'provides')
+               if key in group['metadata']},
         })
+    if results and (rpm_consumers or selected):
+        from backend.apps.packages.rpm_dependency_metadata import inspect_rpm_candidates
+        try:
+            results = inspect_rpm_candidates(results, list(rpm_consumers), package_name, selected)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise DistributionQueryError(f'Cannot evaluate RPM dependencies: {exc}') from exc
+        for result in results:
+            if result['rpm_compatible'] is not True:
+                result['compatible'] = False if result['rpm_compatible'] is False else None
+                result['can_force_version'] = False
+                result['compatibility_reasons'].extend(result['rpm_compatibility_reasons'])
     priority = {True: 2, None: 1, False: 0}
     results.sort(key=lambda result: (priority[result['compatible']], Version(result['version'])), reverse=True)
     return results
 
 
-def availability_input_hash(package, incoming):
+def availability_input_hash(package, incoming, selections=None):
     """Detect changes to every recorded input used by compatibility checks."""
     project = package.project
+    if selections is None:
+        selections = getattr(package, '_distribution_selections', None)
+    if selections is None:
+        selections = dict(package.project.packages.exclude(distribution_selection={}).values_list(
+            'pk', 'distribution_selection',
+        ))
+    incoming = effective_incoming(package, incoming, selections)
     data = {
         'name': package.name, 'python_name': package.python_name,
         'version': package.version, 'git_requirement': package.git_requirement,
@@ -160,6 +228,10 @@ def availability_input_hash(package, incoming):
         'incoming': sorted(incoming),
         'requested_extras': sorted(package.requested_extras or []),
         'enabled_extras': sorted(extra.name for extra in package.extras.all() if extra.enabled),
+        'rpm_metadata_schema': 2,
+        'selected_consumers': {
+            str(pk): selections[pk].get('provider') for pk, _ in incoming if pk in selections
+        },
         'rhel_version': project.rhel_version, 'python_version': project.python_version,
         'build_repositories': project.build_repositories, 'enable_epel': project.enable_epel,
     }
@@ -185,7 +257,7 @@ def query_distribution(rhel_version, *, enable_epel=False, repositories='', forc
     suffix = f'reqpm-providers-{config_hash}' if config_hash else 'reqpm-providers'
     with (lock_dir / f'{target}-{suffix}.lock').open('a') as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        cache_key = f'reqpm:distribution-providers:v1:{target}:{config_hash}'
+        cache_key = f'reqpm:distribution-providers:v2:{target}:{config_hash}'
         if not force:
             cached = cache.get(cache_key)
             if cached is not None:
@@ -198,7 +270,9 @@ def query_distribution(rhel_version, *, enable_epel=False, repositories='', forc
             code, stdout, stderr = builder._run_mock_command([
                 '-r', config, '--uniqueext', suffix, '--no-clean', '--enable-network',
                 '--resultdir', resultdir, '--dnf-cmd', 'repoquery', '--available', '--whatprovides',
-                'python*dist(*)', '--qf', 'REQPM|%{name}|%{arch}|%{evr}|%{repoid}|%{provides}',
+                'python*dist(*)', '--qf',
+                'REQPM|%{name}|%{arch}|%{evr}|%{repoid}|%{provides}\n'
+                'REQPM-REQUIRES|%{requires}\nREQPM-END',
             ], timeout=900)
             if code:
                 raise DistributionQueryError(

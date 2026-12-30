@@ -112,6 +112,14 @@ class PackageStatusSerializer(serializers.ModelSerializer):
 
     def get_distribution_stale(self, obj):
         from backend.apps.packages.distribution_conversion import snapshot_stale
+        if not obj.distribution_checked_at:
+            return True
+        selections = self.context.setdefault('distribution_selections', {})
+        if obj.project_id not in selections:
+            selections[obj.project_id] = dict(obj.project.packages.exclude(
+                distribution_selection={},
+            ).values_list('pk', 'distribution_selection'))
+        obj._distribution_selections = selections[obj.project_id]
         return snapshot_stale(obj)
 
     def get_distribution_usable(self, obj):
@@ -264,7 +272,7 @@ class PackageListSerializer(PackageStatusSerializer):
         fields = [
             'id', 'name', 'version', 'package_type',
             'distribution_providers', 'distribution_checked_at', 'distribution_error', 'distribution_stale',
-            'distribution_selection', 'distribution_usable',
+            'distribution_selection', 'distribution_usable', 'distribution_update_available',
             'git_requirement', 'git_commit', 'git_python_version',
             'status', 'project', 'project_name',
             'dependency_count', 'spec_files_count', 'requirements_file',
@@ -393,7 +401,7 @@ class PackageDetailSerializer(PackageStatusSerializer):
         fields = [
             'id', 'name', 'version', 'package_type',
             'distribution_providers', 'distribution_checked_at', 'distribution_error', 'distribution_stale',
-            'distribution_selection', 'distribution_usable',
+            'distribution_selection', 'distribution_usable', 'distribution_update_available',
             'git_requirement', 'git_commit', 'git_python_version', 'git_build_sources',
             'status', 'build_order', 'summary', 'description', 'license', 'homepage',
             'build_system', 'autofix_enabled',

@@ -41,6 +41,7 @@ def package_list_queryset(queryset):
         ).defer('depends_on__build_log')),
         Prefetch('dependents', queryset=PackageDependency.objects.select_related('package').only(
             'id', 'package_id', 'depends_on_id', 'version_constraint', 'package__name',
+            'package__distribution_selection',
         )),
         Prefetch('extras', queryset=PackageExtra.objects.only('id', 'package_id', 'name', 'enabled')),
     )

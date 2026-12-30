@@ -12,6 +12,7 @@ export default function Packages() {
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [page, setPage] = useState(1);
+  const [updatesOnly, setUpdatesOnly] = useState(false);
   const pageSize = 50;
   const navigate = useNavigate();
 
@@ -26,7 +27,7 @@ export default function Packages() {
 
   const { data, isLoading, error } = useQuery({
     ...packageListQueryOptions,
-    queryKey: ['packages', page, debouncedSearch],
+    queryKey: ['packages', page, debouncedSearch, updatesOnly],
     queryFn: async () => {
       const params = {
         page,
@@ -35,6 +36,7 @@ export default function Packages() {
       if (debouncedSearch) {
         params.search = debouncedSearch;
       }
+      if (updatesOnly) params.distribution_updates = 'true';
       const response = await packagesAPI.list(params);
       return response.data;
     },
@@ -78,6 +80,14 @@ export default function Packages() {
           className="w-full pl-10 pr-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
         />
       </div>
+
+      <label className="flex items-center gap-2 text-sm text-gray-300">
+        <input type="checkbox" checked={updatesOnly} onChange={(event) => {
+          setUpdatesOnly(event.target.checked);
+          setPage(1);
+        }} />
+        Updated distribution packages
+      </label>
 
       {/* Content */}
       {error && data && (

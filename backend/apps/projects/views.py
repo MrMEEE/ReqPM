@@ -445,6 +445,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='use-distribution-packages')
     def use_distribution_packages(self, request, pk=None):
+        from graphlib import CycleError, TopologicalSorter
         from backend.apps.packages.distribution_conversion import (
             DistributionConversionError, convert_distribution, notify_distribution_conversion,
         )
@@ -463,7 +464,22 @@ class ProjectViewSet(viewsets.ModelViewSet):
 
         converted = []
         failed = []
-        for package_id in package_ids:
+        dependencies = {package_id: set() for package_id in package_ids}
+        for package in packages.values():
+            dependencies[package.pk].update(
+                package.dependencies.filter(depends_on_id__in=package_ids).exclude(
+                    depends_on_id=package.pk,
+                ).values_list('depends_on_id', flat=True),
+            )
+        try:
+            ordered_ids = TopologicalSorter(dependencies).static_order()
+            ordered_ids = list(ordered_ids)
+        except CycleError:
+            return Response(
+                {'detail': 'Selected distribution packages have a dependency cycle; convert them individually.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        for package_id in ordered_ids:
             package = packages[package_id]
             provider = next(
                 (item for item in package.distribution_providers if item.get('compatible') is True),

@@ -19,6 +19,40 @@ PROVIDER = {
 
 
 class DistributionAvailabilityTests(TestCase):
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_selected_rpm_requirements_replace_stale_source_constraints(self, query, _send):
+        self.package.name = 'cryptography'
+        self.package.direct_requirements = ['cryptography>=2']
+        self.package.save(update_fields=['name', 'direct_requirements'])
+        consumer = Package.objects.create(project=self.project, name='msal')
+        rpm = {
+            **PROVIDER, 'name': 'python3-msal', 'version': '1.39',
+            'evr': '1.39.0-1.el10', 'provides': ['python3dist(msal) = 1.39'],
+            'requires': ['(python3dist(cryptography) < 51~~ with python3dist(cryptography) >= 2.5)'],
+        }
+        consumer.distribution_selection = {'provider': rpm}
+        consumer.save(update_fields=['distribution_selection'])
+        PackageDependency.objects.create(
+            package=consumer, depends_on=self.package, version_constraint='cryptography<49',
+        )
+        query.return_value = {
+            'cryptography': [{
+                **PROVIDER, 'name': 'python3-cryptography', 'version': '49',
+                'evr': '49.0.0-1.el10', 'requires': [], 'provides': ['python3dist(cryptography) = 49'],
+            }],
+            'msal': [rpm],
+        }
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertTrue(self.package.distribution_providers[0]['compatible'])
+        consumer.dependencies.all().delete()
+        rpm['requires'] = ['python3dist(cryptography) < 49']
+        refresh_distribution_availability_task.run(self.project.pk, force=True)
+        self.package.refresh_from_db()
+        self.assertFalse(self.package.distribution_providers[0]['compatible'])
+        self.assertFalse(self.package.distribution_providers[0]['can_force_version'])
+
     def setUp(self):
         user = get_user_model().objects.create_user(username='distro-test', email='distro@example.com')
         self.client = APIClient()

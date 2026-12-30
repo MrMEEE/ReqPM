@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { hasCompatibleDistributionCandidate, hasIncompatibleDistributionCandidate, hasVersionConflict, matchesPackageFilters } from './packageFilters.js';
+import { hasCompatibleDistributionCandidate, hasDistributionUpdate, hasIncompatibleDistributionCandidate, hasVersionConflict, matchesPackageFilters } from './packageFilters.js';
 
 const statuses = {
   failed: ['failed'],
@@ -12,6 +12,14 @@ const conflict = {
     { package_id: 2, candidates: [{ reason: 'Version conflict' }] },
   ],
 };
+
+test('distribution update filter requires a selected RPM with an available update', () => {
+  const pkg = { distribution_selection: { provider: { evr: '1-1' } }, distribution_update_available: true };
+  assert.equal(hasDistributionUpdate(pkg), true);
+  assert.equal(matchesPackageFilters(pkg, ['distribution_updated'], statuses), true);
+  assert.equal(hasDistributionUpdate({ ...pkg, distribution_update_available: false }), false);
+  assert.equal(hasDistributionUpdate({ distribution_update_available: true }), false);
+});
 
 test('detects direct or transitive version conflict blockers', () => {
   assert.equal(hasVersionConflict(conflict), true);

@@ -113,7 +113,7 @@ def scan_all_unused_dependencies_task():
 def refresh_distribution_availability_task(project_id: int, force: bool = False):
     from packaging.utils import canonicalize_name
     from backend.apps.packages.distribution import (
-        DistributionQueryError, availability_input_hash, evaluate_providers, query_distribution,
+        DistributionQueryError, availability_input_hash, effective_incoming, evaluate_providers, query_distribution,
     )
     from backend.apps.packages.models import Package, PackageDependency
     from backend.apps.packages.distribution_conversion import dependency_satisfied
@@ -133,6 +133,33 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
             ):
                 raise DistributionQueryError('Project configuration changed during the repository query; retry.')
             packages = list(Package.objects.filter(project=project).select_related('project').prefetch_related('extras'))
+            rpm_consumers = {}
+            for item in packages:
+                if not item.distribution_selection:
+                    continue
+                from backend.apps.packages.distribution_conversion import _same_provider
+                selected = item.distribution_selection['provider']
+                rpm_consumers[item.pk] = next(
+                    (provider for provider in providers.get(
+                        canonicalize_name(item.python_name or item.name), [],
+                    ) if _same_provider(provider, selected)),
+                    {'name': selected.get('name', item.name)},
+                )
+                current = rpm_consumers[item.pk]
+                item.distribution_selection = {
+                    **item.distribution_selection,
+                    'provider': {**selected, **{
+                        key: current[key] for key in ('requires', 'provides') if key in current
+                    }},
+                }
+                # A missing selected NEVRA must not reuse requirements from an
+                # earlier refresh as if that RPM were still in the repositories.
+                if 'requires' not in current:
+                    item.distribution_selection['provider'].pop('requires', None)
+                    item.distribution_selection['provider'].pop('provides', None)
+            selections = {
+                item.pk: item.distribution_selection for item in packages if item.distribution_selection
+            }
             incoming = {}
             for package_id, dependent_id, requirement in PackageDependency.objects.filter(
                 depends_on__project=project,
@@ -140,8 +167,11 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                 incoming.setdefault(package_id, []).append((dependent_id, requirement))
             checked_at = timezone.now()
             for package in packages:
-                links = incoming.get(package.pk, [])
-                requirements = list(package.direct_requirements) + [requirement for _, requirement in links]
+                links = effective_incoming(package, incoming.get(package.pk, []), selections)
+                package._distribution_selections = selections
+                requirements = list(package.direct_requirements) + [
+                    requirement for dependent_id, requirement in links if dependent_id not in selections
+                ]
                 missing_direct = package.is_direct_dependency and not package.direct_requirements
                 extras = set(package.requested_extras or [])
                 extras.update(extra.name for extra in package.extras.all() if extra.enabled)
@@ -151,6 +181,8 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                     package_name=name, python_version=project.python_version,
                     requirements=requirements, extras=extras, git=bool(package.git_requirement),
                     missing_direct=missing_direct,
+                    rpm_consumers=[rpm_consumers[pk] for pk, _ in links if pk in rpm_consumers],
+                    selected=package.distribution_selection.get('provider'),
                 )
                 package.distribution_checked_at = checked_at
                 package.distribution_error = ''
@@ -160,10 +192,15 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                     'build_repositories': project.build_repositories,
                     'enable_epel': project.enable_epel,
                 }
-                package.distribution_input_hash = availability_input_hash(package, links)
+                package.distribution_input_hash = availability_input_hash(package, links, selections)
+                package.distribution_update_available = any(
+                    provider.get('newer_than_selected') for provider in package.distribution_providers
+                )
             Package.objects.bulk_update(packages, [
                 'distribution_providers', 'distribution_checked_at', 'distribution_error', 'distribution_config',
                 'distribution_input_hash',
+                'distribution_update_available',
+                'distribution_selection',
             ])
     except (DistributionQueryError, OSError) as exc:
         Package.objects.filter(project_id=project_id).update(distribution_error=str(exc)[:2000])

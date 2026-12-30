@@ -53,6 +53,7 @@ class DistributionConversionSerializer(serializers.Serializer):
     mode = serializers.ChoiceField(choices=('distribution', 'local'))
     provider = serializers.DictField(required=False, allow_null=True)
     force = serializers.BooleanField(default=False)
+    upgrade = serializers.BooleanField(default=False)
     confirm = serializers.BooleanField()
 
     def validate(self, attrs):
@@ -60,6 +61,8 @@ class DistributionConversionSerializer(serializers.Serializer):
             raise serializers.ValidationError('Confirmation is required.')
         if attrs['mode'] == 'distribution' and not attrs.get('provider'):
             raise serializers.ValidationError('Select a distribution provider.')
+        if attrs['upgrade'] and attrs['mode'] != 'distribution':
+            raise serializers.ValidationError('Only distribution providers can be upgraded.')
         return attrs
 
 
@@ -96,6 +99,8 @@ class PackageViewSet(viewsets.ModelViewSet):
         if self.action == 'list':
             from backend.apps.packages.list_cache import package_list_queryset
             queryset = package_list_queryset(queryset)
+            if self.request.query_params.get('distribution_updates') == 'true':
+                queryset = queryset.filter(distribution_update_available=True)
         elif self.action == 'retrieve':
             queryset = queryset.prefetch_related('dependents', 'extras')
         if user.is_staff:
@@ -233,7 +238,7 @@ class PackageViewSet(viewsets.ModelViewSet):
             package, changed, errors = convert_distribution(
                 package.pk,
                 provider=data.get('provider') if data['mode'] == 'distribution' else None,
-                force=data['force'], user=request.user,
+                force=data['force'], user=request.user, upgrade=data['upgrade'],
             )
         except DistributionConversionError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
@@ -244,11 +249,27 @@ class PackageViewSet(viewsets.ModelViewSet):
                 {'detail': 'Conversion failed while removing build artifacts: ' + '; '.join(errors)},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
-        if package.distribution_selection:
+        if package.distribution_selection and not data['upgrade']:
             trigger_waiting_builds(package.pk)
-        elif not package.spec_revisions.exists():
+        elif not package.distribution_selection and not package.spec_revisions.exists():
             generate_spec_file_task.delay(package.pk)
-        return Response({'detail': 'Package source changed.', 'invalidated_packages': changed})
+        queued = []
+        if data['upgrade']:
+            from backend.apps.packages.tasks import build_single_package_task, fetch_package_source_task
+            for dependent in Package.objects.filter(pk__in=changed).exclude(pk=package.pk):
+                if dependent.distribution_selection:
+                    continue
+                if not dependent.spec_revisions.exists():
+                    generate_spec_file_task.delay(dependent.pk, auto_build=True)
+                elif not dependent.source_fetched:
+                    fetch_package_source_task.delay(dependent.pk, auto_build=True)
+                else:
+                    build_single_package_task.delay(dependent.pk)
+                queued.append(dependent.pk)
+        return Response({
+            'detail': 'Distribution updated and affected local builds queued.' if data['upgrade'] else 'Package source changed.',
+            'invalidated_packages': changed, 'rebuild_queued': queued,
+        })
     
     @action(detail=True, methods=['post'])
     def generate_spec(self, request, pk=None):

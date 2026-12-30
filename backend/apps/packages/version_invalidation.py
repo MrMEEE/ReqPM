@@ -5,11 +5,13 @@ import subprocess
 
 from django.db import connection, transaction
 from django.db.models import F
+from packaging.utils import canonicalize_name
 
 from backend.apps.packages.artifact_cleanup import (
     reset_package_build_state, wipe_package_build_artifacts_for_rebuild,
 )
 from backend.apps.packages.models import Package, PackageDependency
+from backend.apps.packages.distribution import rpm_requirement_names
 from backend.apps.projects.models import Project
 
 
@@ -29,10 +31,24 @@ def dependent_packages(package):
     """Return all project dependents, following every dependency type and cycles."""
     seen = {package.pk}
     frontier = {package.pk}
+    names = {
+        pk: canonicalize_name(python_name or name)
+        for pk, python_name, name in Package.objects.filter(
+            project_id=package.project_id,
+        ).values_list('pk', 'python_name', 'name')
+    }
+    rpm_edges = {
+        pk: rpm_requirement_names(selection['provider'].get('requires', []))
+        for pk, selection in Package.objects.filter(project_id=package.project_id).exclude(
+            distribution_selection={},
+        ).values_list('pk', 'distribution_selection')
+    }
     while frontier:
         found = set(PackageDependency.objects.filter(
             depends_on_id__in=frontier, package__project_id=package.project_id,
         ).values_list('package_id', flat=True))
+        frontier_names = {names[pk] for pk in frontier}
+        found.update(pk for pk, requirements in rpm_edges.items() if frontier_names & requirements)
         frontier = found - seen
         seen.update(frontier)
     return list(

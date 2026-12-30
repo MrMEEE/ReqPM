@@ -12,7 +12,7 @@ import DependencyCycles from '../components/DependencyCycles';
 import UnusedDependencies from '../components/UnusedDependencies';
 import DistributionAvailability, { DistributionBulkConversion, DistributionConversionButton, DistributionRefreshButton } from '../components/DistributionAvailability';
 import { useToast } from '../contexts/ToastContext';
-import { hasCompatibleDistributionCandidate, hasIncompatibleDistributionCandidate, hasVersionConflict, matchesPackageFilters } from '../lib/packageFilters';
+import { hasCompatibleDistributionCandidate, hasDistributionUpdate, hasIncompatibleDistributionCandidate, hasVersionConflict, matchesPackageFilters } from '../lib/packageFilters';
 import { packageListQueryOptions, updatePackageList } from '../lib/packageListCache';
 
 const StatusBadge = ({ status }) => {
@@ -925,6 +925,7 @@ export default function ProjectDetail() {
           { key: 'not_required',      label: 'Distribution',     n: count(['not_required']),                       color: 'text-blue-300',   ring: 'ring-blue-500',   bg: 'bg-blue-500/10',   dot: 'bg-blue-300' },
           { key: 'distribution_candidate', label: 'Distribution compatible', n: all.filter(hasCompatibleDistributionCandidate).length, color: 'text-green-400', ring: 'ring-green-500', bg: 'bg-green-500/10', dot: 'bg-green-400' },
           { key: 'distribution_incompatible', label: 'Distribution Incompatible', n: all.filter(hasIncompatibleDistributionCandidate).length, color: 'text-red-400', ring: 'ring-red-500', bg: 'bg-red-500/10', dot: 'bg-red-400' },
+          { key: 'distribution_updated', label: 'Updated distribution packages', n: all.filter(hasDistributionUpdate).length, color: 'text-blue-400', ring: 'ring-blue-500', bg: 'bg-blue-500/10', dot: 'bg-blue-400' },
           { key: 'building',          label: 'Building',         n: count(['building', 'fixing']),                color: 'text-blue-400',   ring: 'ring-blue-500',   bg: 'bg-blue-500/10',   dot: 'bg-blue-400', pulse: true },
           { key: 'failed',            label: 'Failed',           n: count(['failed']),                              color: 'text-red-400',    ring: 'ring-red-500',    bg: 'bg-red-500/10',    dot: 'bg-red-400' },
           { key: 'missing_packages',  label: 'Missing deps',     n: count(['missing_packages']),                    color: 'text-amber-400',  ring: 'ring-amber-500',  bg: 'bg-amber-500/10',  dot: 'bg-amber-400' },
@@ -957,7 +958,7 @@ export default function ProjectDetail() {
             </div>
             {/* Stat cards */}
             <div className="flex flex-wrap gap-2">
-              {stats.filter(s => s.n > 0 || ['version_conflict', 'distribution_candidate', 'distribution_incompatible'].includes(s.key)).map(s => (
+              {stats.filter(s => s.n > 0 || ['version_conflict', 'distribution_candidate', 'distribution_incompatible', 'distribution_updated'].includes(s.key)).map(s => (
                 <button
                   key={s.key}
                   onClick={() => handleStatusFilterClick(s.key)}

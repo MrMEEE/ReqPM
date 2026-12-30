@@ -107,7 +107,7 @@ objects:
       BUILD_POD_MEMORY_LIMIT: 8Gi
       BUILD_POD_CPU_LIMIT: "1"
       BUILD_POD_DISK_LIMIT: 20Gi
-      BUILD_TIMEOUT_SECONDS: "14400"
+      BUILD_TIMEOUT_SECONDS: "43200"
       # Build workers only wait for pods; "Maximum Concurrent Builds" sets the limit.
       BUILD_WORKERS: "8"
       REPOSITORY_DIR: /var/lib/reqpm-results/repositories

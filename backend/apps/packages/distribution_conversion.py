@@ -67,7 +67,11 @@ def selected_provider_available(package):
         or (selection.get('forced') and provider.get('can_force_version') is True)
     ):
         return False
+    if provider.get('rpm_compatible', True) is not True:
+        return False
     for relation in package.dependents.select_related('package'):
+        if relation.package.distribution_selection:
+            continue
         latest = relation.package.spec_revisions.order_by('-created_at', '-id').first()
         if latest:
             try:
@@ -111,7 +115,8 @@ def _mismatched_requirement(raw, name, version):
     return bool(requirement.specifier and Version(version) not in requirement.specifier)
 
 
-def convert_distribution(package_id, *, provider=None, force=False, user=None, automatic=False):
+def convert_distribution(package_id, *, provider=None, force=False, user=None, automatic=False,
+                         upgrade=False):
     """Convert to a verified provider, or revert to a locally built package."""
     project_id = Package.objects.only('project_id').get(pk=package_id).project_id
     errors = []
@@ -137,8 +142,10 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
         existing = package.distribution_selection
         revisions = []
         if provider is not None:
-            if existing:
+            if existing and not upgrade:
                 raise DistributionConversionError('Convert back to a local package before selecting another provider.')
+            if upgrade and not existing:
+                raise DistributionConversionError('Select a distribution provider before updating it.')
             if snapshot_stale(package):
                 raise DistributionConversionError('Distribution availability is stale; refresh it first.')
             selected = next(
@@ -147,13 +154,27 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
             )
             if not selected:
                 raise DistributionConversionError('The selected provider is no longer available.')
+            if upgrade and not (
+                selected.get('newer_than_selected')
+                and selected.get('update_from_evr') == existing['provider'].get('evr')
+                and provider.get('update_from_evr') == existing['provider'].get('evr')
+            ):
+                raise DistributionConversionError('This RPM is not a newer version of the selected provider.')
+            if selected.get('rpm_compatible', True) is not True:
+                raise DistributionConversionError(
+                    'The selected provider does not have verified compatible RPM dependencies; refresh availability.'
+                )
             if selected.get('compatible') is not True:
                 if not force or selected.get('can_force_version') is not True:
                     raise DistributionConversionError('This provider cannot safely satisfy the recorded requirements.')
-            overrides = {}
+            overrides = dict(existing.get('overrides', {})) if upgrade else {}
             for relation in package.dependents.select_related('package'):
                 dependent = relation.package
+                if dependent.distribution_selection:
+                    continue
                 if dependent.pk == package.pk:
+                    continue
+                if dependent.distribution_selection:
                     continue
                 mismatched = _mismatched_requirement(
                     relation.version_constraint, package.python_name or package.name, selected['version'],
@@ -169,19 +190,21 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
                             raise DistributionConversionError(
                                 f'{dependent.name} has an incompatible requirement; explicit version override is required.'
                             )
-                        if dependent.distribution_selection:
-                            raise DistributionConversionError(
-                                f'{dependent.name} is also provided by the distribution; its RPM requirements cannot be changed.'
-                            )
                         if not latest:
                             raise DistributionConversionError(
                                 f'{dependent.name} needs a spec before its requirements can be relaxed.'
                             )
-                        content, record = add_distribution_version_override(
-                            latest.content, package.python_name or package.name, package.pk,
-                        )
-                        revisions.append((dependent, content, 'Relax requirements for distribution provider'))
-                        overrides[str(dependent.pk)] = record
+                        if str(dependent.pk) in overrides:
+                            validate_distribution_version_override(
+                                latest.content, package.python_name or package.name,
+                                overrides[str(dependent.pk)],
+                            )
+                        else:
+                            content, record = add_distribution_version_override(
+                                latest.content, package.python_name or package.name, package.pk,
+                            )
+                            revisions.append((dependent, content, 'Relax requirements for distribution provider'))
+                            overrides[str(dependent.pk)] = record
                 except ValueError as exc:
                     raise DistributionConversionError(f'{dependent.name}: {exc}') from exc
             selection = {
@@ -207,6 +230,22 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
                 revisions.append((dependent, content, 'Restore requirements after distribution conversion'))
             selection = {}
 
+        updated_providers = package.distribution_providers
+        if selection:
+            from backend.apps.packages.rpm_dependency_metadata import inspect_rpm_candidates
+            updates = {
+                (item['name'], item['arch'], item['evr']): item
+                for item in inspect_rpm_candidates([
+                    {key: item[key] for key in ('name', 'arch', 'evr')}
+                    for item in updated_providers
+                ], [], package.python_name or package.name, selection['provider'])
+            }
+            updated_providers = [{
+                **item,
+                'newer_than_selected': updates[(item['name'], item['arch'], item['evr'])]['newer_than_selected'],
+                'update_from_evr': selection['provider']['evr'],
+            } for item in updated_providers]
+
         invalidated, errors = invalidate_built_dependents(package, dependents)
         changed_ids.extend(invalidated)
         if not errors:
@@ -223,11 +262,27 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
                     )
                     changed_ids.append(dependent.pk)
                 package.distribution_selection = selection
+                package.distribution_providers = updated_providers
+                package.distribution_update_available = bool(selection) and any(
+                    item['newer_than_selected'] for item in updated_providers
+                )
                 package.distribution_auto_select_pending = False
                 package.build_status = 'not_required' if selection else 'not_built'
                 package.status = 'ready' if selection or package.spec_revisions.exists() else 'pending'
-                package.save(update_fields=['distribution_selection', 'distribution_auto_select_pending', 'build_status', 'status'])
+                package.save(update_fields=[
+                    'distribution_selection', 'distribution_auto_select_pending', 'build_status', 'status',
+                    'distribution_update_available',
+                    'distribution_providers',
+                ])
                 changed_ids.append(package.pk)
+                if upgrade:
+                    for dependent in dependents:
+                        if dependent.distribution_selection:
+                            continue
+                        dependent.refresh_from_db()
+                        dependent.build_status = 'waiting_for_deps'
+                        dependent.save(update_fields=['build_status'])
+                        changed_ids.append(dependent.pk)
     return package, list(dict.fromkeys(changed_ids)), errors
 
 

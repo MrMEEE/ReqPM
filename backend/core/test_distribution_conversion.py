@@ -80,10 +80,10 @@ class DistributionConversionTests(TestCase):
         self.package.refresh_from_db()
         return self.package.distribution_providers[0]
 
-    def convert(self, provider=None, force=False, mode='distribution', confirm=True):
+    def convert(self, provider=None, force=False, mode='distribution', confirm=True, upgrade=False):
         request = self.factory.post(
             '/api/packages/1/convert-distribution/',
-            {'mode': mode, 'provider': provider, 'force': force, 'confirm': confirm}, format='json',
+            {'mode': mode, 'provider': provider, 'force': force, 'confirm': confirm, 'upgrade': upgrade}, format='json',
         )
         force_authenticate(request, self.user)
         return PackageViewSet.as_view({'post': 'convert_distribution'})(request, pk=self.package.pk)
@@ -111,6 +111,86 @@ class DistributionConversionTests(TestCase):
         self.relation.save(update_fields=['version_constraint'])
         self.package.refresh_from_db()
         self.assertFalse(dependency_satisfied(self.package))
+
+    def test_release_update_requires_confirmation_and_rebuilds_transitive_local_packages(self):
+        self.assertEqual(self.convert(self.scan()).status_code, 200)
+        transitive = Package.objects.create(project=self.project, name='application', build_status='completed')
+        SpecFileRevision.objects.create(package=transitive, content='Name: application', commit_message='initial')
+        PackageDependency.objects.create(package=transitive, depends_on=self.consumer)
+        external_provider = {
+            **PROVIDER, 'name': 'python3-external', 'evr': '1-1',
+            'requires': ['python3dist(requests) >= 2'], 'provides': ['python3dist(external) = 1'],
+        }
+        external = Package.objects.create(
+            project=self.project, name='external', build_status='not_required',
+            distribution_selection={'provider': external_provider},
+        )
+        rpm_transitive = Package.objects.create(project=self.project, name='rpm-transitive', build_status='completed')
+        SpecFileRevision.objects.create(package=rpm_transitive, content='Name: rpm-transitive', commit_message='initial')
+        PackageDependency.objects.create(package=rpm_transitive, depends_on=external)
+        self.consumer.build_status = 'completed'
+        self.consumer.save(update_fields=['build_status'])
+        newer = {**PROVIDER, 'evr': '2.32.4-2.el10'}
+        with patch('backend.apps.packages.distribution.query_distribution', return_value={
+            'requests': [{**item, 'provides': ['python3dist(requests) = 2.32.4']} for item in (PROVIDER, newer)],
+            'external': [external_provider],
+        }):
+            refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertTrue(self.package.distribution_update_available)
+        update = next(p for p in self.package.distribution_providers if p['newer_than_selected'])
+        self.assertEqual(self.convert(update, upgrade=True, confirm=False).status_code, 400)
+        self.assertEqual(self.package.distribution_selection['provider']['evr'], PROVIDER['evr'])
+        self.assertEqual(self.convert({**update, 'update_from_evr': 'obsolete'}, upgrade=True).status_code, 409)
+        self.consumer.build_status = 'building'
+        self.consumer.save(update_fields=['build_status'])
+        self.assertEqual(self.convert(update, upgrade=True).status_code, 409)
+        self.consumer.build_status = 'completed'
+        self.consumer.save(update_fields=['build_status'])
+        with patch.object(Package, 'source_fetched', new_callable=PropertyMock, return_value=True), \
+                patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch:
+            response = self.convert(update, upgrade=True)
+        self.assertEqual(response.status_code, 200, response.data)
+        affected = {self.consumer.pk, transitive.pk, rpm_transitive.pk}
+        self.assertEqual(set(response.data['rebuild_queued']), affected)
+        self.assertEqual({call.args[0] for call in dispatch.call_args_list}, affected)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.distribution_selection['provider']['evr'], newer['evr'])
+        self.assertFalse(self.package.distribution_update_available)
+        self.consumer.refresh_from_db()
+        transitive.refresh_from_db()
+        external.refresh_from_db()
+        self.assertEqual(self.consumer.build_status, 'waiting_for_deps')
+        self.assertEqual(transitive.build_status, 'waiting_for_deps')
+        self.assertEqual(external.build_status, 'not_required')
+        self.assertEqual(self.convert(update, upgrade=True).status_code, 409)
+
+    def test_update_dispatches_missing_spec_and_source_preparation(self):
+        self.assertEqual(self.convert(self.scan()).status_code, 200)
+        no_spec = Package.objects.create(project=self.project, name='no-spec')
+        PackageDependency.objects.create(package=no_spec, depends_on=self.package, version_constraint='requests>=2')
+        with patch('backend.apps.packages.distribution.query_distribution', return_value={
+            'requests': [{**PROVIDER, 'evr': '2.32.4-2.el10'}],
+        }):
+            refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        with patch.object(Package, 'source_fetched', new_callable=PropertyMock, return_value=False), \
+                patch('backend.apps.packages.tasks.fetch_package_source_task.delay') as fetch, \
+                patch('backend.apps.packages.views.generate_spec_file_task.delay') as spec:
+            response = self.convert(self.package.distribution_providers[0], upgrade=True)
+        self.assertEqual(response.status_code, 200, response.data)
+        fetch.assert_called_once_with(self.consumer.pk, auto_build=True)
+        spec.assert_called_once_with(no_spec.pk, auto_build=True)
+
+    def test_updated_distribution_list_filter_preserves_pagination(self):
+        self.package.distribution_update_available = True
+        self.package.save(update_fields=['distribution_update_available'])
+        request = self.factory.get('/api/packages/', {'distribution_updates': 'true'})
+        force_authenticate(request, self.user)
+        response = PackageViewSet.as_view({'get': 'list'})(request)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['count'], 1)
+        self.assertEqual(response.data['results'][0]['id'], self.package.pk)
 
     def test_refreshed_compatible_provider_resumes_waiters_after_graph_change(self):
         provider = self.scan()
@@ -158,21 +238,32 @@ class DistributionConversionTests(TestCase):
         self.assertEqual(blocker['reason'], 'Distribution provider requires review')
 
     def test_conversion_preserves_distribution_selected_dependents_with_build_history(self):
-        provider = self.scan()
-        self.consumer.distribution_selection = {'provider': {'name': 'external'}}
+        consumer_provider = {
+            **PROVIDER, 'name': 'python3-consumer', 'version': '1',
+            'requires': ['python3dist(requests) >= 2'],
+            'provides': ['python3dist(consumer) = 1'],
+        }
+        self.consumer.distribution_selection = {'provider': consumer_provider}
         self.consumer.build_status = 'not_required'
         self.consumer.rpm_path = ''
         self.consumer.save(update_fields=['distribution_selection', 'build_status', 'rpm_path'])
         PackageBuild.objects.create(
             package=self.consumer, rhel_version='10', mock_config='test', status='completed',
         )
+        with patch('backend.apps.packages.distribution.query_distribution', return_value={
+            'requests': [{**PROVIDER, 'requires': [], 'provides': ['python3dist(requests) = 2.32.4']}],
+            'consumer': [consumer_provider],
+        }):
+            refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        provider = self.package.distribution_providers[0]
 
         response = self.convert(provider)
 
         self.assertEqual(response.status_code, 200, response.data)
         self.consumer.refresh_from_db()
         self.assertEqual(self.consumer.build_status, 'not_required')
-        self.assertEqual(self.consumer.distribution_selection['provider']['name'], 'external')
+        self.assertEqual(self.consumer.distribution_selection['provider']['name'], 'python3-consumer')
         self.assertTrue(self.consumer.builds.exists())
 
     def test_bulk_conversion_reports_busy_stale_and_unverified_packages(self):
@@ -352,9 +443,11 @@ class DistributionConversionTests(TestCase):
         self.consumer.distribution_selection = {'provider': {'name': 'external-consumer'}}
         self.consumer.build_status = 'not_required'
         self.consumer.save(update_fields=['distribution_selection', 'build_status'])
+        self.relation.version_constraint = 'requests<2'
+        self.relation.save(update_fields=['version_constraint'])
         response = self.convert(self.scan(), force=True)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('RPM requirements cannot be changed', response.data['detail'])
+        self.assertIn('verified compatible RPM dependencies', response.data['detail'])
         self.package.refresh_from_db()
         self.assertFalse(self.package.distribution_selection)
 

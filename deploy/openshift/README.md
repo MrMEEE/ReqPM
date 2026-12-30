@@ -35,9 +35,13 @@ limit (rounded up), and may use 20Gi of node disk
 build pods run at once, up to `BUILD_WORKERS`. Restarting the builds deployment
 still interrupts active builds, and their pods are removed.
 
-A build may run for `BUILD_TIMEOUT_SECONDS` (14400, four hours). A build that
-times out or runs out of memory or disk records that as its failure reason and
-is not sent to the automatic fixers.
+A build may run for `BUILD_TIMEOUT_SECONDS` (43200, twelve hours in this
+deployment; the local default is four hours). Restart application components
+after changing this setting: task publishers embed their limits in queued
+messages, and build workers set pod deadlines. Requeue pending builds published
+with the old limit; let active builds finish before restarting their worker.
+A build that times out or runs out of memory or disk records that as its
+failure reason and is not sent to the automatic fixers.
 
 Application, MariaDB and Valkey containers use `catatonit` as PID 1 to reap
 orphaned processes and forward termination signals to their main process.
@@ -120,3 +124,16 @@ cached across navigation and receive incremental WebSocket updates; a
 30-second background refresh recovers missed events and bulk database updates.
 The project package filters include **Distribution Incompatible** for fresh
 provider results where every available provider is incompatible.
+
+Distribution checks use the selected RPM's actual `Requires` and `Provides`,
+not dependency constraints from a different PyPI release. Refresh availability
+after upgrading to replace old snapshots. Missing or unsupported RPM metadata
+is reported as unverified and cannot be bypassed by forcing a version.
+
+The **Distribution Updated** package filter shows selected RPMs with a newer
+version or release in the configured repositories. The selected and available
+RPM EVRs are displayed separately. Updates are never accepted automatically:
+confirm **Update & Rebuild** to select the new RPM and queue all direct and
+transitive locally built dependents for rebuilding. Distribution-provided
+dependents retain their selection and are not rebuilt. Active builds block
+updates; stale availability must be refreshed first.

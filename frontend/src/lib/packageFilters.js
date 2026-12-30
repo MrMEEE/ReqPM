@@ -17,6 +17,10 @@ export function hasIncompatibleDistributionCandidate(pkg) {
     && pkg.distribution_providers.every(provider => provider.compatible === false);
 }
 
+export function hasDistributionUpdate(pkg) {
+  return Boolean(pkg.distribution_selection?.provider && pkg.distribution_update_available);
+}
+
 export function matchesPackageFilters(pkg, filters, statusFilterMap) {
   if (!filters.length) return true;
   return filters.some((key) => (
@@ -26,6 +30,8 @@ export function matchesPackageFilters(pkg, filters, statusFilterMap) {
         ? hasCompatibleDistributionCandidate(pkg)
         : key === 'distribution_incompatible'
           ? hasIncompatibleDistributionCandidate(pkg)
+        : key === 'distribution_updated'
+          ? hasDistributionUpdate(pkg)
         : (statusFilterMap[key] || []).includes(pkg.build_status)
   ));
 }

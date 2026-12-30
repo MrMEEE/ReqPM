@@ -8,6 +8,7 @@ from django.test import override_settings
 from backend.apps.packages.distribution import (
     DistributionQueryError, evaluate_providers, parse_mock_repoquery, query_distribution,
 )
+from backend.apps.packages.rpm_dependency_metadata import inspect_rpm_candidates
 from backend.plugins.builders.repositories import parse_external_repositories
 
 
@@ -24,6 +25,51 @@ DEBUG util.py:609:  Child return code was: 0
 
 
 class DistributionQueryTests(TestCase):
+    def test_preserves_rpm_requires_and_provides_in_query_records(self):
+        log = """
+DEBUG util.py:537:  REQPM|python3-msal|noarch|1.39.0-1.el10|epel|python3dist(msal) = 1.39
+DEBUG util.py:537:  python3.12dist(msal) = 1.39
+DEBUG util.py:537:  REQPM-REQUIRES|(python3.12dist(cryptography) < 51~~ with python3.12dist(cryptography) >= 2.5)
+DEBUG util.py:537:  python(abi) = 3.12
+DEBUG util.py:537:  REQPM-END
+"""
+        entries = parse_mock_repoquery(log)['msal']
+        self.assertEqual(len(entries), 2)
+        for entry in entries:
+            self.assertEqual(len(entry['provides']), 2)
+            self.assertEqual(entry['requires'], [
+                '(python3.12dist(cryptography) < 51~~ with python3.12dist(cryptography) >= 2.5)',
+                'python(abi) = 3.12',
+            ])
+
+    def test_rpm_requirements_use_native_bounds_and_detect_release_updates(self):
+        selected = {'name': 'python3-cryptography', 'arch': 'x86_64', 'evr': '49.0.0-1.el10'}
+        candidates = [
+            {**selected, 'evr': '49.0.0-2.el10', 'provides': ['python3.12dist(cryptography) = 49']},
+            {**selected, 'evr': '51.0.0-1.el10', 'provides': ['python3.12dist(cryptography) = 51']},
+            {**selected, 'evr': '48.0.0-1.el10', 'provides': ['python3.12dist(cryptography) = 48']},
+        ]
+        consumer = {
+            'name': 'python3-msal', 'evr': '1.39.0-1.el10',
+            'requires': ['(python3.12dist(cryptography) < 51~~ with python3.12dist(cryptography) >= 2.5)'],
+        }
+        result = inspect_rpm_candidates(candidates, [consumer], 'cryptography', selected)
+        self.assertFalse(result[0]['rpm_compatible'])
+        self.assertTrue(result[1]['rpm_compatible'])
+        self.assertTrue(result[1]['newer_than_selected'])
+        self.assertFalse(result[2]['newer_than_selected'])
+        unknown = inspect_rpm_candidates(candidates, [{'name': 'msal'}], 'cryptography')
+        self.assertIsNone(unknown[0]['rpm_compatible'])
+
+    def test_rpm_update_order_respects_epochs_and_never_selects_a_downgrade(self):
+        selected = {'name': 'python3-example', 'arch': 'noarch', 'evr': '3:1-2'}
+        result = inspect_rpm_candidates([
+            {**selected, 'evr': '2:99-4'}, {**selected, 'evr': '3:1-3'},
+            {**selected, 'evr': '3:1-1'},
+        ], [], 'example', selected)
+        self.assertEqual([p['evr'] for p in result], ['3:1-3', '3:1-1', '2:99-4'])
+        self.assertEqual([p['newer_than_selected'] for p in result], [True, False, False])
+
     def test_external_repository_configuration_rejects_unsafe_entries(self):
         valid = 'vendor|https://example.com/$releasever/$basearch|https://example.com/RPM-GPG-KEY'
         self.assertEqual(len(parse_external_repositories(valid)), 1)
