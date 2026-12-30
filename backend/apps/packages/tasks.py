@@ -2273,6 +2273,7 @@ def _detect_and_fix_unpackaged_files(package_id: int, build_log: str):
         # Also collect top-level site-packages module names that are missing from save_files
         files_to_add = []
         missing_save_modules = []        # new module names to inject into %pyproject_save_files
+        needs_save_auto = False
         sitelib_pth_files = []           # loose .pth files in site-packages (not modules)
         _seen_missing_modules = set()
         unpkgd_sitelib_rels = []         # site-package-relative paths missed by +auto
@@ -2302,6 +2303,8 @@ def _detect_and_fix_unpackaged_files(package_id: int, build_log: str):
                 if top.endswith('.pth'):
                     # Loose .pth file — needs explicit %files entry
                     sitelib_pth_files.append(file_path)
+                elif not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', top):
+                    needs_save_auto = True
                 elif top not in existing_save_modules and top not in _seen_missing_modules:
                     missing_save_modules.append(top)
                     _seen_missing_modules.add(top)
@@ -2359,11 +2362,15 @@ def _detect_and_fix_unpackaged_files(package_id: int, build_log: str):
 
         # If named %pyproject_save_files misses some site-packages siblings,
         # add the missing module names to the %pyproject_save_files line.
-        if missing_save_modules and uses_pyproject_save_named:
-            logger.info(f"Adding missing modules to %pyproject_save_files: {missing_save_modules}")
-            log_package(package_id, 'info',
-                        f'Adding missing modules to %%pyproject_save_files: {missing_save_modules}')
-            new_save_line = pyproject_save_line + ' ' + ' '.join(missing_save_modules)
+        if (missing_save_modules or needs_save_auto) and uses_pyproject_save_named:
+            if needs_save_auto:
+                new_save_line = pyproject_save_line + ' +auto'
+                message = 'Including unclassified wheel files with %pyproject_save_files +auto'
+            else:
+                new_save_line = pyproject_save_line + ' ' + ' '.join(missing_save_modules)
+                message = f'Adding missing modules to %pyproject_save_files: {missing_save_modules}'
+            logger.info(message)
+            log_package(package_id, 'info', message)
             new_spec_content = spec_content.replace(pyproject_save_line, new_save_line, 1)
             # Also add any loose .pth files to %files if needed
             if files_to_add:
@@ -2380,7 +2387,10 @@ def _detect_and_fix_unpackaged_files(package_id: int, build_log: str):
             SpecFileRevision.objects.create(
                 package=package,
                 content=new_spec_content,
-                commit_message=f'Auto-fixed: Added {missing_save_modules} to %%pyproject_save_files'
+                commit_message=(
+                    'Auto-fixed: include unclassified wheel files with %pyproject_save_files +auto'
+                    if needs_save_auto else f'Auto-fixed: Added {missing_save_modules} to %%pyproject_save_files'
+                )
             )
             logger.info(f"Updated %%pyproject_save_files with missing modules for {package.name}")
             return True
@@ -2621,6 +2631,30 @@ def _detect_and_fix_wrong_module_glob(package_id: int, build_log: str) -> bool:
         seen = set()
         matched_items = [i for i in matched_items if not (i in seen or seen.add(i))]
 
+        failed_globs = {
+            token.strip().lower()
+            for item in matched_items
+            for token in item.split(',')
+            if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', token.strip())
+        }
+        save_line = re.search(r'^%pyproject_save_files[ \t]+([^\n]+)$', working_spec, re.MULTILINE)
+        if failed_globs and save_line:
+            tokens = save_line.group(1).split()
+            remaining = [token for token in tokens if token.lower() not in failed_globs]
+            remaining_globs = [
+                token for token in remaining
+                if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', token)
+            ]
+            if len(remaining) < len(tokens) and remaining_globs:
+                repaired = working_spec[:save_line.start(1)] + ' '.join(remaining) + working_spec[save_line.end(1):]
+                if repaired != current_spec.content and repaired not in recent_specs[1:]:
+                    SpecFileRevision.objects.create(
+                        package=package, content=repaired,
+                        commit_message='Auto-fixed: removed unmatched %pyproject_save_files module globs',
+                    )
+                    log_package(package_id, 'info', 'Removed unmatched module globs; kept remaining module globs.')
+                    return True
+
         new_spec, fixes = fixer._fix_wrong_module_glob(working_spec, matched_items)
 
         # Dist-info directory names are often the best module clue for these
@@ -2647,7 +2681,7 @@ def _detect_and_fix_wrong_module_glob(package_id: int, build_log: str) -> bool:
                 counts[r] = counts.get(r, 0) + 1
             module_root = max(counts, key=counts.get)
 
-        bad_globs = {m.lower() for m in matched_items}
+        bad_globs = failed_globs | {m.lower() for m in matched_items}
 
         # Globs this fixer already tried for the current version and that still
         # ended in a glob error must not be suggested again (prevents A->B->A).

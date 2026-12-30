@@ -47,6 +47,9 @@ timeouts and execution errors reject the proposal; a missing `rpmspec` retains
 the logged best-effort validation behavior.
 When the repeat guard discards a previously tried spec, the associated AI
 exchange is marked unchanged with an explanation, not left as "Fix applied".
+For unpackaged wheel data, the rule-based fixer adds `+auto` rather than
+mistaking loose filenames for Python module names. When RPM reports several
+unmatched module globs, it removes those globs while preserving valid ones.
 
 The existing build worker concurrency and maximum simultaneous builds settings
 are unchanged. **AI Fix Worker Concurrency** defaults to **2** and is independently

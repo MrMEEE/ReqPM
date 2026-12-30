@@ -12,6 +12,7 @@ from backend.apps.packages.tasks import (
     _AI_FIXER_NAME,
     _MAX_APPLICATIONS_PER_FIXER,
     _detect_and_fix_unpackaged_files,
+    _detect_and_fix_wrong_module_glob,
     _run_autofix_round,
     _spec_fingerprint,
 )
@@ -175,6 +176,36 @@ class UnpackagedFileFixTests(TestCase):
                '/usr/lib64/python3.12/site-packages/docs/__pycache__/file.cpython-312.\n')
         self.assertFalse(_detect_and_fix_unpackaged_files(self.package.pk, log))
         self.assertEqual(self.package.spec_revisions.count(), 1)
+
+    def test_loose_wheel_data_uses_auto_instead_of_invalid_module_globs(self):
+        SpecFileRevision.objects.create(
+            package=self.package,
+            content='%install\n%pyproject_save_files demo\n\n%files -f %{pyproject_files}\n',
+        )
+        log = (
+            'Installed (but unpackaged) file(s) found:\n'
+            '/usr/lib64/python3.12/site-packages/CHANGELOG.rst\n'
+            '/usr/lib64/python3.12/site-packages/docs/example.py\n'
+            '/usr/lib64/python3.12/site-packages/tests/test_demo.py\n'
+            '/usr/bin/demo\n'
+        )
+        self.assertTrue(_detect_and_fix_unpackaged_files(self.package.pk, log))
+        content = self.package.spec_revisions.order_by('-id').first().content
+        self.assertIn('%pyproject_save_files demo +auto\n', content)
+        self.assertNotIn('demo CHANGELOG.rst', content)
+        self.assertIn('%{_bindir}/demo', content)
+
+    def test_remove_multiple_failed_globs_without_discarding_valid_modules(self):
+        SpecFileRevision.objects.create(
+            package=self.package,
+            content='%install\n%pyproject_save_files release _cffi_src demo +auto\n%files -f %{pyproject_files}\n',
+        )
+        log = 'ValueError: Globs did not match any module: _cffi_src, release\n'
+        self.assertTrue(_detect_and_fix_wrong_module_glob(self.package.pk, log))
+        content = self.package.spec_revisions.order_by('-id').first().content
+        self.assertIn('%pyproject_save_files demo +auto\n', content)
+        self.assertNotIn('_cffi_src', content)
+        self.assertNotIn('release', content)
 
 
 class SourceTopLevelModulesTests(SimpleTestCase):
