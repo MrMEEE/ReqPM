@@ -116,6 +116,37 @@ class DistributionConversionTests(TestCase):
         self.package.refresh_from_db()
         self.assertFalse(dependency_satisfied(self.package))
 
+    def test_conversion_accepts_blank_and_whitespace_dependency_constraints(self):
+        self.relation.version_constraint = ''
+        self.relation.save(update_fields=['version_constraint'])
+        other = Package.objects.create(project=self.project, name='other-consumer')
+        whitespace_relation = PackageDependency.objects.create(
+            package=other, depends_on=self.package, version_constraint='  ',
+        )
+        response = self.convert(self.scan())
+        self.assertEqual(response.status_code, 200, response.data)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.build_status, 'not_required')
+        self.assertEqual(self.package.distribution_selection['provider']['version'], PROVIDER['version'])
+        self.assertTrue(dependency_satisfied(self.package))
+        self.relation.refresh_from_db()
+        whitespace_relation.refresh_from_db()
+        self.assertEqual(self.relation.version_constraint, '')
+        self.assertEqual(whitespace_relation.version_constraint, '  ')
+
+    def test_blank_dependency_constraint_does_not_bypass_spec_version_constraint(self):
+        self.relation.version_constraint = ''
+        self.relation.save(update_fields=['version_constraint'])
+        SpecFileRevision.objects.create(
+            package=self.consumer, content=SPEC.replace('>= 2', '>= 3'), commit_message='incompatible pin',
+        )
+        response = self.convert(self.scan())
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('explicit version override is required', response.data['detail'])
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.distribution_selection, {})
+        self.assertTrue((self.root / 'package_builds' / str(self.package.pk)).exists())
+
     def test_release_update_requires_confirmation_and_rebuilds_transitive_local_packages(self):
         self.assertEqual(self.convert(self.scan()).status_code, 200)
         transitive = Package.objects.create(project=self.project, name='application', build_status='completed')

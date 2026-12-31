@@ -148,7 +148,8 @@ packages may be selected automatically only when compatibility is verified and
 neither they nor their dependents have builds or build history; otherwise review
 the result manually. Unrecorded requirements and Git sources are not assumed
 compatible. A recorded dependency link with a blank version constraint means
-an unversioned requirement, not an unknown requirement.
+an unversioned requirement, not an unknown requirement. Source conversion accepts
+these links but still checks version constraints in dependent spec files.
 The project overview's **Distribution compatible** filter shows
 local packages with a fresh, compatible provider; **Distribution** shows those
 already using a distribution package. **Distribution newer** shows local

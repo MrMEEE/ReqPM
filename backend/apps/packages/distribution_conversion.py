@@ -268,7 +268,9 @@ def reschedule_distribution_builds(package_ids):
 
 def _mismatched_requirement(raw, name, version):
     raw = raw.strip()
-    if raw and raw[0] in '<>=!~(':
+    if not raw:
+        return False
+    if raw[0] in '<>=!~(':
         raw = f'{name}{raw}'
     requirement = Requirement(raw)
     return bool(requirement.specifier and Version(version) not in requirement.specifier)
