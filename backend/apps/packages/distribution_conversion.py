@@ -56,15 +56,16 @@ def selected_provider_available(package):
     selection = package.distribution_selection
     if not selection or snapshot_stale(package):
         return False
-    if selection.get('forced') and selection.get('input_hash') != package.distribution_input_hash:
-        return False
     provider = next(
         (item for item in package.distribution_providers if _same_provider(item, selection['provider'])),
         None,
     )
     if not provider or not (
         provider.get('compatible') is True
-        or (selection.get('forced') and provider.get('can_force_version') is True)
+        or (
+            selection.get('forced') and provider.get('can_force_version') is True
+            and selection.get('input_hash') == package.distribution_input_hash
+        )
     ):
         return False
     if provider.get('rpm_compatible', True) is not True:
@@ -264,6 +265,11 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
                     )
                     changed_ids.append(dependent.pk)
                 package.distribution_selection = selection
+                if selection:
+                    package.distribution_input_hash = availability_input_hash(
+                        package, [(link.package_id, link.version_constraint) for link in package.dependents.all()],
+                    )
+                    selection['input_hash'] = package.distribution_input_hash
                 package.distribution_providers = updated_providers
                 package.distribution_update_available = bool(selection) and any(
                     item['newer_than_selected'] for item in updated_providers
@@ -275,6 +281,7 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
                     'distribution_selection', 'distribution_auto_select_pending', 'build_status', 'status',
                     'distribution_update_available',
                     'distribution_providers',
+                    'distribution_input_hash',
                 ])
                 changed_ids.append(package.pk)
                 if upgrade:

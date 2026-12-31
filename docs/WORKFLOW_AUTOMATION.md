@@ -178,9 +178,15 @@ reversible spec overrides. Force still cannot override unknown source identity
 (Git, direct URLs, malformed requirements or different package names), or change
 requirements of another distribution RPM. A stale selection or changed override blocks dependent builds
 until reviewed. Separately published repositories are not modified.
-After a refresh, an unforced selection is revalidated against current requirements
-and dependent specs, and newly unblocked builds are resumed. Forced selections
-still require review when recorded requirements change.
+Once a distribution RPM is selected, its version takes precedence over the
+direct project version requirements for that package. The original requirements
+are preserved and apply again after converting back to a local build. Refreshes
+still check direct extras, source identity, dependent requirements and specs,
+and RPM compatibility; newly unblocked builds are resumed. Existing selections
+are revalidated on refresh without requiring reselection. Existing force
+approvals are carried forward only if their recorded inputs are unchanged.
+A fully compatible provider needs no force approval; otherwise changed
+effective requirements still require review.
 
 When a discovered transitive dependency has an incompatible version, ReqPM
 selects the highest stable PyPI release satisfying all recorded project build

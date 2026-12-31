@@ -232,6 +232,98 @@ class DistributionConversionTests(TestCase):
             refresh_distribution_availability_task.run(self.project.pk)
         wake.assert_called_once_with(self.package.pk)
 
+    def test_selected_provider_overrides_project_pin_after_refresh(self):
+        from backend.apps.packages.serializers import get_dependency_blockers
+
+        self.assertEqual(self.convert(self.scan()).status_code, 200)
+        self.package.direct_requirements = ['requests==3']
+        self.package.save(update_fields=['direct_requirements'])
+        self.consumer.build_status = 'waiting_for_deps'
+        self.consumer.save(update_fields=['build_status'])
+        with patch('backend.apps.packages.distribution.query_distribution', return_value={'requests': [PROVIDER]}), \
+             patch('backend.apps.packages.tasks.trigger_waiting_builds') as wake:
+            refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertTrue(self.package.distribution_providers[0]['compatible'])
+        self.assertTrue(dependency_satisfied(self.package))
+        self.assertEqual(get_dependency_blockers(self.consumer), [])
+        wake.assert_called_once_with(self.package.pk)
+        self.assertEqual(self.package.direct_requirements, ['requests==3'])
+
+        self.assertEqual(self.convert(mode='local').status_code, 200)
+        provider = self.scan()
+        self.assertFalse(provider['compatible'])
+        self.assertIn('Version 2.32.4 does not satisfy requests==3.', provider['compatibility_reasons'])
+
+    def test_selected_provider_still_checks_consumer_constraints_and_direct_extras(self):
+        self.assertEqual(self.convert(self.scan()).status_code, 200)
+        self.package.direct_requirements = ['requests==3']
+        self.package.save(update_fields=['direct_requirements'])
+        self.relation.version_constraint = 'requests>=3'
+        self.relation.save(update_fields=['version_constraint'])
+        provider = self.scan()
+        self.assertFalse(provider['compatible'])
+        self.assertIn('Version 2.32.4 does not satisfy requests>=3.', provider['compatibility_reasons'])
+        self.assertNotIn('Version 2.32.4 does not satisfy requests==3.', provider['compatibility_reasons'])
+        self.assertFalse(dependency_satisfied(self.package))
+
+        self.relation.version_constraint = 'requests>=2'
+        self.relation.save(update_fields=['version_constraint'])
+        self.package.direct_requirements = ['requests[security]==3']
+        self.package.save(update_fields=['direct_requirements'])
+        provider = self.scan()
+        self.assertFalse(provider['compatible'])
+        self.assertIn('Missing RPM extras: security.', provider['compatibility_reasons'])
+        self.assertFalse(dependency_satisfied(self.package))
+
+    def test_forced_direct_pin_override_survives_refresh_and_pin_changes(self):
+        self.package.direct_requirements = ['requests==3']
+        self.package.save(update_fields=['direct_requirements'])
+        self.assertEqual(self.convert(self.scan(), force=True).status_code, 200)
+        self.package.refresh_from_db()
+        self.assertTrue(dependency_satisfied(self.package))
+        self.package.direct_requirements = ['requests==4']
+        self.package.save(update_fields=['direct_requirements'])
+        provider = self.scan()
+        self.assertTrue(provider['compatible'])
+        self.assertTrue(dependency_satisfied(self.package))
+
+    def _store_legacy_force_approval(self):
+        from backend.apps.packages.distribution import availability_input_hash
+
+        self.package.refresh_from_db()
+        legacy_hash = availability_input_hash(
+            self.package,
+            [(link.package_id, link.version_constraint) for link in self.package.dependents.all()],
+            legacy=True,
+        )
+        self.package.distribution_selection['input_hash'] = legacy_hash
+        self.package.distribution_input_hash = legacy_hash
+        self.package.save(update_fields=['distribution_selection', 'distribution_input_hash'])
+        return legacy_hash
+
+    def test_refresh_preserves_legacy_force_approval_for_unchanged_inputs(self):
+        self.relation.version_constraint = 'requests>=3'
+        self.relation.save(update_fields=['version_constraint'])
+        self.assertEqual(self.convert(self.scan(), force=True).status_code, 200)
+        legacy_hash = self._store_legacy_force_approval()
+        provider = self.scan()
+        self.assertFalse(provider['compatible'])
+        self.assertTrue(dependency_satisfied(self.package))
+        self.assertNotEqual(self.package.distribution_selection['input_hash'], legacy_hash)
+        self.assertEqual(self.package.distribution_selection['input_hash'], self.package.distribution_input_hash)
+
+    def test_refresh_does_not_extend_legacy_force_approval_after_graph_changes(self):
+        self.relation.version_constraint = 'requests>=3'
+        self.relation.save(update_fields=['version_constraint'])
+        self.assertEqual(self.convert(self.scan(), force=True).status_code, 200)
+        legacy_hash = self._store_legacy_force_approval()
+        other = Package.objects.create(project=self.project, name='other', version='1')
+        PackageDependency.objects.create(package=other, depends_on=self.package, version_constraint='requests>=3')
+        self.scan()
+        self.assertFalse(dependency_satisfied(self.package))
+        self.assertEqual(self.package.distribution_selection['input_hash'], legacy_hash)
+
     def test_refreshed_forced_provider_still_requires_review_after_graph_change(self):
         self.relation.version_constraint = 'requests>=3'
         self.relation.save(update_fields=['version_constraint'])

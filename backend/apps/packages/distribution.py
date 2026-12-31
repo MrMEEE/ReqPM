@@ -11,6 +11,7 @@ from pathlib import Path
 from django.conf import settings
 from django.core.cache import cache
 from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
@@ -53,6 +54,23 @@ def effective_incoming(package, incoming, selections):
         if relevant:
             links.append((pk, '\n'.join(relevant)))
     return links
+
+
+def effective_direct_requirements(package):
+    """A selected distribution RPM overrides source pins, not extras or identity."""
+    requirements = list(package.direct_requirements or [])
+    if not package.distribution_selection:
+        return requirements
+    effective = []
+    for raw in requirements:
+        try:
+            requirement = Requirement(raw)
+        except InvalidRequirement:
+            effective.append(raw)
+            continue
+        requirement.specifier = SpecifierSet()
+        effective.append(str(requirement))
+    return effective
 
 
 def parse_mock_repoquery(log):
@@ -210,7 +228,7 @@ def evaluate_providers(providers, *, package_name, python_version, requirements,
     return results
 
 
-def availability_input_hash(package, incoming, selections=None):
+def availability_input_hash(package, incoming, selections=None, *, legacy=False):
     """Detect changes to every recorded input used by compatibility checks."""
     project = package.project
     if selections is None:
@@ -224,7 +242,9 @@ def availability_input_hash(package, incoming, selections=None):
         'name': package.name, 'python_name': package.python_name,
         'version': package.version, 'git_requirement': package.git_requirement,
         'git_commit': package.git_commit, 'direct': package.is_direct_dependency,
-        'direct_requirements': sorted(package.direct_requirements or []),
+        'direct_requirements': sorted(
+            (package.direct_requirements or []) if legacy else effective_direct_requirements(package),
+        ),
         'incoming': sorted(incoming),
         'requested_extras': sorted(package.requested_extras or []),
         'enabled_extras': sorted(extra.name for extra in package.extras.all() if extra.enabled),
@@ -235,6 +255,8 @@ def availability_input_hash(package, incoming, selections=None):
         'rhel_version': project.rhel_version, 'python_version': project.python_version,
         'build_repositories': project.build_repositories, 'enable_epel': project.enable_epel,
     }
+    if not legacy:
+        data['direct_requirement_policy'] = 1
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 

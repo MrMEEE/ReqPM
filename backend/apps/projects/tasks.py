@@ -113,7 +113,8 @@ def scan_all_unused_dependencies_task():
 def refresh_distribution_availability_task(project_id: int, force: bool = False):
     from packaging.utils import canonicalize_name
     from backend.apps.packages.distribution import (
-        DistributionQueryError, availability_input_hash, effective_incoming, evaluate_providers, query_distribution,
+        DistributionQueryError, availability_input_hash, effective_direct_requirements,
+        effective_incoming, evaluate_providers, query_distribution,
     )
     from backend.apps.packages.models import Package, PackageDependency
     from backend.apps.packages.distribution_conversion import dependency_satisfied
@@ -169,7 +170,7 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
             for package in packages:
                 links = effective_incoming(package, incoming.get(package.pk, []), selections)
                 package._distribution_selections = selections
-                requirements = list(package.direct_requirements) + [
+                requirements = effective_direct_requirements(package) + [
                     requirement for dependent_id, requirement in links if dependent_id not in selections
                 ]
                 missing_direct = package.is_direct_dependency and not package.direct_requirements
@@ -193,6 +194,12 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                     'enable_epel': project.enable_epel,
                 }
                 package.distribution_input_hash = availability_input_hash(package, links, selections)
+                selection = package.distribution_selection
+                # Preserve pre-policy force approvals only for unchanged recorded inputs.
+                if selection.get('forced') and selection.get('input_hash') == availability_input_hash(
+                    package, links, selections, legacy=True,
+                ):
+                    selection['input_hash'] = package.distribution_input_hash
                 package.distribution_update_available = any(
                     provider.get('newer_than_selected') for provider in package.distribution_providers
                 )
