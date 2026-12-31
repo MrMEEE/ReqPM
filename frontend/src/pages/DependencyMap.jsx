@@ -1,8 +1,9 @@
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, RotateCcw } from 'lucide-react';
-import { useMemo, useCallback, useEffect, memo } from 'react';
+import { useMemo, useCallback, useEffect, useRef, memo } from 'react';
 import { projectsAPI } from '../lib/api';
+import { usePackageListUpdates } from '../hooks/usePackageListUpdates';
 import {
   ReactFlow,
   Background,
@@ -166,11 +167,19 @@ function FlowInner({ project, packagesData, isLoading, id, navigate }) {
   const [edges, setEdges, onEdgesChange] = useEdgesState(initEdges);
   const { fitView } = useReactFlow();
 
-  // Sync whenever package data changes
+  // Sync whenever package data changes, keeping the view unless packages were added or removed
+  const layoutKeyRef = useRef(null);
   useEffect(() => {
-    setNodes(initNodes);
+    const layoutKey = initNodes.map(node => node.id).sort().join(',');
+    const sameGraph = layoutKeyRef.current === layoutKey;
+    layoutKeyRef.current = layoutKey;
+    setNodes(current => {
+      if (!sameGraph) return initNodes;
+      const positions = new Map(current.map(node => [node.id, node.position]));
+      return initNodes.map(node => ({ ...node, position: positions.get(node.id) ?? node.position }));
+    });
     setEdges(initEdges);
-    if (initNodes.length) setTimeout(() => fitView({ padding: 0.15, duration: 400 }), 60);
+    if (!sameGraph && initNodes.length) setTimeout(() => fitView({ padding: 0.15, duration: 400 }), 60);
   }, [initNodes, initEdges, setNodes, setEdges, fitView]);
 
   const resetLayout = useCallback(() => {
@@ -296,6 +305,8 @@ export default function DependencyMap() {
     queryFn:  async () => (await projectsAPI.packages(id)).data,
     enabled:  !!id,
   });
+
+  usePackageListUpdates([id]);
 
   return (
     <ReactFlowProvider>

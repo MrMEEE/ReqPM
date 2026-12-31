@@ -6,6 +6,35 @@ export const packageListQueryOptions = {
   refetchInterval: 30_000,
 };
 
+const PACKAGE_STATE_QUERIES = new Set([
+  'packages', 'project-packages', 'project', 'package', 'package-dependencies',
+  'package-specs', 'package-logs', 'package-extras', 'package-builds',
+]);
+
+// Refetch values that socket messages do not carry, at most once per delay during bursts.
+export function createPackageRefresher(queryClient, delay = 2000) {
+  const filters = { predicate: query => PACKAGE_STATE_QUERIES.has(query.queryKey[0]) };
+  let timer = null;
+  const flush = () => {
+    // Restarting a slow fetch on every burst would keep it from ever finishing.
+    if (queryClient.isFetching(filters)) {
+      timer = setTimeout(flush, delay);
+      return;
+    }
+    timer = null;
+    queryClient.invalidateQueries(filters);
+  };
+  return {
+    schedule() {
+      timer ??= setTimeout(flush, delay);
+    },
+    cancel() {
+      clearTimeout(timer);
+      timer = null;
+    },
+  };
+}
+
 export function updatePackageList(data, updated) {
   if (!data) return data;
   const resolved = updated.build_status === 'completed'

@@ -12,6 +12,18 @@ class PackageQuerySet(models.QuerySet):
         """Project dependency packages only (hide packages backing a Release)."""
         return self.exclude(package_type='release')
 
+    def update(self, **kwargs):
+        """Notify clients, as update() and bulk_update() send no model signals."""
+        from backend.apps.packages.realtime import is_state_change, packages_changed
+
+        if not is_state_change(kwargs):
+            return super().update(**kwargs)
+        rows = list(self.values_list('pk', 'project_id'))
+        updated = super().update(**kwargs)
+        if updated:
+            packages_changed(rows, using=self.db)
+        return updated
+
 
 class Package(models.Model):
     """

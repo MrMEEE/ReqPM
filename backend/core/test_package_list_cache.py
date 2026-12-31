@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
+from django.db import connection, transaction
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -75,9 +76,53 @@ class PackageListCacheTests(TestCase):
         self.package.save(update_fields=['distribution_update_available'])
         layer = Mock(group_send=AsyncMock())
         with patch('channels.layers.get_channel_layer', return_value=layer):
-            send_package_update(self.package.pk)
+            with self.captureOnCommitCallbacks(execute=True):
+                send_package_update(self.package.pk)
         event = layer.group_send.call_args.args[1]
         self.assertIs(event['package']['distribution_update_available'], True)
+
+    def test_every_committed_state_write_is_pushed_to_clients(self):
+        layer = Mock(group_send=AsyncMock())
+
+        def sent(write):
+            connection.run_on_commit = []
+            layer.group_send.reset_mock()
+            with patch('backend.apps.packages.realtime.get_channel_layer', return_value=layer), \
+                    patch('channels.layers.get_channel_layer', return_value=layer):
+                with self.captureOnCommitCallbacks(execute=True):
+                    write()
+            return [call.args[1] for call in layer.group_send.call_args_list]
+
+        def save_status():
+            self.package.build_status = 'building'
+            self.package.save(update_fields=['build_status'])
+            self.package.save()
+
+        def bulk_write():
+            self.package.build_status = 'failed'
+            Package.objects.bulk_update([self.package], ['build_status'])
+
+        def update():
+            self.project.packages.filter(pk=self.package.pk, build_status='building').update(build_status='pending')
+
+        for write, status in ((save_status, 'building'), (update, 'pending'), (bulk_write, 'failed')):
+            events = sent(write)
+            self.assertEqual([event['type'] for event in events], ['package_update'])
+            self.assertEqual(events[0]['package']['build_status'], status)
+
+        self.assertEqual(sent(lambda: self.package.save(update_fields=['build_log', 'updated_at'])), [])
+        self.assertEqual(sent(lambda: Package.objects.filter(pk=self.package.pk).update(build_log='x')), [])
+
+        def rolled_back():
+            with self.assertRaises(RuntimeError), transaction.atomic():
+                Package.objects.filter(pk=self.package.pk).update(build_status='completed')
+                raise RuntimeError
+
+        self.assertEqual(sent(rolled_back), [])
+        with patch('backend.apps.packages.realtime.BULK_LIMIT', 0):
+            events = sent(lambda: Package.objects.update(build_status='not_built'))
+        self.assertEqual([event['type'] for event in events], ['project_update'])
+        self.assertEqual([event['type'] for event in sent(self.package.delete)], ['project_update'])
 
     def test_committed_build_and_related_changes_invalidate_lists(self):
         self.client.get(self.url)

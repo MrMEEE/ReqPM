@@ -13,7 +13,7 @@ import UnusedDependencies from '../components/UnusedDependencies';
 import DistributionAvailability, { DistributionBulkConversion, DistributionConversionButton, DistributionRefreshButton } from '../components/DistributionAvailability';
 import { useToast } from '../contexts/ToastContext';
 import { hasCompatibleDistributionCandidate, hasDistributionUpdate, hasIncompatibleDistributionCandidate, hasNewerDistribution, hasVersionConflict, matchesPackageFilters } from '../lib/packageFilters';
-import { packageListQueryOptions, updatePackageList, updatePackageLists } from '../lib/packageListCache';
+import { createPackageRefresher, packageListQueryOptions, updatePackageList, updatePackageLists } from '../lib/packageListCache';
 import { getPackageDisplayVersion, sortPackages } from '../lib/packageVersion';
 
 const StatusBadge = ({ status }) => {
@@ -254,6 +254,7 @@ export default function ProjectDetail() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws/projects/${id}/`;
     let disposed = false;
+    const refresher = createPackageRefresher(queryClient);
     
     const connectWebSocket = () => {
       if (disposed) return;
@@ -278,8 +279,10 @@ export default function ProjectDetail() {
         if (data.type === 'package_update') {
           const updatedPkg = data.package;
           const prevStatus = prevPkgStatusRef.current[updatedPkg.id];
+          // Saves send stored fields only; leave announcing new packages to the full update.
+          const announce = prevStatus !== undefined || 'dependency_blockers' in updatedPkg;
 
-          if (pkgStatusInitializedRef.current) {
+          if (pkgStatusInitializedRef.current && announce) {
             if (prevStatus === undefined) {
               toast.info(`Dependency added: ${updatedPkg.name}`);
             } else if (prevStatus !== updatedPkg.build_status) {
@@ -290,12 +293,13 @@ export default function ProjectDetail() {
               }
             }
           }
-          prevPkgStatusRef.current[updatedPkg.id] = updatedPkg.build_status;
+          if (announce) prevPkgStatusRef.current[updatedPkg.id] = updatedPkg.build_status;
 
           queryClient.setQueryData(['project-packages', id], old => updatePackageList(old, updatedPkg));
           updatePackageLists(queryClient, updatedPkg);
+          refresher.schedule();
         } else if (data.type === 'project_update') {
-          queryClient.invalidateQueries({ queryKey: ['project-packages', id] });
+          refresher.schedule();
         } else if (data.type === 'initial_data' || data.type === 'refresh') {
           // Optionally update with full data
           if (data.project) {
@@ -331,6 +335,7 @@ export default function ProjectDetail() {
 
     return () => {
       disposed = true;
+      refresher.cancel();
 
       if (wsReconnectTimerRef.current) {
         clearTimeout(wsReconnectTimerRef.current);

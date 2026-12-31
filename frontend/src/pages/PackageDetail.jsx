@@ -13,6 +13,7 @@ import VersionDropdown from '../components/VersionDropdown';
 import RpmMetadata from '../components/RpmMetadata';
 import DistributionAvailability, { DistributionConversion, DistributionRefreshButton } from '../components/DistributionAvailability';
 import { getPackageDisplayVersion } from '../lib/packageVersion';
+import { usePackageListUpdates } from '../hooks/usePackageListUpdates';
 
 const StatusBadge = ({ status }) => {
   const statusConfig = {
@@ -163,6 +164,8 @@ export default function PackageDetail() {
     },
     refetchInterval: 15000,
   });
+
+  usePackageListUpdates(pkg?.project ? [pkg.project] : []);
 
   const { data: dependencies } = useQuery({
     queryKey: ['package-dependencies', id],

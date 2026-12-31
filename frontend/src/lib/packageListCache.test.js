@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { QueryClient } from '@tanstack/react-query';
-import { updatePackageList, updatePackageLists } from './packageListCache.js';
+import { createPackageRefresher, updatePackageList, updatePackageLists } from './packageListCache.js';
 
 test('patches cached rows across filtered pages and project lists without changing membership or counts', () => {
   const client = new QueryClient();
@@ -55,5 +55,25 @@ test('invalidates update-filtered pages when a distribution update changes membe
   client.setQueryData(filtered, { results: [], count: 0 });
   updatePackageLists(client, { id: 2, distribution_update_available: true });
   assert.equal(client.getQueryState(filtered).isInvalidated, true);
+  client.clear();
+});
+
+test('coalesces a burst of package messages into one refetch of package views', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = new QueryClient();
+  const keys = [['packages', 1], ['project-packages', '3'], ['package', '7'], ['releases']];
+  keys.forEach(key => client.setQueryData(key, {}));
+  const invalidate = t.mock.method(client, 'invalidateQueries');
+  const refresher = createPackageRefresher(client, 2000);
+  refresher.schedule();
+  t.mock.timers.tick(1500);
+  refresher.schedule();
+  t.mock.timers.tick(500);
+  assert.equal(invalidate.mock.callCount(), 1);
+  assert.deepEqual(keys.map(key => client.getQueryState(key).isInvalidated), [true, true, true, false]);
+  refresher.schedule();
+  refresher.cancel();
+  t.mock.timers.tick(5000);
+  assert.equal(invalidate.mock.callCount(), 1);
   client.clear();
 });

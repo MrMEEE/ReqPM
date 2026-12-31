@@ -140,7 +140,13 @@ def _extract_extras_from_pypi_info(info: dict) -> dict[str, list[str]]:
 
 
 def send_package_update(package_id: int):
-    """Send WebSocket update for a package"""
+    """Send the full WebSocket update for a package once its changes are committed."""
+    from backend.apps.packages.realtime import on_commit_once
+
+    on_commit_once(('full', package_id), lambda: _deliver_package_update(package_id))
+
+
+def _deliver_package_update(package_id: int):
     try:
         from channels.layers import get_channel_layer
         from asgiref.sync import async_to_sync
