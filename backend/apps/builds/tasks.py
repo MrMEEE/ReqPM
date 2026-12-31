@@ -356,6 +356,7 @@ def build_package_task(self, build_queue_id: int):
                     arch=arch,
                     unique_ext=f"build{build_queue_id}",
                     external_repositories=package.project.build_repositories,
+                    package_id=package.pk,
                 )
                 
                 if not rpm_result.success:
@@ -613,7 +614,9 @@ def check_build_job_completion(build_job_id: int):
             build_job.failed_packages = queue.filter(status='failed').count()
             unfinished = queue.filter(status__in=('pending', 'queued', 'building', 'blocked')).exists()
             if not unfinished:
-                build_job.status = 'failed' if build_job.failed_packages else 'completed'
+                build_job.status = 'failed' if build_job.failed_packages else (
+                    'cancelled' if queue.filter(status='cancelled').exists() else 'completed'
+                )
                 build_job.completed_at = timezone.now()
             build_job.save(update_fields=[
                 'total_packages', 'completed_packages', 'failed_packages', 'status', 'completed_at',

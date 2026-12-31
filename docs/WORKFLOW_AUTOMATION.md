@@ -168,7 +168,17 @@ compatible candidates after confirmation. It does not force version mismatches,
 and reports packages that could not be converted.
 Conversion requires confirmation, removes local build artifacts and invalidates
 dependent builds while preserving source archives. Invalidated packages are not
-automatically queued for rebuilding. Compatibility details identify recorded
+automatically queued for rebuilding unless cancellation and rescheduling is
+explicitly confirmed. If affected builds are active or queued, both individual
+and bulk conversion dialogs list them and offer **Cancel builds and reschedule**
+or **Keep current builds**. Confirmation covers only the listed package IDs;
+newly affected busy builds require another confirmation. Approved tasks are
+revoked, and Kubernetes build pods must disappear before artifacts are removed.
+Running local Mock builds must finish first, because their subprocesses cannot
+be safely stopped by the conversion API. On successful conversion, cancelled
+local builds are rescheduled with the new dependencies; unresolved dependencies
+leave them waiting. Failed conversions do not dispatch replacement builds.
+Compatibility details identify recorded
 version mismatches, missing extras and unverified requirements. Refresh older
 availability results to see details. An explicit force option permits version
 mismatches, unrecorded requirements, unverified environment markers, and missing

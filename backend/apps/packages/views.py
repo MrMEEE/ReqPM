@@ -54,6 +54,9 @@ class DistributionConversionSerializer(serializers.Serializer):
     provider = serializers.DictField(required=False, allow_null=True)
     force = serializers.BooleanField(default=False)
     upgrade = serializers.BooleanField(default=False)
+    cancel_build_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1), default=list,
+    )
     confirm = serializers.BooleanField()
 
     def validate(self, attrs):
@@ -226,7 +229,8 @@ class PackageViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='convert-distribution')
     def convert_distribution(self, request, pk=None):
         from backend.apps.packages.distribution_conversion import (
-            DistributionConversionError, convert_distribution, notify_distribution_conversion,
+            DistributionBuildConflict, DistributionConversionError, convert_distribution,
+            notify_distribution_conversion, reschedule_distribution_builds,
         )
         from backend.apps.packages.tasks import trigger_waiting_builds
 
@@ -239,7 +243,13 @@ class PackageViewSet(viewsets.ModelViewSet):
                 package.pk,
                 provider=data.get('provider') if data['mode'] == 'distribution' else None,
                 force=data['force'], user=request.user, upgrade=data['upgrade'],
+                cancel_build_ids=data['cancel_build_ids'],
             )
+        except DistributionBuildConflict as exc:
+            return Response({
+                'detail': str(exc), 'code': 'affected_builds_active',
+                'affected_builds': exc.affected_builds,
+            }, status=status.HTTP_409_CONFLICT)
         except DistributionConversionError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
         notify_distribution_conversion(package, changed)
@@ -249,25 +259,17 @@ class PackageViewSet(viewsets.ModelViewSet):
                 {'detail': 'Conversion failed while removing build artifacts: ' + '; '.join(errors)},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+        rebuild_ids = set(changed) if data['upgrade'] else set(data['cancel_build_ids']) & set(changed)
+        if data['upgrade']:
+            rebuild_ids.discard(package.pk)
+        queued = reschedule_distribution_builds(rebuild_ids)
         if package.distribution_selection and not data['upgrade']:
             trigger_waiting_builds(package.pk)
-        elif not package.distribution_selection and not package.spec_revisions.exists():
+        elif not package.distribution_selection and package.pk not in queued and not package.spec_revisions.exists():
             generate_spec_file_task.delay(package.pk)
-        queued = []
-        if data['upgrade']:
-            from backend.apps.packages.tasks import build_single_package_task, fetch_package_source_task
-            for dependent in Package.objects.filter(pk__in=changed).exclude(pk=package.pk):
-                if dependent.distribution_selection:
-                    continue
-                if not dependent.spec_revisions.exists():
-                    generate_spec_file_task.delay(dependent.pk, auto_build=True)
-                elif not dependent.source_fetched:
-                    fetch_package_source_task.delay(dependent.pk, auto_build=True)
-                else:
-                    build_single_package_task.delay(dependent.pk)
-                queued.append(dependent.pk)
         return Response({
-            'detail': 'Distribution updated and affected local builds queued.' if data['upgrade'] else 'Package source changed.',
+            'detail': 'Package source changed and affected builds rescheduled.' if data['cancel_build_ids']
+            else 'Distribution updated and affected local builds queued.' if data['upgrade'] else 'Package source changed.',
             'invalidated_packages': changed, 'rebuild_queued': queued,
         })
     

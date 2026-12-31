@@ -216,7 +216,7 @@ def _failure_reason(pod, memory_limit, timeout):
     return f'Build pod failed: {reason}', ''
 
 
-def _delete_pod(core, namespace, name):
+def _delete_pod(core, namespace, name, *, strict=False):
     from kubernetes.client.exceptions import ApiException
 
     try:
@@ -224,13 +224,21 @@ def _delete_pod(core, namespace, name):
     except (ApiException, HTTPError, OSError) as exc:
         if getattr(exc, 'status', None) != 404:
             logger.warning('Could not delete build pod %s: %s', name, exc)
+            if strict:
+                raise
 
 
-def delete_build_pods(package_id):
+def delete_build_pods(package_id, *, wait=False):
     namespace, core = _clients()
     selector = f'{PACKAGE_LABEL}={int(package_id)}'
     for pod in core.list_namespaced_pod(namespace, label_selector=selector).items:
-        _delete_pod(core, namespace, pod.metadata.name)
+        _delete_pod(core, namespace, pod.metadata.name, strict=wait)
+    if wait:
+        deadline = time.monotonic() + 20
+        while core.list_namespaced_pod(namespace, label_selector=selector).items:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'Build pods for package {package_id} have not stopped yet; retry the conversion.')
+            time.sleep(1)
 
 
 def build_rpm_in_pod(build_args, memory_limit, memory_request, package_id=None, cpu_limit='1',

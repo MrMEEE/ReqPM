@@ -82,18 +82,20 @@ class DistributionConversionTests(TestCase):
         self.package.refresh_from_db()
         return self.package.distribution_providers[0]
 
-    def convert(self, provider=None, force=False, mode='distribution', confirm=True, upgrade=False):
+    def convert(self, provider=None, force=False, mode='distribution', confirm=True, upgrade=False,
+                cancel_build_ids=()):
         request = self.factory.post(
             '/api/packages/1/convert-distribution/',
-            {'mode': mode, 'provider': provider, 'force': force, 'confirm': confirm, 'upgrade': upgrade}, format='json',
+            {'mode': mode, 'provider': provider, 'force': force, 'confirm': confirm, 'upgrade': upgrade,
+             'cancel_build_ids': list(cancel_build_ids)}, format='json',
         )
         force_authenticate(request, self.user)
         return PackageViewSet.as_view({'post': 'convert_distribution'})(request, pk=self.package.pk)
 
-    def bulk_convert(self, package_ids, confirm=True):
+    def bulk_convert(self, package_ids, confirm=True, cancel_build_ids=()):
         request = self.factory.post(
             '/api/projects/1/use-distribution-packages/',
-            {'package_ids': package_ids, 'confirm': confirm}, format='json',
+            {'package_ids': package_ids, 'confirm': confirm, 'cancel_build_ids': list(cancel_build_ids)}, format='json',
         )
         force_authenticate(request, self.user)
         return ProjectViewSet.as_view({'post': 'use_distribution_packages'})(request, pk=self.project.pk)
@@ -150,19 +152,20 @@ class DistributionConversionTests(TestCase):
         self.consumer.build_status = 'completed'
         self.consumer.save(update_fields=['build_status'])
         with patch.object(Package, 'source_fetched', new_callable=PropertyMock, return_value=True), \
-                patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch:
+                patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch, \
+                self.captureOnCommitCallbacks(execute=True):
             response = self.convert(update, upgrade=True)
         self.assertEqual(response.status_code, 200, response.data)
         affected = {self.consumer.pk, transitive.pk, rpm_transitive.pk}
         self.assertEqual(set(response.data['rebuild_queued']), affected)
-        self.assertEqual({call.args[0] for call in dispatch.call_args_list}, affected)
+        self.assertEqual({call.args[0] for call in dispatch.call_args_list}, {self.consumer.pk})
         self.package.refresh_from_db()
         self.assertEqual(self.package.distribution_selection['provider']['evr'], newer['evr'])
         self.assertFalse(self.package.distribution_update_available)
         self.consumer.refresh_from_db()
         transitive.refresh_from_db()
         external.refresh_from_db()
-        self.assertEqual(self.consumer.build_status, 'waiting_for_deps')
+        self.assertEqual(self.consumer.build_status, 'pending')
         self.assertEqual(transitive.build_status, 'waiting_for_deps')
         self.assertEqual(external.build_status, 'not_required')
         self.assertEqual(self.convert(update, upgrade=True).status_code, 409)
@@ -178,11 +181,239 @@ class DistributionConversionTests(TestCase):
         self.package.refresh_from_db()
         with patch.object(Package, 'source_fetched', new_callable=PropertyMock, return_value=False), \
                 patch('backend.apps.packages.tasks.fetch_package_source_task.delay') as fetch, \
-                patch('backend.apps.packages.views.generate_spec_file_task.delay') as spec:
+                patch('backend.apps.packages.views.generate_spec_file_task.delay') as spec, \
+                self.captureOnCommitCallbacks(execute=True):
             response = self.convert(self.package.distribution_providers[0], upgrade=True)
         self.assertEqual(response.status_code, 200, response.data)
         fetch.assert_called_once_with(self.consumer.pk, auto_build=True)
         spec.assert_called_once_with(no_spec.pk, auto_build=True)
+
+    def test_busy_conversion_requests_confirmation_without_cancelling_builds(self):
+        provider = self.scan()
+        self.consumer.build_status = 'pending'
+        self.consumer.save(update_fields=['build_status'])
+        with patch('celery.current_app') as app:
+            response = self.convert(provider)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data['code'], 'affected_builds_active')
+        self.assertEqual(response.data['affected_builds'], [{
+            'id': self.consumer.pk, 'name': self.consumer.name, 'build_status': 'pending',
+        }])
+        app.control.revoke.assert_not_called()
+        self.assertTrue((self.root / 'package_builds' / str(self.consumer.pk)).exists())
+        self.consumer.refresh_from_db()
+        self.assertEqual(self.consumer.build_status, 'pending')
+
+    def test_confirmed_conversion_cancels_only_affected_tasks_then_reschedules(self):
+        provider = self.scan()
+        self.consumer.build_status = 'pending'
+        self.consumer.save(update_fields=['build_status'])
+        task = {'id': 'old-build', 'name': 'backend.apps.packages.tasks.build_single_package_task',
+                'args': [self.consumer.pk], 'kwargs': {}}
+        other = {**task, 'id': 'unrelated-build', 'args': [999]}
+        with patch('celery.current_app') as app, \
+                patch.object(Package, 'source_fetched', new_callable=PropertyMock, return_value=True), \
+                patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch, \
+                self.captureOnCommitCallbacks(execute=True):
+            inspector = app.control.inspect.return_value
+            inspector.active.return_value = {'worker': [other]}
+            inspector.reserved.return_value = {'worker': [task]}
+            inspector.scheduled.return_value = {'worker': []}
+            response = self.convert(provider, cancel_build_ids=[self.consumer.pk])
+        self.assertEqual(response.status_code, 200, response.data)
+        app.control.revoke.assert_called_once_with('old-build', terminate=False, signal='SIGKILL')
+        dispatch.assert_called_once_with(self.consumer.pk)
+        self.assertEqual(response.data['rebuild_queued'], [self.consumer.pk])
+        self.consumer.refresh_from_db()
+        self.assertEqual(self.consumer.build_status, 'pending')
+        self.assertFalse((self.root / 'package_builds' / str(self.consumer.pk)).exists())
+
+    def test_running_build_must_stop_before_artifacts_are_removed(self):
+        provider = self.scan()
+        self.consumer.build_status = 'building'
+        self.consumer.save(update_fields=['build_status'])
+        task = {'id': 'running-build', 'name': 'backend.apps.packages.tasks.build_single_package_task',
+                'args': [self.consumer.pk], 'kwargs': {}}
+        with self.settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
+                patch('celery.current_app') as app, \
+                patch('backend.plugins.builders.pod.delete_build_pods',
+                      side_effect=OSError('pods still running')) as delete_pods, \
+                patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch:
+            inspector = app.control.inspect.return_value
+            inspector.active.side_effect = [{'worker': [task]}, {'worker': []}]
+            inspector.reserved.return_value = {'worker': []}
+            inspector.scheduled.return_value = {'worker': []}
+            response = self.convert(provider, cancel_build_ids=[self.consumer.pk])
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('pods still running', response.data['detail'])
+        app.control.revoke.assert_called_once_with('running-build', terminate=True, signal='SIGKILL')
+        delete_pods.assert_called_once_with(self.consumer.pk, wait=True)
+        dispatch.assert_not_called()
+        self.assertTrue((self.root / 'package_builds' / str(self.consumer.pk)).exists())
+        self.package.refresh_from_db()
+        self.assertFalse(self.package.distribution_selection)
+
+    def test_running_build_is_stopped_before_successful_conversion_and_reschedule(self):
+        provider = self.scan()
+        self.consumer.build_status = 'building'
+        self.consumer.save(update_fields=['build_status'])
+        task = {'id': 'running-build', 'name': 'backend.apps.packages.tasks.build_single_package_task',
+                'args': [self.consumer.pk], 'kwargs': {}}
+        with self.settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
+                patch('celery.current_app') as app, \
+                patch('backend.plugins.builders.pod.delete_build_pods') as delete_pods, \
+                patch.object(Package, 'source_fetched', new_callable=PropertyMock, return_value=True), \
+                patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch, \
+                self.captureOnCommitCallbacks(execute=True):
+            inspector = app.control.inspect.return_value
+            inspector.active.side_effect = [{'worker': [task]}, {'worker': []}]
+            inspector.reserved.return_value = inspector.scheduled.return_value = {'worker': []}
+            delete_pods.side_effect = lambda *args, **kwargs: self.assertTrue(
+                (self.root / 'package_builds' / str(self.consumer.pk)).exists(),
+            )
+            response = self.convert(provider, cancel_build_ids=[self.consumer.pk])
+        self.assertEqual(response.status_code, 200, response.data)
+        delete_pods.assert_called_once_with(self.consumer.pk, wait=True)
+        dispatch.assert_called_once_with(self.consumer.pk)
+        self.assertFalse((self.root / 'package_builds' / str(self.consumer.pk)).exists())
+
+    def test_new_busy_build_requires_confirmation_before_any_cancellation(self):
+        provider = self.scan()
+        self.package.build_status = self.consumer.build_status = 'pending'
+        self.package.save(update_fields=['build_status'])
+        self.consumer.save(update_fields=['build_status'])
+        with patch('celery.current_app') as app:
+            response = self.convert(provider, cancel_build_ids=[self.consumer.pk])
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data['code'], 'affected_builds_active')
+        self.assertEqual({item['id'] for item in response.data['affected_builds']},
+                         {self.package.pk, self.consumer.pk})
+        app.control.revoke.assert_not_called()
+
+    def test_invalid_provider_does_not_cancel_approved_builds(self):
+        provider = self.scan()
+        self.consumer.build_status = 'pending'
+        self.consumer.save(update_fields=['build_status'])
+        with patch('celery.current_app') as app:
+            response = self.convert({**provider, 'evr': 'missing'}, cancel_build_ids=[self.consumer.pk])
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('no longer available', response.data['detail'])
+        app.control.revoke.assert_not_called()
+
+    def test_unresponsive_workers_do_not_allow_cleanup_or_rescheduling(self):
+        provider = self.scan()
+        self.consumer.build_status = 'pending'
+        self.consumer.save(update_fields=['build_status'])
+        with patch('celery.current_app') as app:
+            app.control.inspect.return_value.active.return_value = None
+            response = self.convert(provider, cancel_build_ids=[self.consumer.pk])
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('Unable to verify worker activity', response.data['detail'])
+        app.control.revoke.assert_not_called()
+        self.assertTrue((self.root / 'package_builds' / str(self.consumer.pk)).exists())
+
+    def test_conversion_does_not_cancel_unrelated_packages(self):
+        provider = self.scan()
+        other = Package.objects.create(project=self.project, name='unrelated', build_status='pending')
+        with patch('celery.current_app') as app:
+            response = self.convert(provider, cancel_build_ids=[other.pk])
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('Only builds affected', response.data['detail'])
+        app.control.revoke.assert_not_called()
+        other.refresh_from_db()
+        self.assertEqual(other.build_status, 'pending')
+
+    def test_cancellation_timeout_does_not_remove_artifacts(self):
+        provider = self.scan()
+        self.consumer.build_status = 'building'
+        self.consumer.save(update_fields=['build_status'])
+        task = {'id': 'stuck-build', 'name': 'backend.apps.packages.tasks.build_single_package_task',
+                'args': [self.consumer.pk], 'kwargs': {}}
+        with self.settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
+                patch('celery.current_app') as app, \
+                patch('backend.apps.packages.distribution_conversion.time.monotonic', side_effect=[0, 21]), \
+                patch('backend.plugins.builders.pod.delete_build_pods') as delete_pods:
+            inspector = app.control.inspect.return_value
+            inspector.active.return_value = {'worker': [task]}
+            inspector.reserved.return_value = inspector.scheduled.return_value = {'worker': []}
+            response = self.convert(provider, cancel_build_ids=[self.consumer.pk])
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('not stopped yet', response.data['detail'])
+        delete_pods.assert_not_called()
+        self.assertTrue((self.root / 'package_builds' / str(self.consumer.pk)).exists())
+
+    def test_cancelled_legacy_queue_is_not_reported_as_a_successful_build_job(self):
+        from backend.apps.builds.tasks import check_build_job_completion
+
+        provider = self.scan()
+        job = BuildJob.objects.create(project=self.project, rhel_versions=['10'], status='running')
+        item = BuildQueue.objects.create(
+            build_job=job, package=self.consumer, rhel_version='10',
+            status='queued', celery_task_id='queued-build',
+        )
+        task = {'id': 'queued-build', 'name': 'backend.apps.builds.tasks.build_package_task',
+                'args': str([item.pk]), 'kwargs': '{}'}
+        with patch('celery.current_app') as app, \
+                patch('backend.apps.builds.tasks.send_queue_item_update'), \
+                patch('backend.apps.builds.tasks.check_build_job_completion.delay') as complete, \
+                patch.object(Package, 'source_fetched', new_callable=PropertyMock, return_value=True), \
+                patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch, \
+                self.captureOnCommitCallbacks(execute=True):
+            inspector = app.control.inspect.return_value
+            inspector.active.return_value = inspector.reserved.return_value = {'worker': []}
+            inspector.scheduled.return_value = {'worker': [{'request': task}]}
+            response = self.convert(provider, cancel_build_ids=[self.consumer.pk])
+        self.assertEqual(response.status_code, 200, response.data)
+        app.control.revoke.assert_called_once_with('queued-build', terminate=False, signal='SIGKILL')
+        item.refresh_from_db()
+        self.assertEqual(item.status, 'cancelled')
+        complete.assert_called_once_with(job.pk)
+        dispatch.assert_called_once_with(self.consumer.pk)
+        with patch('backend.apps.builds.tasks.send_build_job_update'):
+            check_build_job_completion.run(job.pk)
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'cancelled')
+
+    def test_bulk_conversion_can_confirm_and_reschedule_busy_dependents(self):
+        self.scan()
+        self.consumer.build_status = 'pending'
+        self.consumer.save(update_fields=['build_status'])
+        initial = self.bulk_convert([self.package.pk])
+        self.assertEqual(initial.data['converted'], [])
+        self.assertEqual(initial.data['failed'][0]['code'], 'affected_builds_active')
+        with patch('celery.current_app') as app, \
+                patch.object(Package, 'source_fetched', new_callable=PropertyMock, return_value=True), \
+                patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch, \
+                self.captureOnCommitCallbacks(execute=True):
+            inspector = app.control.inspect.return_value
+            inspector.active.return_value = inspector.reserved.return_value = inspector.scheduled.return_value = {'worker': []}
+            response = self.bulk_convert([self.package.pk], cancel_build_ids=[self.consumer.pk])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['failed'], [])
+        self.assertEqual(response.data['rebuild_queued'], [self.consumer.pk])
+        dispatch.assert_called_once_with(self.consumer.pk)
+
+    def test_bulk_confirmation_handles_overlapping_affected_builds(self):
+        self.package.build_status = self.consumer.build_status = 'pending'
+        self.package.save(update_fields=['build_status'])
+        self.consumer.is_direct_dependency = True
+        self.consumer.direct_requirements = ['consumer>=1']
+        self.consumer.save(update_fields=['build_status', 'is_direct_dependency', 'direct_requirements'])
+        with patch('backend.apps.packages.distribution.query_distribution', return_value={
+            'requests': [PROVIDER],
+            'consumer': [{**PROVIDER, 'name': 'python3-consumer', 'evr': '1-1', 'version': '1'}],
+        }):
+            refresh_distribution_availability_task.run(self.project.pk)
+        with patch('celery.current_app') as app:
+            inspector = app.control.inspect.return_value
+            inspector.active.return_value = inspector.reserved.return_value = inspector.scheduled.return_value = {'worker': []}
+            response = self.bulk_convert(
+                [self.package.pk, self.consumer.pk], cancel_build_ids=[self.package.pk, self.consumer.pk],
+            )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['failed'], [])
+        self.assertEqual([item['id'] for item in response.data['converted']], [self.package.pk, self.consumer.pk])
+        self.assertEqual(response.data['rebuild_queued'], [])
 
     def test_updated_distribution_list_filter_preserves_pagination(self):
         self.package.distribution_update_available = True

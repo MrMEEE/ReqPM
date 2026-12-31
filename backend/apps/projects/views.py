@@ -47,6 +47,7 @@ class DependencyCleanupSerializer(serializers.Serializer):
 class BulkDistributionConversionSerializer(serializers.Serializer):
     package_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), allow_empty=False)
     confirm = serializers.BooleanField()
+    cancel_build_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), default=list)
 
     def validate_confirm(self, value):
         if not value:
@@ -447,15 +448,18 @@ class ProjectViewSet(viewsets.ModelViewSet):
     def use_distribution_packages(self, request, pk=None):
         from graphlib import CycleError, TopologicalSorter
         from backend.apps.packages.distribution_conversion import (
-            DistributionConversionError, convert_distribution, notify_distribution_conversion,
+            DistributionBuildConflict, DistributionConversionError, convert_distribution,
+            notify_distribution_conversion, reschedule_distribution_builds,
         )
         from backend.apps.packages.models import Package
         from backend.apps.packages.tasks import trigger_waiting_builds
+        from backend.apps.packages.version_invalidation import dependent_packages, lock_project_builds
 
         project = self.get_object()
         serializer = BulkDistributionConversionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         package_ids = serializer.validated_data['package_ids']
+        cancel_build_ids = set(serializer.validated_data['cancel_build_ids'])
         packages = {
             package.pk: package for package in project.packages.exclude_releases().filter(pk__in=package_ids)
         }
@@ -464,6 +468,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
 
         converted = []
         failed = []
+        rebuild_ids = set()
         dependencies = {package_id: set() for package_id in package_ids}
         for package in packages.values():
             dependencies[package.pk].update(
@@ -489,7 +494,20 @@ class ProjectViewSet(viewsets.ModelViewSet):
                 failed.append({'id': package_id, 'name': package.name, 'detail': 'No verified compatible provider.'})
                 continue
             try:
-                package, changed, errors = convert_distribution(package_id, provider=provider, user=request.user)
+                with lock_project_builds(project.pk):
+                    affected_ids = {
+                        package.pk, *(item.pk for item in dependent_packages(package) if not item.distribution_selection),
+                    }
+                    approved_ids = cancel_build_ids & affected_ids
+                    package, changed, errors = convert_distribution(
+                        package_id, provider=provider, user=request.user, cancel_build_ids=approved_ids,
+                    )
+            except DistributionBuildConflict as exc:
+                failed.append({
+                    'id': package_id, 'name': package.name, 'detail': str(exc),
+                    'code': 'affected_builds_active', 'affected_builds': exc.affected_builds,
+                })
+                continue
             except (DistributionConversionError, Package.DoesNotExist) as exc:
                 failed.append({'id': package_id, 'name': package.name, 'detail': str(exc)})
                 continue
@@ -498,10 +516,12 @@ class ProjectViewSet(viewsets.ModelViewSet):
                 failed.append({'id': package_id, 'name': package.name, 'detail': '; '.join(errors)})
                 continue
             converted.append({'id': package_id, 'name': package.name})
+            rebuild_ids.update(approved_ids & set(changed))
 
+        queued = reschedule_distribution_builds(rebuild_ids)
         if converted:
             trigger_waiting_builds(converted[0]['id'])
-        return Response({'converted': converted, 'failed': failed})
+        return Response({'converted': converted, 'failed': failed, 'rebuild_queued': queued})
 
     @action(detail=True, methods=['post'], url_path='review-unused-dependencies')
     def review_unused_dependencies(self, request, pk=None):

@@ -38,6 +38,36 @@ def _worker():
 
 
 class BuildPodTests(SimpleTestCase):
+    def test_cancellation_waits_for_pods_to_disappear(self):
+        core = mock.Mock()
+        build = SimpleNamespace(metadata=SimpleNamespace(name='build-7'))
+        core.list_namespaced_pod.side_effect = [
+            SimpleNamespace(items=[build]), SimpleNamespace(items=[build]), SimpleNamespace(items=[]),
+        ]
+        with mock.patch.object(pod, '_clients', return_value=('reqpm', core)), \
+                mock.patch.object(pod.time, 'sleep') as sleep:
+            pod.delete_build_pods(7, wait=True)
+        core.delete_namespaced_pod.assert_called_once_with('build-7', 'reqpm', grace_period_seconds=5)
+        sleep.assert_called_once_with(1)
+
+    def test_cancellation_surfaces_pod_deletion_failure(self):
+        from kubernetes.client.exceptions import ApiException
+
+        core = mock.Mock()
+        core.list_namespaced_pod.return_value.items = [SimpleNamespace(metadata=SimpleNamespace(name='build-7'))]
+        core.delete_namespaced_pod.side_effect = ApiException(status=403)
+        with mock.patch.object(pod, '_clients', return_value=('reqpm', core)):
+            with self.assertRaises(ApiException):
+                pod.delete_build_pods(7, wait=True)
+
+    def test_cancellation_times_out_if_a_pod_does_not_stop(self):
+        core = mock.Mock()
+        core.list_namespaced_pod.return_value.items = [SimpleNamespace(metadata=SimpleNamespace(name='build-7'))]
+        with mock.patch.object(pod, '_clients', return_value=('reqpm', core)), \
+                mock.patch.object(pod.time, 'monotonic', side_effect=[0, 21]):
+            with self.assertRaisesRegex(TimeoutError, 'have not stopped'):
+                pod.delete_build_pods(7, wait=True)
+
     def test_active_build_discovery_includes_draining_workers_but_not_own_or_finished_pods(self):
         def build(pk, phase='Running', owner='old-worker', deleting=None):
             return SimpleNamespace(

@@ -1,6 +1,9 @@
 """Safe selection and reversal of project distribution providers."""
 
+import ast
+import logging
 import subprocess
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -26,6 +29,17 @@ from backend.apps.packages.version_relax import (
 
 class DistributionConversionError(Exception):
     pass
+
+
+class DistributionBuildConflict(DistributionConversionError):
+    def __init__(self, packages):
+        self.affected_builds = [
+            {'id': package.pk, 'name': package.name, 'build_status': package.build_status}
+            for package in packages
+        ]
+        super().__init__('Affected builds are active or queued: ' + ', '.join(
+            package.name for package in packages
+        ))
 
 
 def snapshot_stale(package):
@@ -101,11 +115,155 @@ def dependency_satisfied(package):
 
 def _busy_packages(packages):
     ids = [package.pk for package in packages]
-    busy = [package.name for package in packages if package.build_status in ('building', 'fixing', 'pending')]
-    busy.extend(BuildQueue.objects.filter(
+    queued_ids = set(BuildQueue.objects.filter(
         package_id__in=ids, status__in=('pending', 'queued', 'building', 'blocked'),
-    ).values_list('package__name', flat=True))
-    return list(dict.fromkeys(busy))
+    ).values_list('package_id', flat=True))
+    return [
+        package for package in packages
+        if package.build_status in ('building', 'fixing', 'pending') or package.pk in queued_ids
+    ]
+
+
+def _conversion_task_ids(replies, package_ids, queue_ids):
+    package_tasks = {
+        'backend.apps.packages.tasks.build_single_package_task',
+        'backend.apps.packages.tasks.fix_and_rebuild_task',
+        'backend.apps.packages.tasks.ai_fix_package_task',
+        'backend.apps.packages.tasks.generate_spec_file_task',
+        'backend.apps.packages.tasks.fetch_package_source_task',
+        'fetch_package_source_task',
+    }
+    task_ids = set()
+    for tasks in replies.values():
+        for task in tasks:
+            task = task.get('request', task)
+            args, kwargs = task.get('args', []), task.get('kwargs', {})
+            if isinstance(args, str):
+                args = ast.literal_eval(args)
+            if isinstance(kwargs, str):
+                kwargs = ast.literal_eval(kwargs)
+            if not isinstance(args, (list, tuple)) or not isinstance(kwargs, dict):
+                raise ValueError('Worker returned invalid task arguments; cancellation cannot be verified.')
+            if task.get('name') in package_tasks:
+                relevant = kwargs.get('package_id', args[0] if args else None) in package_ids
+            elif task.get('name') == 'backend.apps.builds.tasks.build_package_task':
+                relevant = kwargs.get('build_queue_id', args[0] if args else None) in queue_ids
+            else:
+                relevant = False
+            if relevant:
+                task_ids.add(task['id'])
+    return task_ids
+
+
+def _cancel_conversion_builds(packages):
+    """Stop approved writers before touching their artifacts or rescheduling."""
+    from celery import current_app
+    from django.db import transaction
+    from kombu.exceptions import OperationalError
+    from backend.apps.builds.concurrency import limiter, task_limiter
+    from backend.apps.builds.tasks import check_build_job_completion, send_queue_item_update
+
+    package_ids = {package.pk for package in packages}
+    queue_items = list(BuildQueue.objects.filter(
+        package_id__in=package_ids, status__in=('pending', 'queued', 'building', 'blocked'),
+    ))
+    queue_ids = {item.pk for item in queue_items}
+    if settings.REQPM.get('BUILD_EXECUTOR') != 'kubernetes' and (
+        any(package.build_status == 'building' for package in packages)
+        or any(item.status == 'building' for item in queue_items)
+    ):
+        raise DistributionConversionError(
+            'Running local builds must finish before conversion; their subprocesses cannot be stopped safely here.'
+        )
+    try:
+        inspector = current_app.control.inspect(timeout=2)
+        active = inspector.active()
+        reserved = inspector.reserved()
+        scheduled = inspector.scheduled()
+        if not active or not reserved or not scheduled or not (
+            active.keys() == reserved.keys() == scheduled.keys()
+        ):
+            raise DistributionConversionError('Unable to verify worker activity; no build artifacts were removed. Retry.')
+        active_ids = _conversion_task_ids(active, package_ids, queue_ids)
+        task_ids = active_ids | _conversion_task_ids(reserved, package_ids, queue_ids)
+        task_ids |= _conversion_task_ids(scheduled, package_ids, queue_ids)
+        task_ids.update(item.celery_task_id for item in queue_items if item.celery_task_id)
+        for task_id in task_ids:
+            current_app.control.revoke(task_id, terminate=task_id in active_ids, signal='SIGKILL')
+        deadline = time.monotonic() + 20
+        worker_names = set(active)
+        while True:
+            active = inspector.active()
+            if not active or not worker_names <= active.keys():
+                raise DistributionConversionError('Workers stopped responding during cancellation; retry before converting.')
+            active_ids = _conversion_task_ids(active, package_ids, queue_ids)
+            if not active_ids:
+                break
+            if time.monotonic() >= deadline:
+                raise DistributionConversionError('Affected tasks have not stopped yet; retry the conversion.')
+            for task_id in active_ids:
+                current_app.control.revoke(task_id, terminate=True, signal='SIGKILL')
+            time.sleep(1)
+        if settings.REQPM.get('BUILD_EXECUTOR') == 'kubernetes':
+            from backend.plugins.builders.pod import delete_build_pods
+            from kubernetes.client.exceptions import ApiException
+            from urllib3.exceptions import HTTPError
+            try:
+                for package_id in package_ids:
+                    delete_build_pods(package_id, wait=True)
+            except (ApiException, HTTPError) as exc:
+                raise OSError(f'Could not verify build pod deletion: {exc}') from exc
+    except (OperationalError, OSError, ValueError, SyntaxError) as exc:
+        logging.getLogger(__name__).exception('Could not stop builds for distribution conversion')
+        raise DistributionConversionError(f'Could not stop affected builds: {exc}') from exc
+    for package in packages:
+        package.build_status = 'not_built'
+        package.autofix_context = {}
+        package.save(update_fields=['build_status', 'autofix_context'])
+        limiter.force_release(f'build_package_{package.pk}')
+        task_limiter.force_release(f'spec_{package.pk}')
+        task_limiter.force_release(f'fetch_{package.pk}')
+    for item in queue_items:
+        item.status = 'cancelled'
+        item.error_message = 'Cancelled for dependency conversion; replacement build will be scheduled.'
+        item.save(update_fields=['status', 'error_message'])
+        limiter.force_release(f'build_{item.pk}')
+        transaction.on_commit(lambda queue_id=item.pk: send_queue_item_update(queue_id))
+    for job_id in {item.build_job_id for item in queue_items}:
+        transaction.on_commit(lambda job_id=job_id: check_build_job_completion.delay(job_id))
+
+
+def reschedule_distribution_builds(package_ids):
+    from django.db import transaction
+    from backend.apps.packages.tasks import (
+        _dependency_relation_blocker, build_single_package_task, fetch_package_source_task,
+        generate_spec_file_task, log_package, send_package_update,
+    )
+
+    scheduled = []
+    for package in Package.objects.filter(pk__in=package_ids).select_related('project'):
+        with lock_project_builds(package.project_id):
+            package.refresh_from_db()
+            if package.distribution_selection or package.build_status in ('building', 'fixing', 'pending'):
+                continue
+            blocked = any(
+                _dependency_relation_blocker(relation, package.project)
+                for relation in package.dependencies.select_related('depends_on__project')
+            )
+            package.build_status = 'waiting_for_deps' if blocked else 'pending'
+            package.save(update_fields=['build_status'])
+            if not package.spec_revisions.exists():
+                transaction.on_commit(lambda pk=package.pk, ready=not blocked:
+                                      generate_spec_file_task.delay(pk, auto_build=ready))
+            elif not package.source_fetched:
+                transaction.on_commit(lambda pk=package.pk, ready=not blocked:
+                                      fetch_package_source_task.delay(pk, auto_build=ready))
+            elif not blocked:
+                transaction.on_commit(lambda pk=package.pk: build_single_package_task.delay(pk))
+            transaction.on_commit(lambda pk=package.pk: send_package_update(pk))
+            log_package(package.pk, 'info', 'Build rescheduled after dependency conversion.')
+            scheduled.append(package.pk)
+    return scheduled
 
 
 def _mismatched_requirement(raw, name, version):
@@ -117,7 +275,7 @@ def _mismatched_requirement(raw, name, version):
 
 
 def convert_distribution(package_id, *, provider=None, force=False, user=None, automatic=False,
-                         upgrade=False):
+                         upgrade=False, cancel_build_ids=()):
     """Convert to a verified provider, or revert to a locally built package."""
     project_id = Package.objects.only('project_id').get(pk=package_id).project_id
     errors = []
@@ -138,8 +296,15 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
             if (Path(settings.REQPM['BUILD_DIR']) / 'package_builds' / str(package.pk)).exists():
                 raise DistributionConversionError('Package has local build files; review this provider manually.')
         busy = _busy_packages([package, *dependents])
-        if busy:
-            raise DistributionConversionError('Affected builds are active or queued: ' + ', '.join(busy))
+        approved_ids = set(cancel_build_ids)
+        affected_ids = {
+            item.pk for item in [package, *dependents]
+            if item.pk == package.pk or not item.distribution_selection
+        }
+        if not approved_ids <= affected_ids:
+            raise DistributionConversionError('Only builds affected by this conversion may be cancelled.')
+        if any(item.pk not in approved_ids for item in busy):
+            raise DistributionBuildConflict(busy)
         existing = package.distribution_selection
         revisions = []
         if provider is not None:
@@ -247,7 +412,9 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
                 'update_from_evr': selection['provider']['evr'],
             } for item in updated_providers]
 
-        invalidated, errors = invalidate_built_dependents(package, dependents)
+        if busy:
+            _cancel_conversion_builds(busy)
+        invalidated, errors = invalidate_built_dependents(package, dependents, force_ids=approved_ids)
         changed_ids.extend(invalidated)
         if not errors:
             try:

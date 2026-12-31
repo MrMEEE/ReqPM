@@ -56,7 +56,7 @@ def dependent_packages(package):
     )
 
 
-def invalidate_built_dependents(package, dependents):
+def invalidate_built_dependents(package, dependents, *, force_ids=()):
     """Remove local outputs, preserving sources; return affected IDs and errors."""
     invalidated = []
     errors = []
@@ -64,7 +64,7 @@ def invalidate_built_dependents(package, dependents):
         if dependent.distribution_selection:
             continue
         if not (
-            dependent.build_status == 'completed' or dependent.last_built_at
+            dependent.pk in force_ids or dependent.build_status == 'completed' or dependent.last_built_at
             or dependent.rpm_path or dependent.srpm_path or dependent.builds.exists()
         ):
             continue

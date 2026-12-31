@@ -54,20 +54,33 @@ export function DistributionRefreshButton({ projectId }) {
 
 export function DistributionBulkConversion({ projectId, packages }) {
   const [confirmedIds, setConfirmedIds] = useState(null);
+  const [restart, setRestart] = useState(null);
   const [result, setResult] = useState(null);
   const queryClient = useQueryClient();
   const candidates = packages.filter(hasCompatibleDistributionCandidate);
   const convert = useMutation({
-    mutationFn: (packageIds) => projectsAPI.useDistributionPackages(projectId, packageIds),
-    onSuccess: (response) => setResult(response.data),
-    onError: (error) => setResult({
-      converted: [],
-      failed: [{
+    mutationFn: ({ packageIds, cancelBuildIds = [] }) => projectsAPI.useDistributionPackages(projectId, packageIds, cancelBuildIds),
+    onSuccess: (response, { packageIds }) => {
+      setResult((previous) => ({
+        converted: [...(previous?.converted || []), ...response.data.converted],
+        failed: [...(previous?.failed || []).filter((item) => !packageIds.includes(item.id)), ...response.data.failed],
+      }));
+      const blocked = response.data.failed.filter((item) => item.code === 'affected_builds_active');
+      if (blocked.length) {
+        setRestart({
+          packageIds: blocked.map((item) => item.id),
+          builds: [...new Map(blocked.flatMap((item) => item.affected_builds).map((build) => [build.id, build])).values()],
+        });
+      }
+    },
+    onError: (error) => setResult((previous) => ({
+      converted: previous?.converted || [],
+      failed: [...(previous?.failed || []), {
         id: 'request',
         name: 'Request failed',
         detail: `${error.response?.data?.detail || error.message}. Some packages may already have changed; check the list before retrying.`,
       }],
-    }),
+    })),
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ['project-packages', String(projectId)] });
       queryClient.invalidateQueries({ queryKey: ['packages'] });
@@ -99,10 +112,23 @@ export function DistributionBulkConversion({ projectId, packages }) {
       <ConfirmDialog
         isOpen={confirmedIds !== null}
         onClose={() => setConfirmedIds(null)}
-        onConfirm={() => convert.mutate(confirmedIds)}
+        onConfirm={() => convert.mutate({ packageIds: confirmedIds })}
         title="Use all Distro Packages"
         message={`Convert ${confirmedIds?.length || 0} currently compatible package(s)? Local and dependent build artifacts will be removed. Invalidated packages are not automatically rebuilt. Incompatible, unverified and stale providers will not be forced.`}
         confirmText="Confirm conversion"
+        variant="warning"
+      />
+      <ConfirmDialog
+        isOpen={restart !== null}
+        onClose={() => setRestart(null)}
+        onConfirm={() => convert.mutate({
+          packageIds: restart.packageIds,
+          cancelBuildIds: restart.builds.map((build) => build.id),
+        })}
+        title="Cancel and reschedule affected builds?"
+        message={`These builds are active or queued: ${restart?.builds.map((build) => build.name).join(', ') || ''}. Cancel them, change the package sources, and reschedule the affected local packages with the new dependencies? Builds with unresolved dependencies will wait until they are ready.`}
+        confirmText="Cancel builds and reschedule"
+        cancelText="Keep current builds"
         variant="warning"
       />
     </div>
@@ -162,6 +188,7 @@ export function DistributionConversion({ pkg, onConverted }) {
   ));
   const [index, setIndex] = useState(0);
   const [confirm, setConfirm] = useState(null);
+  const [restart, setRestart] = useState(null);
   const toast = useToast();
   const queryClient = useQueryClient();
   const selectedIndex = Math.min(index, Math.max(providers.length - 1, 0));
@@ -176,7 +203,14 @@ export function DistributionConversion({ pkg, onConverted }) {
       queryClient.invalidateQueries({ queryKey: ['package-specs', String(pkg.id)] });
       onConverted?.();
     },
-    onError: (error) => toast.error(error.response?.data?.detail || error.message),
+    onError: (error, data) => {
+      const conflict = error.response?.data;
+      if (conflict?.code === 'affected_builds_active') {
+        setRestart({ data, builds: conflict.affected_builds });
+      } else {
+        toast.error(conflict?.detail || error.message);
+      }
+    },
   });
   const upgrade = confirm === 'upgrade' || confirm === 'upgrade-force';
   const force = confirm === 'force' || confirm === 'upgrade-force';
@@ -267,6 +301,19 @@ export function DistributionConversion({ pkg, onConverted }) {
         title={upgrade ? 'Update distribution RPM and rebuild' : selected ? 'Convert to local package' : force ? 'Force distribution package' : 'Use distribution package'}
         message={message}
         confirmText={upgrade ? 'Confirm update and rebuild' : 'Confirm conversion'}
+        variant="warning"
+      />
+      <ConfirmDialog
+        isOpen={restart !== null}
+        onClose={() => setRestart(null)}
+        onConfirm={() => convert.mutate({
+          ...restart.data,
+          cancel_build_ids: restart.builds.map((build) => build.id),
+        })}
+        title="Cancel and reschedule affected builds?"
+        message={`These builds are active or queued: ${restart?.builds.map((build) => build.name).join(', ') || ''}. Cancel them, change the package source, and reschedule the affected local packages with the new dependencies? Builds with unresolved dependencies will wait until they are ready.`}
+        confirmText="Cancel builds and reschedule"
+        cancelText="Keep current builds"
         variant="warning"
       />
     </div>

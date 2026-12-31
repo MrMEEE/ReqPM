@@ -120,8 +120,8 @@ export const projectsAPI = {
   unusedDependencies: (id) => api.get(`/projects/${id}/unused-dependencies/`),
   refreshDistributionAvailability: (id) => api.post(`/projects/${id}/refresh-distribution-availability/`),
   distributionRefreshStatus: (id) => api.get(`/projects/${id}/refresh-distribution-availability/`),
-  useDistributionPackages: (id, packageIds) => api.post(`/projects/${id}/use-distribution-packages/`, {
-    package_ids: packageIds, confirm: true,
+  useDistributionPackages: (id, packageIds, cancelBuildIds = []) => api.post(`/projects/${id}/use-distribution-packages/`, {
+    package_ids: packageIds, confirm: true, cancel_build_ids: cancelBuildIds,
   }),
   scanUnusedDependencies: (id) => api.post(`/projects/${id}/unused-dependencies/`),
   reviewUnusedDependencies: (id, data) => api.post(`/projects/${id}/review-unused-dependencies/`, data),
