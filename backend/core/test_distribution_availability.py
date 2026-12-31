@@ -218,8 +218,19 @@ class DistributionAvailabilityTests(TestCase):
         self.assertFalse(provider['can_force_version'])
 
         consumer.analyzed_errors = []
-        consumer.save(update_fields=['analyzed_errors'])
+        consumer.build_log = 'build.log - Handling requests >=3,<4 from build-system.requires\n'
+        consumer.save(update_fields=['analyzed_errors', 'build_log'])
         self.package.refresh_from_db()
+        self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        provider = self.package.distribution_providers[0]
+        self.assertIs(provider['compatible'], False)
+        self.assertFalse(provider['can_force_version'])
+        self.assertTrue(any('build-system requires requests >=3,<4' in reason for reason in provider['compatibility_reasons']))
+
+        consumer.build_log = 'build.log - Handling requests >=2,<3 from build-system.requires\n'
+        consumer.save(update_fields=['build_log'])
         self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
         SpecFileRevision.objects.create(
             package=consumer, content='Name: already-built\nBuildRequires: python3dist(requests) >= 3\n%prep\n',
@@ -248,6 +259,7 @@ class DistributionAvailabilityTests(TestCase):
 
         consumer = Package.objects.create(
             project=self.project, name='consumer',
+            build_log='build.log - Handling requests >=3,<4 from build-system.requires\n',
             analyzed_errors=[{'category': 'Missing Dependencies', 'items': [
                 '(python3dist(requests) < 4~~ with python3dist(requests) >= 3)',
             ]}],
@@ -264,7 +276,7 @@ class DistributionAvailabilityTests(TestCase):
         self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
         refresh_distribution_availability_task.run(self.project.pk)
         self.package.refresh_from_db()
-        self.assertIsNone(self.package.distribution_providers[0]['compatible'])
+        self.assertIs(self.package.distribution_providers[0]['compatible'], False)
         self.assertFalse(self.package.distribution_providers[0]['can_force_version'])
 
     @patch('backend.apps.projects.tasks.send_project_update')

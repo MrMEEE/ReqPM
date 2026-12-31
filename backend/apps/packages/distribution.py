@@ -45,17 +45,35 @@ def rpm_requirement_names(requirements):
     }
 
 
-def distribution_consumer_inputs(project_id):
+def distribution_consumer_inputs(project_id, *, include_logs=False):
     """Fetch the latest local consumer evidence once per project."""
     from django.db.models import OuterRef, Subquery
+    from django.db.models.functions import MD5
     from backend.apps.packages.models import Package, SpecFileRevision
 
     latest = SpecFileRevision.objects.filter(package_id=OuterRef('pk')).order_by('-created_at', '-id')
-    return {
-        row['id']: row for row in Package.objects.filter(project_id=project_id).annotate(
-            latest_spec=Subquery(latest.values('content')[:1]),
-        ).values('id', 'name', 'analyzed_errors', 'latest_spec')
-    }
+    fields = ['id', 'name', 'analyzed_errors', 'latest_spec', 'build_log_hash']
+    if include_logs:
+        fields.append('build_log')
+    consumers = {}
+    for row in Package.objects.filter(project_id=project_id).annotate(
+        latest_spec=Subquery(latest.values('content')[:1]), build_log_hash=MD5('build_log'),
+    ).values(*fields):
+        if include_logs:
+            requirements = {}
+            for line in (row.pop('build_log') or '').splitlines():
+                match = re.search(r'\bHandling\s+(.+?)\s+from build-system\.requires\s*$', line)
+                if not match:
+                    continue
+                raw = match.group(1).strip()
+                try:
+                    name = Requirement(raw).name
+                except InvalidRequirement:
+                    name = re.split(r'[\s\[<>=!~;(@]', raw, 1)[0]
+                requirements.setdefault(canonicalize_name(name), set()).add(raw)
+            row['build_requirements'] = requirements
+        consumers[row['id']] = row
+    return consumers
 
 
 def local_consumer_evidence(package, links, selections, inputs):
@@ -67,19 +85,21 @@ def local_consumer_evidence(package, links, selections, inputs):
     linked = {pk for pk, _ in links if pk not in selections}
     specs = []
     errors = []
+    build_requirements = []
     for pk, consumer in inputs.items():
         if pk == package.pk or pk in selections:
             continue
         spec = consumer['latest_spec'] or ''
         if pk in linked:
-            specs.append((pk, consumer['name'], spec))
+            specs.append((pk, consumer['name'], spec, consumer['build_log_hash']))
         relevant = [
             item for error in consumer['analyzed_errors'] or []
             if error.get('category') in ('Missing Dependencies', 'Missing Packages')
             for item in error.get('items') or []
             if name in rpm_requirement_names([item])
         ]
-        if not relevant:
+        recorded = consumer.get('build_requirements', {}).get(name, set()) if pk in linked else set()
+        if not relevant and not recorded:
             continue
         try:
             ignored = name in {
@@ -88,13 +108,16 @@ def local_consumer_evidence(package, links, selections, inputs):
         except ValueError:
             ignored = False
         if not ignored:
-            errors.append({
-                'id': pk, 'name': consumer['name'], 'evr': '', 'requires': sorted(set(relevant)),
-            })
-    return sorted(specs), sorted(errors, key=lambda consumer: consumer['id'])
+            if relevant:
+                errors.append({
+                    'id': pk, 'name': consumer['name'], 'evr': '', 'requires': sorted(set(relevant)),
+                })
+            if recorded:
+                build_requirements.append((pk, consumer['name'], sorted(set(recorded))))
+    return sorted(specs), sorted(errors, key=lambda consumer: consumer['id']), sorted(build_requirements)
 
 
-def apply_local_consumer_evidence(providers, package, specs, errors):
+def apply_local_consumer_evidence(providers, package, specs, errors, build_requirements):
     from backend.apps.packages.version_relax import distribution_spec_version_mismatches
 
     name = package.python_name or package.name
@@ -122,7 +145,34 @@ def apply_local_consumer_evidence(providers, package, specs, errors):
                 provider['compatibility_reasons'].extend(result['rpm_compatibility_reasons'])
     for provider in providers:
         force_allowed = provider['compatible'] is True or provider['can_force_version']
-        for _pk, consumer_name, spec in specs:
+        for _pk, consumer_name, requirements in build_requirements:
+            for raw in requirements:
+                try:
+                    requirement = Requirement(raw)
+                    if requirement.url or requirement.marker:
+                        raise ValueError('URL or environment marker')
+                    satisfied = (
+                        Version(provider['version']) in requirement.specifier
+                        and {canonicalize_name(extra) for extra in requirement.extras}.issubset(
+                            {canonicalize_name(extra) for extra in provider['extras']}
+                        )
+                    )
+                except (InvalidRequirement, ValueError):
+                    if provider['compatible'] is True:
+                        provider['compatible'] = None
+                    provider['compatibility_reasons'].append(
+                        f'Cannot verify {consumer_name} build-system requirement: {raw}.'
+                    )
+                else:
+                    if satisfied:
+                        continue
+                    provider['compatible'] = False
+                    provider['compatibility_reasons'].append(
+                        f"{consumer_name} build-system requires {raw}; candidate version is {provider['version']}."
+                    )
+                provider['can_force_version'] = False
+                force_allowed = False
+        for _pk, consumer_name, spec, _log_hash in specs:
             try:
                 mismatch = distribution_spec_version_mismatches(spec, name, provider['version'])
             except ValueError as exc:
@@ -405,7 +455,8 @@ def availability_input_hash(package, incoming, selections=None, *, legacy=False,
             inputs = getattr(package, '_distribution_consumer_inputs', None)
             if inputs is None:
                 inputs = distribution_consumer_inputs(package.project_id)
-            data['local_consumer_evidence'] = local_consumer_evidence(package, incoming, selections, inputs)
+            specs, errors, _build_requirements = local_consumer_evidence(package, incoming, selections, inputs)
+            data['local_consumer_evidence'] = (specs, errors)
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 

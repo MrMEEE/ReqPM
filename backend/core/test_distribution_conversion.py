@@ -681,6 +681,24 @@ class DistributionConversionTests(TestCase):
         self.assertNotEqual(self.package.distribution_selection['input_hash'], legacy_hash)
         self.assertEqual(self.package.distribution_selection['input_hash'], self.package.distribution_input_hash)
 
+    def test_legacy_force_approval_respects_new_completed_build_evidence(self):
+        self.package.requested_extras = ['security']
+        self.package.save(update_fields=['requested_extras'])
+        self.assertEqual(self.convert(self.scan(), force=True).status_code, 200)
+        self.consumer.build_log = 'build.log - Handling requests >=2,<3 from build-system.requires\n'
+        self.consumer.save(update_fields=['build_log'])
+        legacy_hash = self._store_legacy_force_approval()
+        self.scan()
+        self.assertTrue(dependency_satisfied(self.package))
+        self.assertNotEqual(self.package.distribution_selection['input_hash'], legacy_hash)
+
+        legacy_hash = self._store_legacy_force_approval()
+        self.consumer.build_log = 'build.log - Handling requests >=3,<4 from build-system.requires\n'
+        self.consumer.save(update_fields=['build_log'])
+        self.scan()
+        self.assertFalse(dependency_satisfied(self.package))
+        self.assertEqual(self.package.distribution_selection['input_hash'], legacy_hash)
+
     def test_refresh_does_not_extend_legacy_force_approval_after_graph_changes(self):
         self.relation.version_constraint = 'requests>=3'
         self.relation.save(update_fields=['version_constraint'])

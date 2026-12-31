@@ -120,7 +120,7 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
     )
     from backend.apps.packages.models import Package, PackageDependency
     from backend.apps.packages.list_cache import invalidate_project_package_lists
-    from backend.apps.packages.distribution_conversion import dependency_satisfied
+    from backend.apps.packages.distribution_conversion import _same_provider, dependency_satisfied
     from backend.apps.packages.version_invalidation import lock_project_builds
 
     project = Project.objects.get(pk=project_id)
@@ -142,7 +142,6 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
             for item in packages:
                 if not item.distribution_selection:
                     continue
-                from backend.apps.packages.distribution_conversion import _same_provider
                 selected = item.distribution_selection['provider']
                 rpm_consumers[item.pk] = next(
                     (provider for provider in providers.get(
@@ -170,7 +169,7 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                 depends_on__project=project,
             ).values_list('depends_on_id', 'package_id', 'version_constraint'):
                 incoming.setdefault(package_id, []).append((dependent_id, requirement))
-            consumer_inputs = distribution_consumer_inputs(project_id)
+            consumer_inputs = distribution_consumer_inputs(project_id, include_logs=True)
             checked_at = timezone.now()
             for package in packages:
                 links = effective_incoming(package, incoming.get(package.pk, []), selections)
@@ -191,9 +190,11 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                     rpm_consumers=[rpm_consumers[pk] for pk, _ in links if pk in rpm_consumers],
                     selected=package.distribution_selection.get('provider'),
                 )
-                specs, errors = local_consumer_evidence(package, links, selections, consumer_inputs)
+                specs, errors, build_requirements = local_consumer_evidence(
+                    package, links, selections, consumer_inputs,
+                )
                 package.distribution_providers = apply_local_consumer_evidence(
-                    package.distribution_providers, package, specs, errors,
+                    package.distribution_providers, package, specs, errors, build_requirements,
                 )
                 package.distribution_checked_at = checked_at
                 package.distribution_error = ''
@@ -206,7 +207,13 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                 package.distribution_input_hash = availability_input_hash(package, links, selections)
                 selection = package.distribution_selection
                 # Preserve pre-policy force approvals only for unchanged recorded inputs.
-                if selection.get('forced') and not errors and selection.get('input_hash') in (
+                selected_result = next((
+                    provider for provider in package.distribution_providers
+                    if selection.get('provider') and _same_provider(provider, selection['provider'])
+                ), None)
+                if selection.get('forced') and selected_result and (
+                    selected_result['compatible'] is True or selected_result['can_force_version']
+                ) and selection.get('input_hash') in (
                     availability_input_hash(package, links, selections, legacy=True),
                     availability_input_hash(package, links, selections, include_consumer_inputs=False),
                 ):
