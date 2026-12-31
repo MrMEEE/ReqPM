@@ -2,6 +2,13 @@
 
 This directory contains utility scripts for setting up and managing ReqPM.
 
+## Application Releases
+
+Use the repository-root [`release.sh`](../release.sh) wrapper for patch, minor,
+major or explicit application version releases. It runs `scripts/release.py`.
+See [Application Releases](../README.md#application-releases) for options,
+dry-run behavior and deployment requirements.
+
 ## Mock Installation Scripts
 
 ### build-mock-deb.sh

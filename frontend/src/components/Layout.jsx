@@ -1,6 +1,7 @@
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { Home, Package, Boxes, Archive, LogOut, List, Settings, Bot, Rocket } from 'lucide-react';
+import { version, build_date } from '../../version.json';
 
 export default function Layout({ children }) {
   const { user, logout } = useAuth();
@@ -17,8 +18,9 @@ export default function Layout({ children }) {
       <div className="fixed inset-y-0 left-0 w-64 bg-gray-800 shadow-lg">
         <div className="flex flex-col h-full">
           {/* Logo */}
-          <div className="flex items-center justify-center h-16 bg-gray-900">
+          <div className="flex flex-col items-center justify-center h-16 bg-gray-900">
             <h1 className="text-2xl font-bold text-white">ReqPM</h1>
+            <p className="text-xs text-gray-400" title={`Build date: ${build_date}`}>v{version}</p>
           </div>
 
           {/* Navigation */}

@@ -1,6 +1,34 @@
 # ReqPM - Python Requirements to RPM Package Manager
 
+**Current version:** 0.1.0
+
 ReqPM is a comprehensive build system for creating RPM packages from Python projects with requirements files. It automates the process of building a Python project and all its dependencies as RPM packages for different RHEL versions.
+
+## Application Releases
+
+Run the release wrapper from a clean `main` or `master` checkout:
+
+```bash
+./release.sh --dry-run          # Preview a patch release without making changes
+./release.sh                    # Bump the patch version
+./release.sh --minor            # Bump the minor version
+./release.sh --major            # Bump the major version
+./release.sh --version 2.0.0    # Choose an explicit X.Y.Z version
+./release.sh --help
+```
+
+The wrapper uses the project's virtualenv Python when available. It updates
+[application version metadata](frontend/version.json) and this README, creates
+a release commit and annotated `vX.Y.Z` tag, then pushes both atomically to
+`origin`. Existing local or remote tags and uncommitted changes block a release.
+Dry runs perform read-only checks, including checking remote tags, but do not
+change files, commits or tags.
+
+The sidebar shows this application version beneath the ReqPM logo; the build
+date is available on hover. The metadata lives inside the frontend build
+context so Git-sourced OpenShift frontend builds include it automatically.
+Rebuild and deploy the application images after releasing; the script does not
+deploy or change the RPM application releases managed inside ReqPM.
 
 ## Features
 
