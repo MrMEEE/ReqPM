@@ -38,6 +38,30 @@ def _worker():
 
 
 class BuildPodTests(SimpleTestCase):
+    def test_build_pod_access_verifies_list_and_delete_permissions(self):
+        core = mock.Mock()
+        auth = mock.Mock()
+        auth.create_self_subject_access_review.return_value.status.allowed = True
+        with mock.patch.object(pod, '_clients', return_value=('reqpm', core)), \
+                mock.patch('kubernetes.client.AuthorizationV1Api', return_value=auth):
+            pod.verify_build_pod_access()
+        core.list_namespaced_pod.assert_called_once_with(
+            'reqpm', label_selector='app=reqpm-build,reqpm/package-id', limit=1,
+        )
+        review = auth.create_self_subject_access_review.call_args.args[0]
+        self.assertEqual(review.spec.resource_attributes.namespace, 'reqpm')
+        self.assertEqual(review.spec.resource_attributes.resource, 'pods')
+        self.assertEqual(review.spec.resource_attributes.verb, 'delete')
+
+    def test_build_pod_access_rejects_denied_delete(self):
+        core = mock.Mock()
+        auth = mock.Mock()
+        auth.create_self_subject_access_review.return_value.status.allowed = False
+        with mock.patch.object(pod, '_clients', return_value=('reqpm', core)), \
+                mock.patch('kubernetes.client.AuthorizationV1Api', return_value=auth):
+            with self.assertRaisesRegex(PermissionError, 'cannot delete build pods'):
+                pod.verify_build_pod_access()
+
     def test_cancellation_waits_for_pods_to_disappear(self):
         core = mock.Mock()
         build = SimpleNamespace(metadata=SimpleNamespace(name='build-7'))

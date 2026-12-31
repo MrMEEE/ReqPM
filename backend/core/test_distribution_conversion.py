@@ -224,6 +224,41 @@ class DistributionConversionTests(TestCase):
         fetch.assert_called_once_with(self.consumer.pk, auto_build=True)
         spec.assert_called_once_with(no_spec.pk, auto_build=True)
 
+    def test_confirmed_distribution_update_checks_permissions_stops_and_reschedules_build(self):
+        self.assertEqual(self.convert(self.scan()).status_code, 200)
+        newer = {**PROVIDER, 'evr': '2.32.4-2.el10'}
+        with patch('backend.apps.packages.distribution.query_distribution', return_value={
+            'requests': [PROVIDER, newer],
+        }):
+            refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        update = next(p for p in self.package.distribution_providers if p['newer_than_selected'])
+        self.consumer.build_status = 'building'
+        self.consumer.save(update_fields=['build_status'])
+        task = {'id': 'running-build', 'name': 'backend.apps.packages.tasks.build_single_package_task',
+                'args': [self.consumer.pk], 'kwargs': {}}
+        with self.settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
+                patch('celery.current_app') as app, \
+                patch('backend.plugins.builders.pod.verify_build_pod_access') as verify, \
+                patch('backend.plugins.builders.pod.delete_build_pods') as delete_pods, \
+                patch.object(Package, 'source_fetched', new_callable=PropertyMock, return_value=True), \
+                patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch, \
+                self.captureOnCommitCallbacks(execute=True):
+            inspector = app.control.inspect.return_value
+            inspector.active.side_effect = [{'worker': [task]}, {'worker': []}]
+            inspector.reserved.return_value = inspector.scheduled.return_value = {'worker': []}
+            verify.side_effect = lambda: app.control.revoke.assert_not_called()
+            response = self.convert(update, upgrade=True, cancel_build_ids=[self.consumer.pk])
+        self.assertEqual(response.status_code, 200, response.data)
+        verify.assert_called_once_with()
+        app.control.revoke.assert_called_once_with('running-build', terminate=True, signal='SIGKILL')
+        delete_pods.assert_called_once_with(self.consumer.pk, wait=True)
+        dispatch.assert_called_once_with(self.consumer.pk)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.distribution_selection['provider']['evr'], newer['evr'])
+        self.consumer.refresh_from_db()
+        self.assertEqual(self.consumer.build_status, 'pending')
+
     def test_busy_conversion_requests_confirmation_without_cancelling_builds(self):
         provider = self.scan()
         self.consumer.build_status = 'pending'
@@ -272,6 +307,7 @@ class DistributionConversionTests(TestCase):
                 'args': [self.consumer.pk], 'kwargs': {}}
         with self.settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
                 patch('celery.current_app') as app, \
+                patch('backend.plugins.builders.pod.verify_build_pod_access'), \
                 patch('backend.plugins.builders.pod.delete_build_pods',
                       side_effect=OSError('pods still running')) as delete_pods, \
                 patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch:
@@ -289,6 +325,33 @@ class DistributionConversionTests(TestCase):
         self.package.refresh_from_db()
         self.assertFalse(self.package.distribution_selection)
 
+    def test_missing_kubernetes_credentials_do_not_cancel_builds(self):
+        from kubernetes.config.config_exception import ConfigException
+
+        provider = self.scan()
+        self.consumer.build_status = 'building'
+        self.consumer.save(update_fields=['build_status'])
+        task = {'id': 'running-build', 'name': 'backend.apps.packages.tasks.build_single_package_task',
+                'args': [self.consumer.pk], 'kwargs': {}}
+        with self.settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
+                patch('celery.current_app') as app, \
+                patch('backend.plugins.builders.pod._clients',
+                      side_effect=ConfigException('Service token file does not exist.')), \
+                patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch:
+            inspector = app.control.inspect.return_value
+            inspector.active.side_effect = [{'worker': [task]}, {'worker': []}]
+            inspector.reserved.return_value = inspector.scheduled.return_value = {'worker': []}
+            response = self.convert(provider, cancel_build_ids=[self.consumer.pk])
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn('Service token file does not exist', response.data['detail'])
+        app.control.revoke.assert_not_called()
+        dispatch.assert_not_called()
+        self.assertTrue((self.root / 'package_builds' / str(self.consumer.pk)).exists())
+        self.consumer.refresh_from_db()
+        self.assertEqual(self.consumer.build_status, 'building')
+        self.package.refresh_from_db()
+        self.assertFalse(self.package.distribution_selection)
+
     def test_running_build_is_stopped_before_successful_conversion_and_reschedule(self):
         provider = self.scan()
         self.consumer.build_status = 'building'
@@ -297,6 +360,7 @@ class DistributionConversionTests(TestCase):
                 'args': [self.consumer.pk], 'kwargs': {}}
         with self.settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
                 patch('celery.current_app') as app, \
+                patch('backend.plugins.builders.pod.verify_build_pod_access'), \
                 patch('backend.plugins.builders.pod.delete_build_pods') as delete_pods, \
                 patch.object(Package, 'source_fetched', new_callable=PropertyMock, return_value=True), \
                 patch('backend.apps.packages.tasks.build_single_package_task.delay') as dispatch, \
@@ -367,6 +431,7 @@ class DistributionConversionTests(TestCase):
                 'args': [self.consumer.pk], 'kwargs': {}}
         with self.settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes'}), \
                 patch('celery.current_app') as app, \
+                patch('backend.plugins.builders.pod.verify_build_pod_access'), \
                 patch('backend.apps.packages.distribution_conversion.time.monotonic', side_effect=[0, 21]), \
                 patch('backend.plugins.builders.pod.delete_build_pods') as delete_pods:
             inspector = app.control.inspect.return_value

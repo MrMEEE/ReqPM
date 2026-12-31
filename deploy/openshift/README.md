@@ -14,6 +14,13 @@ not backed up and must be deleted explicitly when no longer needed. Mock's
 cache and GPG key checkout remain pod-local. Restarting the builds deployment interrupts active
 builds.
 
+The web deployment uses a separate `reqpm-web` service account for confirmed
+build cancellation. Its role permits listing and deleting pods in this
+namespace (Kubernetes RBAC cannot restrict these verbs by label), but does not
+grant pod creation or the privileged SCC. ReqPM verifies access before
+cancelling tasks and only targets pods carrying the affected package label.
+Apply the application template when upgrading to create the account and role.
+
 When replacing a draining build worker, start its replacement before terminating
 the old pod. Kubernetes build pods and responding Celery tasks preserve their
 package state and shared build slots, so the replacement can use spare capacity

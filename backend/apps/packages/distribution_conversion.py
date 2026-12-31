@@ -188,6 +188,15 @@ def _cancel_conversion_builds(packages):
         task_ids = active_ids | _conversion_task_ids(reserved, package_ids, queue_ids)
         task_ids |= _conversion_task_ids(scheduled, package_ids, queue_ids)
         task_ids.update(item.celery_task_id for item in queue_items if item.celery_task_id)
+        if settings.REQPM.get('BUILD_EXECUTOR') == 'kubernetes':
+            from backend.plugins.builders.pod import verify_build_pod_access
+            from kubernetes.client.exceptions import ApiException
+            from kubernetes.config.config_exception import ConfigException
+            from urllib3.exceptions import HTTPError
+            try:
+                verify_build_pod_access()
+            except (ApiException, ConfigException, HTTPError) as exc:
+                raise OSError(f'Could not verify build pod access: {exc}') from exc
         for task_id in task_ids:
             current_app.control.revoke(task_id, terminate=task_id in active_ids, signal='SIGKILL')
         deadline = time.monotonic() + 20
@@ -206,12 +215,10 @@ def _cancel_conversion_builds(packages):
             time.sleep(1)
         if settings.REQPM.get('BUILD_EXECUTOR') == 'kubernetes':
             from backend.plugins.builders.pod import delete_build_pods
-            from kubernetes.client.exceptions import ApiException
-            from urllib3.exceptions import HTTPError
             try:
                 for package_id in package_ids:
                     delete_build_pods(package_id, wait=True)
-            except (ApiException, HTTPError) as exc:
+            except (ApiException, ConfigException, HTTPError) as exc:
                 raise OSError(f'Could not verify build pod deletion: {exc}') from exc
     except (OperationalError, OSError, ValueError, SyntaxError) as exc:
         logging.getLogger(__name__).exception('Could not stop builds for distribution conversion')

@@ -15,6 +15,22 @@ objects:
     metadata: {name: reqpm-runtime}
   - apiVersion: v1
     kind: ServiceAccount
+    metadata: {name: reqpm-web}
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: Role
+    metadata: {name: reqpm-web-build-cancellation}
+    rules:
+      - apiGroups: [""]
+        resources: [pods]
+        verbs: [list, delete]
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: reqpm-web-build-cancellation}
+    roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: reqpm-web-build-cancellation}
+    subjects:
+      - {kind: ServiceAccount, name: reqpm-web, namespace: "${NAMESPACE}"}
+  - apiVersion: v1
+    kind: ServiceAccount
     metadata: {name: reqpm-release-test}
     automountServiceAccountToken: false
   - apiVersion: v1
@@ -127,8 +143,7 @@ objects:
       template:
         metadata: {labels: {app: reqpm}}
         spec:
-          serviceAccountName: reqpm-runtime
-          automountServiceAccountToken: false
+          serviceAccountName: reqpm-web
           terminationGracePeriodSeconds: 60
           affinity:
             podAntiAffinity:

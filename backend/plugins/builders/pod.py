@@ -228,6 +228,23 @@ def _delete_pod(core, namespace, name, *, strict=False):
                 raise
 
 
+def verify_build_pod_access():
+    from kubernetes import client
+
+    namespace, core = _clients()
+    core.list_namespaced_pod(namespace, label_selector=f'app=reqpm-build,{PACKAGE_LABEL}', limit=1)
+    review = client.V1SelfSubjectAccessReview(
+        spec=client.V1SelfSubjectAccessReviewSpec(
+            resource_attributes=client.V1ResourceAttributes(
+                namespace=namespace, verb='delete', resource='pods',
+            ),
+        ),
+    )
+    result = client.AuthorizationV1Api().create_self_subject_access_review(review)
+    if not result.status or not result.status.allowed:
+        raise PermissionError('Kubernetes credentials cannot delete build pods in this namespace.')
+
+
 def delete_build_pods(package_id, *, wait=False):
     namespace, core = _clients()
     selector = f'{PACKAGE_LABEL}={int(package_id)}'
