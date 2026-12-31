@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { Settings as SettingsIcon, Save, AlertCircle, CheckCircle, Activity, Bot, Download, Zap, RotateCw } from 'lucide-react';
 import { settingsAPI } from '../lib/api';
+import BuildMachines from '../components/BuildMachines';
 
 export default function Settings() {
   const { user } = useAuth();
@@ -471,6 +472,9 @@ export default function Settings() {
           </div>
         </div>
       </div>
+
+      {/* Build Machines */}
+      {user?.is_staff && <BuildMachines />}
 
       {/* Sync Settings */}
       <div className="bg-gray-800 rounded-lg shadow-lg p-6 border border-gray-700">

@@ -67,6 +67,20 @@ orphaned processes and forward termination signals to their main process.
 The MariaDB readiness probe replaces its shell with the client and allows ten
 seconds for the query, reducing orphaned clients and timeout-driven failures.
 
+## Remote build machines
+
+Machines outside the cluster can take builds too, using the same image. This
+needs the image registry's default route:
+
+```sh
+oc patch configs.imageregistry.operator.openshift.io/cluster \
+  --type merge -p '{"spec":{"defaultRoute":true}}'
+```
+
+`application.yaml` points `BUILDER_REGISTRY` at that route and creates the
+pull-only `reqpm-builder-pull` account. See
+[Remote build machines](../../docs/REMOTE_BUILDERS.md).
+
 ## Initial installation
 
 Create the `reqpm` project and process the secrets template **once**. Reapplying

@@ -92,8 +92,10 @@ def reset_orphaned_builds(sender=None, **kwargs):
         kubernetes_builds = settings.REQPM.get('BUILD_EXECUTOR') == 'kubernetes'
         active_package_ids = set()
         if kubernetes_builds:
+            from backend.apps.builds.remote import active_package_ids as remote_package_ids
             from backend.plugins.builders.pod import active_build_package_ids
             active_package_ids = active_build_package_ids(exclude_worker=os.getenv('POD_NAME'))
+            active_package_ids |= remote_package_ids(exclude_worker=os.getenv('POD_NAME'))
             for worker_tasks in (app.control.inspect(timeout=5).active() or {}).values():
                 for task in worker_tasks:
                     if (task.get('name') == 'backend.apps.packages.tasks.build_single_package_task'

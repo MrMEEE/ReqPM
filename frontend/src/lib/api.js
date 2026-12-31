@@ -273,4 +273,13 @@ export const settingsAPI = {
   aiTest: () => api.post('/settings/ai_test/'),
 };
 
+// Builder machines API (administrators only)
+export const buildersAPI = {
+  list: () => api.get('/builders/'),
+  info: () => api.get('/builders/info/'),
+  create: (name) => api.post('/builders/', { name }),
+  update: (id, data) => api.patch(`/builders/${id}/`, data),
+  delete: (id) => api.delete(`/builders/${id}/`),
+};
+
 export default api;

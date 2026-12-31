@@ -1,8 +1,12 @@
 """
 Serializers for Builds app
 """
+from django.utils import timezone
 from rest_framework import serializers
-from backend.apps.builds.models import BuildJob, BuildQueue, BuildWorker
+from backend.apps.builds.remote import BUILDER_ONLINE, live_builds
+from backend.apps.builds.models import (
+    BuildJob, BuildQueue, BuildWorker, RemoteBuild, RemoteBuilder,
+)
 from backend.apps.users.serializers import UserSerializer
 from backend.apps.packages.serializers import PackageListSerializer
 
@@ -64,6 +68,27 @@ class BuildQueueListSerializer(serializers.ModelSerializer):
     def get_has_log(self, obj):
         """Check if build has a log without loading the entire log"""
         return bool(obj.build_log)
+
+
+class RemoteBuilderSerializer(serializers.ModelSerializer):
+    online = serializers.SerializerMethodField()
+    running = serializers.SerializerMethodField()
+
+    class Meta:
+        model = RemoteBuilder
+        fields = [
+            'id', 'name', 'enabled', 'hostname', 'slots', 'online', 'running',
+            'last_seen_at', 'created_at',
+        ]
+        read_only_fields = ['hostname', 'slots', 'last_seen_at', 'created_at']
+
+    def get_online(self, obj):
+        return bool(obj.last_seen_at) and obj.last_seen_at >= timezone.now() - BUILDER_ONLINE
+
+    def get_running(self, obj):
+        return list(live_builds().filter(
+            builder=obj, status=RemoteBuild.Status.RUNNING,
+        ).values_list('package_id', flat=True))
 
 
 class BuildWorkerSerializer(serializers.ModelSerializer):

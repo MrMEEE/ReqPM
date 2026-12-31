@@ -824,7 +824,8 @@ def monitor_pending_work():
         try:
             from backend.plugins.builders.pod import active_build_package_ids
             from backend.apps.builds.concurrency import limiter
-            pod_package_ids = active_build_package_ids()
+            from backend.apps.builds.remote import active_package_ids
+            pod_package_ids = active_build_package_ids() | active_package_ids()
             limiter.preserve_build_slots(pod_package_ids)
         except Exception:
             logger.exception("Could not verify live build pods; skipping recovery to preserve active builds")

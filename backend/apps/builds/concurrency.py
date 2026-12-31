@@ -70,9 +70,17 @@ class JobConcurrencyLimiter:
         try:
             from backend.apps.core.models import SystemSettings
 
-            return int(SystemSettings.load().max_concurrent_builds or self._default_max_concurrent)
+            limit = int(SystemSettings.load().max_concurrent_builds or self._default_max_concurrent)
         except Exception:
             return int(self._default_max_concurrent)
+        try:
+            from backend.apps.builds.remote import online_slots
+
+            # Connected builder machines add their own capacity.
+            return limit + online_slots()
+        except Exception:
+            logger.exception('Could not count remote builder slots')
+            return limit
     
     @contextmanager
     def acquire(self, job_id, timeout=None):

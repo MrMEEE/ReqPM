@@ -723,10 +723,19 @@ class MockBuilder(BaseBuilder):
         """
         package_id = kwargs.pop('package_id', None)
         if self.executor == 'kubernetes':
+            from backend.apps.builds.remote import build_remotely
             from .pod import build_rpm_in_pod
+            build_args = {'srpm_path': srpm_path, 'target': target, 'arch': arch,
+                          'output_dir': output_dir, **kwargs}
+            # A connected builder machine takes precedence over a build pod.
+            result = build_remotely(
+                build_args, package_id=package_id,
+                memory_limit=self.pod_memory_limit, timeout=self.build_timeout,
+            )
+            if result is not None:
+                return result
             return build_rpm_in_pod(
-                {'srpm_path': srpm_path, 'target': target, 'arch': arch,
-                 'output_dir': output_dir, **kwargs},
+                build_args,
                 memory_limit=self.pod_memory_limit,
                 memory_request=self.pod_memory_request,
                 package_id=package_id,

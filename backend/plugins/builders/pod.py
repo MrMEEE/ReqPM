@@ -81,15 +81,24 @@ def _bytes(quantity):
     return int(quantity[:-2]) * 1024 ** ('KMGT'.index(quantity[-2]) + 1)
 
 
+def worker_image(worker=None):
+    """The image of this worker pod, pinned by digest once it is running."""
+    if worker is None:
+        namespace, core = _clients()
+        worker = core.read_namespaced_pod(os.environ['POD_NAME'], namespace)
+    container = worker.spec.containers[0]
+    for status in worker.status.container_statuses or []:
+        # The digest guarantees builds run the same code as the worker.
+        if status.name == container.name and '@sha256:' in (status.image_id or ''):
+            return status.image_id.split('://')[-1]
+    return container.image
+
+
 def pod_manifest(name, worker, request_path, package_id, memory_limit, memory_request,
                  cpu_limit='1', timeout=DEFAULT_TIMEOUT, disk_limit='20Gi'):
     """Build pod spec reusing the worker's image and persistent volumes."""
     container = worker.spec.containers[0]
-    image = container.image
-    for status in worker.status.container_statuses or []:
-        # The digest guarantees the build pod runs the same code as the worker.
-        if status.name == container.name and '@sha256:' in (status.image_id or ''):
-            image = status.image_id.split('://')[-1]
+    image = worker_image(worker)
 
     claims = {
         volume.name: volume.persistent_volume_claim.claim_name

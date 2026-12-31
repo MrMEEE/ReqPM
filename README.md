@@ -260,6 +260,9 @@ Or start services individually:
 ./reqpm.sh start celery-tasks    # Tasks worker (fetching, spec generation, etc.)
 ./reqpm.sh start celery-ai       # Dedicated AI fixes and conversation replies
 ./reqpm.sh start-beat
+
+# Extra build machine for an OpenShift deployment (see docs/REMOTE_BUILDERS.md)
+./reqpm.sh start-builders -b 2 -s https://reqpm.example
 ```
 
 Celery work is split across four workers so that long RPM builds never block

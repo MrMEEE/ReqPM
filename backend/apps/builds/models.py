@@ -244,3 +244,55 @@ class BuildWorker(models.Model):
             self.status == self.Status.ONLINE and
             self.current_builds < self.max_concurrent_builds
         )
+
+
+class RemoteBuilder(models.Model):
+    """A machine outside the cluster that runs RPM builds for ReqPM."""
+
+    name = models.CharField(max_length=100, unique=True)
+    # SHA-256 of the access token; the token itself is shown once and not stored.
+    token_hash = models.CharField(max_length=64, unique=True, editable=False)
+    enabled = models.BooleanField(default=True)
+    hostname = models.CharField(max_length=255, blank=True)
+    slots = models.PositiveIntegerField(default=0)
+    last_seen_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'remote_builders'
+        ordering = ['name']
+
+    def __str__(self):
+        return self.name
+
+
+class RemoteBuild(models.Model):
+    """One RPM build handed to a remote builder; deleted when its worker is done."""
+
+    class Status(models.TextChoices):
+        QUEUED = 'queued', _('Queued')
+        RUNNING = 'running', _('Running')
+        FINISHED = 'finished', _('Finished')
+        ABANDONED = 'abandoned', _('Abandoned')
+        CANCELLED = 'cancelled', _('Cancelled')
+
+    package_id = models.IntegerField(db_index=True)
+    builder = models.ForeignKey(
+        RemoteBuilder, on_delete=models.SET_NULL, null=True, blank=True, related_name='builds',
+    )
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.QUEUED)
+    # Arguments of MockBuilder.build_rpm, as given to an OpenShift build pod.
+    request = models.JSONField()
+    image = models.CharField(max_length=500)
+    memory_limit = models.CharField(max_length=20, blank=True)
+    timeout = models.PositiveIntegerField()
+    result = models.JSONField(null=True, blank=True)
+    # The build worker waiting for this build.
+    worker = models.CharField(max_length=255, blank=True)
+    worker_seen_at = models.DateTimeField()
+    builder_seen_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'remote_builds'
+        ordering = ['created_at']

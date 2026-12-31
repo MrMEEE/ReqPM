@@ -5,6 +5,7 @@
 set -e
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+CALLER_DIR="$PWD"
 cd "$SCRIPT_DIR"
 
 # PID files
@@ -16,6 +17,8 @@ CELERY_PROJECTS_PID="$SCRIPT_DIR/.celery-projects.pid"
 CELERY_TASKS_PID="$SCRIPT_DIR/.celery-tasks.pid"
 CELERY_AI_PID="$SCRIPT_DIR/.celery-ai.pid"
 FRONTEND_PID="$SCRIPT_DIR/.frontend.pid"
+BUILDERS_PID="$SCRIPT_DIR/.builders.pid"
+BUILDER_TOKEN_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/reqpm/builder-token"
 
 # Log files
 LOG_DIR="$SCRIPT_DIR/logs"
@@ -31,6 +34,7 @@ CELERY_AI_LOG="$LOG_DIR/celery-ai.log"
 # Concurrency of the non-build tasks worker (fetch, spec generation, ...)
 CELERY_TASKS_CONCURRENCY="${CELERY_TASKS_CONCURRENCY:-2}"
 FRONTEND_LOG="$LOG_DIR/frontend.log"
+BUILDERS_LOG="$LOG_DIR/builders.log"
 
 # Virtual environment
 VENV="$SCRIPT_DIR/venv"
@@ -384,6 +388,134 @@ stop_frontend() {
     stop_service "Frontend" "$FRONTEND_PID"
 }
 
+builders_usage() {
+    echo "Usage: $0 start-builders -b <number> -s <ReqPM address> [options]"
+    echo "  -t, --token <token>  Builder token (asked for once, then remembered)"
+    echo "      --ca <file>      CA certificate of the server and its registry"
+    echo "      --insecure       Do not verify TLS certificates"
+    echo "      --cpus <n>       CPUs per build (default: all, split evenly)"
+    echo "      --memory <size>  Memory per build, e.g. 8g"
+}
+
+# Run this machine's podman as extra build capacity for a ReqPM server
+start_builders() {
+    local server="" builders=1 token="${REQPM_BUILDER_TOKEN:-}"
+    local -a options=()
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -s|--server|-b|--builders|-t|--token|--ca|--cpus|--memory)
+                if [ $# -lt 2 ]; then
+                    print_error "$1 needs a value"
+                    return 1
+                fi
+                case "$1" in
+                    -s|--server) server="$2" ;;
+                    -b|--builders) builders="$2" ;;
+                    -t|--token) token="$2" ;;
+                    --ca)
+                        local ca="$2"
+                        [[ "$ca" = /* ]] || ca="$CALLER_DIR/$ca"
+                        options+=(--ca "$ca")
+                        ;;
+                    *) options+=("$1" "$2") ;;
+                esac
+                shift 2
+                ;;
+            --insecure)
+                options+=(--insecure)
+                shift
+                ;;
+            *)
+                print_error "Unknown option: $1"
+                builders_usage
+                return 1
+                ;;
+        esac
+    done
+
+    if [ -z "$server" ]; then
+        builders_usage
+        return 1
+    fi
+    if is_running "$BUILDERS_PID"; then
+        print_warning "Builders are already running (PID: $(cat "$BUILDERS_PID")); run '$0 stop-builders' first"
+        return 1
+    fi
+    if ! command -v python3 &> /dev/null || ! command -v podman &> /dev/null; then
+        print_error "Builders need python3 and podman (sudo dnf install python3 podman)"
+        return 1
+    fi
+
+    if [ -z "$token" ] && [ -r "$BUILDER_TOKEN_FILE" ]; then
+        token=$(cat "$BUILDER_TOKEN_FILE")
+    fi
+    if [ -z "$token" ] && [ -t 0 ]; then
+        read -r -s -p "Builder token (Settings → Build machines): " token
+        echo ""
+    fi
+    if [ -z "$token" ]; then
+        print_error "A builder token is required (-t <token>)"
+        return 1
+    fi
+
+    local -a command=(python3 "$SCRIPT_DIR/builder/reqpm_builder.py"
+                      -s "$server" -b "$builders" "${options[@]}")
+
+    print_status "Connecting to $server..."
+    REQPM_BUILDER_TOKEN="$token" "${command[@]}" --check || return 1
+    (umask 077; mkdir -p "$(dirname "$BUILDER_TOKEN_FILE")"; printf '%s\n' "$token" > "$BUILDER_TOKEN_FILE")
+
+    REQPM_BUILDER_TOKEN="$token" nohup "${command[@]}" >> "$BUILDERS_LOG" 2>&1 &
+    echo $! > "$BUILDERS_PID"
+
+    sleep 2
+    if is_running "$BUILDERS_PID"; then
+        print_success "$builders builder(s) started (PID: $(cat "$BUILDERS_PID")) - '$0 logs builders'"
+    else
+        print_error "Failed to start the builders:"
+        tail -n 5 "$BUILDERS_LOG"
+        return 1
+    fi
+}
+
+stop_builders() {
+    case "${1:-}" in
+        --drain)
+            if is_running "$BUILDERS_PID"; then
+                kill -USR1 "$(cat "$BUILDERS_PID")"
+                print_success "Builders take no new builds and stop when the running ones finish"
+            else
+                print_warning "Builders are not running"
+            fi
+            ;;
+        "")
+            if ! is_running "$BUILDERS_PID"; then
+                print_warning "Builders are not running"
+                return 0
+            fi
+            local pid=$(cat "$BUILDERS_PID") count=0
+            print_status "Stopping builders; running builds go back to the server..."
+            kill "$pid" 2>/dev/null || true
+            while is_running "$BUILDERS_PID" && [ $count -lt 60 ]; do
+                sleep 1
+                count=$((count + 1))
+            done
+            if is_running "$BUILDERS_PID"; then
+                print_warning "Force killing builders..."
+                kill -9 "$pid" 2>/dev/null || true
+                podman ps -aq --filter label=reqpm-builder=1 | xargs -r podman rm -f > /dev/null
+            fi
+            rm -f "$BUILDERS_PID"
+            print_success "Builders stopped"
+            ;;
+        *)
+            print_error "Usage: $0 stop-builders [--drain]"
+            return 1
+            ;;
+    esac
+}
+
 # Function to check status
 status() {
     echo ""
@@ -436,6 +568,11 @@ status() {
         print_success "Frontend:      Running (PID: $(cat $FRONTEND_PID)) - http://localhost:5173"
     else
         print_error "Frontend:      Stopped"
+    fi
+
+    # Only machines that act as builders have this.
+    if is_running "$BUILDERS_PID"; then
+        print_success "Remote builders: Running (PID: $(cat "$BUILDERS_PID"))"
     fi
     
     echo ""
@@ -583,12 +720,15 @@ logs() {
         frontend)
             tail -f "$FRONTEND_LOG"
             ;;
+        builders)
+            tail -f "$BUILDERS_LOG"
+            ;;
         all)
             tail -f "$DJANGO_LOG" "$REDIS_LOG" "$CELERY_LOG" "$CELERY_TASKS_LOG" "$CELERY_AI_LOG" "$CELERY_PROJECTS_LOG" "$CELERY_BEAT_LOG" "$FRONTEND_LOG"
             ;;
         *)
             print_error "Unknown service: $service"
-            echo "Available: django, redis, celery, celery-tasks, celery-projects, celery-ai, beat, frontend, all"
+            echo "Available: django, redis, celery, celery-tasks, celery-projects, celery-ai, beat, frontend, builders, all"
             exit 1
             ;;
     esac
@@ -690,6 +830,13 @@ case "${1:-}" in
     reload-workers)
         reload_workers
         ;;
+    start-builders)
+        shift
+        start_builders "$@"
+        ;;
+    stop-builders)
+        stop_builders "${2:-}"
+        ;;
     *)
         echo "ReqPM Control Script"
         echo ""
@@ -700,7 +847,11 @@ case "${1:-}" in
         echo "  stop [service]    - Stop all services or specific service"
         echo "  restart [service] - Restart all services or specific service"
         echo "  status            - Show status of all services"
-        echo "  logs <service>    - Tail logs (django|redis|celery|celery-tasks|celery-projects|celery-ai|beat|frontend|all)"
+        echo "  logs <service>    - Tail logs (django|redis|celery|celery-tasks|celery-projects|celery-ai|beat|frontend|builders|all)"
+        echo ""
+        echo "Extra build machines (docs/REMOTE_BUILDERS.md):"
+        echo "  start-builders -b <number> -s <ReqPM address>  - Build for a ReqPM server with podman"
+        echo "  stop-builders [--drain]                        - Stop now, or after running builds"
         echo ""
         echo "Services: django, redis, celery (builds), celery-tasks, celery-projects, celery-ai, workers, beat, frontend, all"
         echo ""

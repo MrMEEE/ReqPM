@@ -1,17 +1,22 @@
 """
 ViewSets for Builds app
 """
+import secrets
+
+from django.conf import settings
+
 from rest_framework import viewsets, status, filters
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAdminUser, IsAuthenticated
 from django_filters.rest_framework import DjangoFilterBackend
 
-from backend.apps.builds.models import BuildJob, BuildQueue, BuildWorker
+from backend.apps.builds.agent_api import token_hash
+from backend.apps.builds.models import BuildJob, BuildQueue, BuildWorker, RemoteBuilder
 from backend.apps.builds.serializers import (
     BuildJobListSerializer, BuildJobDetailSerializer,
     BuildJobCreateSerializer, BuildQueueSerializer,
-    BuildWorkerSerializer
+    BuildWorkerSerializer, RemoteBuilderSerializer
 )
 from backend.apps.repositories.tasks import publish_build_to_repository_task
 from backend.plugins.builders import get_builder, list_builders
@@ -336,6 +341,30 @@ class BuildQueueViewSet(viewsets.ReadOnlyModelViewSet):
             'package': queue_item.package.name,
             'rhel_version': queue_item.rhel_version
         })
+
+
+class RemoteBuilderViewSet(viewsets.ModelViewSet):
+    """Builder machines. Creating one returns its access token, shown only once."""
+
+    queryset = RemoteBuilder.objects.all()
+    serializer_class = RemoteBuilderSerializer
+    permission_classes = [IsAdminUser]
+    pagination_class = None
+    http_method_names = ['get', 'post', 'patch', 'delete']
+
+    @action(detail=False)
+    def info(self, request):
+        return Response({'supported': (
+            settings.REQPM.get('BUILD_EXECUTOR') == 'kubernetes'
+            and bool(settings.REQPM.get('BUILDER_REGISTRY'))
+        )})
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        token = secrets.token_urlsafe(32)
+        serializer.save(token_hash=token_hash(token))
+        return Response({**serializer.data, 'token': token}, status=status.HTTP_201_CREATED)
 
 
 class BuildWorkerViewSet(viewsets.ReadOnlyModelViewSet):

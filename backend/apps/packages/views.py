@@ -736,6 +736,8 @@ class PackageViewSet(viewsets.ModelViewSet):
                                 if args and args[0] == package.id:
                                     current_app.control.revoke(task['id'], terminate=True, signal='SIGKILL')
 
+                from backend.apps.builds.remote import cancel_package_builds
+                cancel_package_builds(package.id)
                 if settings.REQPM.get('BUILD_EXECUTOR') == 'kubernetes':
                     from backend.apps.packages.tasks import delete_build_pods_task
                     delete_build_pods_task.delay(package.id)

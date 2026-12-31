@@ -213,6 +213,9 @@ def _cancel_conversion_builds(packages):
             for task_id in active_ids:
                 current_app.control.revoke(task_id, terminate=True, signal='SIGKILL')
             time.sleep(1)
+        from backend.apps.builds.remote import cancel_package_builds
+        for package_id in package_ids:
+            cancel_package_builds(package_id)
         if settings.REQPM.get('BUILD_EXECUTOR') == 'kubernetes':
             from backend.plugins.builders.pod import delete_build_pods
             try:

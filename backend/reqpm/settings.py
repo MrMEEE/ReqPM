@@ -327,6 +327,10 @@ REQPM = {
     'BUILD_POD_DISK_LIMIT': os.getenv('BUILD_POD_DISK_LIMIT', '20Gi'),
     # Used when no per-build memory limit is set in the application settings.
     'BUILD_POD_MEMORY_LIMIT': os.getenv('BUILD_POD_MEMORY_LIMIT', '8Gi'),
+    # External address of the registry builder machines pull the image from;
+    # remote builders are only used when this is set.
+    'BUILDER_REGISTRY': os.getenv('BUILDER_REGISTRY', ''),
+    'BUILDER_PULL_SERVICE_ACCOUNT': os.getenv('BUILDER_PULL_SERVICE_ACCOUNT', 'reqpm-builder-pull'),
     
     # GPG key management
     'GPG_KEYS_CACHE_DIR': os.getenv('GPG_KEYS_CACHE_DIR', str(BASE_DIR / 'data' / 'gpg_keys_cache')),

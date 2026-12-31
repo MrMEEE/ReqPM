@@ -29,6 +29,32 @@ objects:
     roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: reqpm-web-build-cancellation}
     subjects:
       - {kind: ServiceAccount, name: reqpm-web, namespace: "${NAMESPACE}"}
+  # Remote builders log in to the registry with a token of this account, which can
+  # only pull images from this namespace. The web pod issues short-lived tokens.
+  - apiVersion: v1
+    kind: ServiceAccount
+    metadata: {name: reqpm-builder-pull}
+    automountServiceAccountToken: false
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: reqpm-builder-pull}
+    roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: system:image-puller}
+    subjects:
+      - {kind: ServiceAccount, name: reqpm-builder-pull, namespace: "${NAMESPACE}"}
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: Role
+    metadata: {name: reqpm-builder-pull-token}
+    rules:
+      - apiGroups: [""]
+        resources: [serviceaccounts/token]
+        resourceNames: [reqpm-builder-pull]
+        verbs: [create]
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: reqpm-builder-pull-token}
+    roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: reqpm-builder-pull-token}
+    subjects:
+      - {kind: ServiceAccount, name: reqpm-web, namespace: "${NAMESPACE}"}
   - apiVersion: v1
     kind: ServiceAccount
     metadata: {name: reqpm-release-test}
@@ -124,6 +150,8 @@ objects:
       BUILD_POD_CPU_LIMIT: "1"
       BUILD_POD_DISK_LIMIT: 20Gi
       BUILD_TIMEOUT_SECONDS: "43200"
+      # Machines outside the cluster pull build images through this route.
+      BUILDER_REGISTRY: default-route-openshift-image-registry.${ROUTE_DOMAIN}
       # Build workers only wait for pods; "Maximum Concurrent Builds" sets the limit.
       BUILD_WORKERS: "8"
       REPOSITORY_DIR: /var/lib/reqpm-results/repositories
