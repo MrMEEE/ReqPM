@@ -147,11 +147,16 @@ packages remain local until explicitly converted. Newly imported or discovered
 packages may be selected automatically only when compatibility is verified and
 neither they nor their dependents have builds or build history; otherwise review
 the result manually. Unrecorded requirements and Git sources are not assumed
-compatible. The project overview's **Distribution compatible** filter shows
+compatible. A recorded dependency link with a blank version constraint means
+an unversioned requirement, not an unknown requirement.
+The project overview's **Distribution compatible** filter shows
 local packages with a fresh, compatible provider; **Distribution** shows those
 already using a distribution package. **Distribution newer** shows local
 packages with a fresh provider whose Python version is newer than the local
 version, regardless of compatibility.
+For selected distribution packages, project and package views show the selected
+RPM's Python version. The local package version is retained and appears again
+if the package is converted back to a local build.
 
 After a build completes, waiting packages in the project are reconsidered.
 Only packages whose recorded and previously reported dependency blockers are

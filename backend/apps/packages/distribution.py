@@ -88,6 +88,9 @@ def effective_distribution_requirements(package, links, selections, consumers):
     for dependent_id, raw in links:
         if dependent_id in selections:
             continue
+        # An existing dependency edge with no version constraint is unversioned.
+        if not (raw or '').strip():
+            raw = name
         record = overrides.get(str(dependent_id))
         consumer = consumers.get(dependent_id)
         if record and consumer:

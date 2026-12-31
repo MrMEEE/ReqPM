@@ -12,6 +12,7 @@ import ConfirmDialog from '../components/ConfirmDialog';
 import VersionDropdown from '../components/VersionDropdown';
 import RpmMetadata from '../components/RpmMetadata';
 import DistributionAvailability, { DistributionConversion, DistributionRefreshButton } from '../components/DistributionAvailability';
+import { getPackageDisplayVersion } from '../lib/packageVersion';
 
 const StatusBadge = ({ status }) => {
   const statusConfig = {
@@ -737,7 +738,7 @@ export default function PackageDetail() {
             <div>
               <label className="text-sm font-medium text-gray-400">Version</label>
               <div className="text-gray-200">
-                {pkg.git_requirement ? (pkg.git_python_version || pkg.version) : (
+                {pkg.distribution_selection?.provider || pkg.git_requirement ? (getPackageDisplayVersion(pkg) || 'Not specified') : (
                   <VersionDropdown
                     packageId={pkg.id}
                     currentVersion={changeVersionMutation.isPending ? 'Changing...' : (pkg.version || 'Not specified')}
@@ -747,6 +748,9 @@ export default function PackageDetail() {
                   />
                 )}
               </div>
+              {pkg.distribution_selection?.provider && pkg.version && (
+                <p className="text-sm text-gray-400">Local package version: {pkg.version}</p>
+              )}
             </div>
             {pkg.git_requirement && (
               <div>

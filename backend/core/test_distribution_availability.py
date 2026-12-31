@@ -153,6 +153,38 @@ class DistributionAvailabilityTests(TestCase):
 
     @patch('backend.apps.projects.tasks.send_project_update')
     @patch('backend.apps.packages.distribution.query_distribution')
+    def test_unversioned_incoming_dependency_does_not_block_distribution(self, query, _send):
+        query.return_value = {'requests': [PROVIDER]}
+        self.package.is_direct_dependency = False
+        self.package.direct_requirements = []
+        self.package.save(update_fields=['is_direct_dependency', 'direct_requirements'])
+        consumer = Package.objects.create(project=self.project, name='consumer')
+        relation = PackageDependency.objects.create(package=consumer, depends_on=self.package)
+        for constraint in ('', '  '):
+            with self.subTest(constraint=constraint):
+                relation.version_constraint = constraint
+                relation.save(update_fields=['version_constraint'])
+                refresh_distribution_availability_task.run(self.project.pk)
+                self.package.refresh_from_db()
+                provider = self.package.distribution_providers[0]
+                self.assertIs(provider['compatible'], True)
+                self.assertEqual(provider['compatibility_reasons'], [])
+        constrained_consumer = Package.objects.create(project=self.project, name='constrained-consumer')
+        PackageDependency.objects.create(
+            package=constrained_consumer, depends_on=self.package, version_constraint='requests>=3',
+        )
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertIs(self.package.distribution_providers[0]['compatible'], False)
+        self.assertIn(
+            'Version 2.32.4 does not satisfy requests>=3.',
+            self.package.distribution_providers[0]['compatibility_reasons'],
+        )
+        relation.refresh_from_db()
+        self.assertEqual(relation.version_constraint, '  ')
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
     def test_old_direct_requirement_is_unknown_not_compatible(self, query, _send):
         query.return_value = {'requests': [PROVIDER]}
         self.package.direct_requirements = []

@@ -158,15 +158,20 @@ class DistributionConversionTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         affected = {self.consumer.pk, transitive.pk, rpm_transitive.pk}
         self.assertEqual(set(response.data['rebuild_queued']), affected)
-        self.assertEqual({call.args[0] for call in dispatch.call_args_list}, {self.consumer.pk})
+        self.assertEqual(
+            {call.args[0] for call in dispatch.call_args_list},
+            {self.consumer.pk, rpm_transitive.pk},
+        )
         self.package.refresh_from_db()
         self.assertEqual(self.package.distribution_selection['provider']['evr'], newer['evr'])
         self.assertFalse(self.package.distribution_update_available)
         self.consumer.refresh_from_db()
         transitive.refresh_from_db()
+        rpm_transitive.refresh_from_db()
         external.refresh_from_db()
         self.assertEqual(self.consumer.build_status, 'pending')
         self.assertEqual(transitive.build_status, 'waiting_for_deps')
+        self.assertEqual(rpm_transitive.build_status, 'pending')
         self.assertEqual(external.build_status, 'not_required')
         self.assertEqual(self.convert(update, upgrade=True).status_code, 409)
 

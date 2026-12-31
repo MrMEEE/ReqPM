@@ -14,6 +14,7 @@ import DistributionAvailability, { DistributionBulkConversion, DistributionConve
 import { useToast } from '../contexts/ToastContext';
 import { hasCompatibleDistributionCandidate, hasDistributionUpdate, hasIncompatibleDistributionCandidate, hasNewerDistribution, hasVersionConflict, matchesPackageFilters } from '../lib/packageFilters';
 import { packageListQueryOptions, updatePackageList } from '../lib/packageListCache';
+import { getPackageDisplayVersion, sortPackages } from '../lib/packageVersion';
 
 const StatusBadge = ({ status }) => {
   const statusConfig = {
@@ -107,23 +108,6 @@ const BuildSystemDropdown = ({ packageId, currentBuildSystem, onBuildSystemChang
     </div>
   );
 };
-
-function sortPackages(list, { key, dir }) {
-  if (!key) return list;
-  return [...list].sort((a, b) => {
-    let av = a[key];
-    let bv = b[key];
-    if (av == null && bv == null) return 0;
-    if (av == null) return 1;
-    if (bv == null) return -1;
-    if (Array.isArray(av)) av = av.length;
-    if (Array.isArray(bv)) bv = bv.length;
-    if (typeof av === 'boolean') { av = av ? 1 : 0; bv = typeof bv === 'boolean' ? (bv ? 1 : 0) : 0; }
-    if (typeof av === 'number' && typeof bv === 'number') return dir === 'asc' ? av - bv : bv - av;
-    const cmp = String(av).toLowerCase().localeCompare(String(bv).toLowerCase());
-    return dir === 'asc' ? cmp : -cmp;
-  });
-}
 
 const SortTh = ({ label, sortKey, sort, onSort }) => {
   const active = sortKey && sort.key === sortKey;
@@ -1190,7 +1174,7 @@ export default function ProjectDetail() {
                             <DistributionAvailability pkg={pkg} compact />
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-300">
-                            {pkg.git_requirement ? (pkg.git_python_version || pkg.version || '-') : (
+                            {pkg.distribution_selection?.provider || pkg.git_requirement ? (getPackageDisplayVersion(pkg) || '-') : (
                               <VersionDropdown
                                 packageId={pkg.id}
                                 currentVersion={pkg.version || '-'}
@@ -1584,7 +1568,7 @@ export default function ProjectDetail() {
                             <DistributionAvailability pkg={pkg} compact />
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-300">
-                            {pkg.git_requirement ? (pkg.git_python_version || pkg.version || '-') : (
+                            {pkg.distribution_selection?.provider || pkg.git_requirement ? (getPackageDisplayVersion(pkg) || '-') : (
                               <VersionDropdown
                                 packageId={pkg.id}
                                 currentVersion={pkg.version || '-'}
