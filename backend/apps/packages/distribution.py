@@ -45,6 +45,107 @@ def rpm_requirement_names(requirements):
     }
 
 
+def distribution_consumer_inputs(project_id):
+    """Fetch the latest local consumer evidence once per project."""
+    from django.db.models import OuterRef, Subquery
+    from backend.apps.packages.models import Package, SpecFileRevision
+
+    latest = SpecFileRevision.objects.filter(package_id=OuterRef('pk')).order_by('-created_at', '-id')
+    return {
+        row['id']: row for row in Package.objects.filter(project_id=project_id).annotate(
+            latest_spec=Subquery(latest.values('content')[:1]),
+        ).values('id', 'name', 'analyzed_errors', 'latest_spec')
+    }
+
+
+def local_consumer_evidence(package, links, selections, inputs):
+    from backend.apps.packages.version_relax import (
+        add_ignore_version_requirement, ignored_version_requirements,
+    )
+
+    name = canonicalize_name(package.python_name or package.name)
+    linked = {pk for pk, _ in links if pk not in selections}
+    specs = []
+    errors = []
+    for pk, consumer in inputs.items():
+        if pk == package.pk or pk in selections:
+            continue
+        spec = consumer['latest_spec'] or ''
+        if pk in linked:
+            specs.append((pk, consumer['name'], spec))
+        relevant = [
+            item for error in consumer['analyzed_errors'] or []
+            if error.get('category') in ('Missing Dependencies', 'Missing Packages')
+            for item in error.get('items') or []
+            if name in rpm_requirement_names([item])
+        ]
+        if not relevant:
+            continue
+        try:
+            ignored = name in {
+                canonicalize_name(item) for item in ignored_version_requirements(spec)
+            } and not add_ignore_version_requirement(spec, name)[1]
+        except ValueError:
+            ignored = False
+        if not ignored:
+            errors.append({
+                'id': pk, 'name': consumer['name'], 'evr': '', 'requires': sorted(set(relevant)),
+            })
+    return sorted(specs), sorted(errors, key=lambda consumer: consumer['id'])
+
+
+def apply_local_consumer_evidence(providers, package, specs, errors):
+    from backend.apps.packages.version_relax import distribution_spec_version_mismatches
+
+    name = package.python_name or package.name
+    if errors and providers:
+        from backend.apps.packages.rpm_dependency_metadata import inspect_rpm_candidates
+        try:
+            inspected = inspect_rpm_candidates([dict(provider) for provider in providers], errors, name)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise DistributionQueryError(f'Cannot evaluate recorded build requirements: {exc}') from exc
+        results = {
+            (item['name'], item['arch'], item['evr'], item['repository'], item['version']): item
+            for item in inspected
+        }
+        for provider in providers:
+            result = results[(
+                provider['name'], provider['arch'], provider['evr'],
+                provider['repository'], provider['version'],
+            )]
+            if result['rpm_compatible'] is not True:
+                provider['compatible'] = (
+                    False if result['rpm_compatible'] is False else
+                    (None if provider['compatible'] is True else provider['compatible'])
+                )
+                provider['can_force_version'] = False
+                provider['compatibility_reasons'].extend(result['rpm_compatibility_reasons'])
+    for provider in providers:
+        force_allowed = provider['compatible'] is True or provider['can_force_version']
+        for _pk, consumer_name, spec in specs:
+            try:
+                mismatch = distribution_spec_version_mismatches(spec, name, provider['version'])
+            except ValueError as exc:
+                if provider['compatible'] is True:
+                    provider['compatible'] = None
+                provider['can_force_version'] = False
+                force_allowed = False
+                provider['compatibility_reasons'].append(f'Cannot verify {consumer_name} spec: {exc}')
+            else:
+                if mismatch:
+                    provider['compatible'] = False
+                    provider['compatibility_reasons'].append(
+                        f"{consumer_name} spec has a version requirement incompatible with {provider['version']}."
+                    )
+                    # Preserve any existing prohibition on force, but allow a
+                    # compatible candidate to be explicitly overridden.
+                    if provider.get('rpm_compatible', True) is True:
+                        provider['can_force_version'] = force_allowed
+    priority = {True: 2, None: 1, False: 0}
+    providers.sort(key=lambda result: (priority[result['compatible']], Version(result['version'])), reverse=True)
+    return providers
+
+
 def effective_incoming(package, incoming, selections):
     """Replace selected consumers' source edges with their RPM requirements."""
     links = [(pk, raw) for pk, raw in incoming if pk not in selections
@@ -271,7 +372,7 @@ def evaluate_providers(providers, *, package_name, python_version, requirements,
     return results
 
 
-def availability_input_hash(package, incoming, selections=None, *, legacy=False):
+def availability_input_hash(package, incoming, selections=None, *, legacy=False, include_consumer_inputs=True):
     """Detect changes to every recorded input used by compatibility checks."""
     project = package.project
     if selections is None:
@@ -300,6 +401,11 @@ def availability_input_hash(package, incoming, selections=None, *, legacy=False)
     }
     if not legacy:
         data['direct_requirement_policy'] = 1
+        if include_consumer_inputs:
+            inputs = getattr(package, '_distribution_consumer_inputs', None)
+            if inputs is None:
+                inputs = distribution_consumer_inputs(package.project_id)
+            data['local_consumer_evidence'] = local_consumer_evidence(package, incoming, selections, inputs)
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 

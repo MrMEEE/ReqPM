@@ -145,6 +145,11 @@ class PackageStatusSerializer(serializers.ModelSerializer):
                 distribution_selection={},
             ).values_list('pk', 'distribution_selection'))
         obj._distribution_selections = selections[obj.project_id]
+        from backend.apps.packages.distribution import distribution_consumer_inputs
+        inputs = self.context.setdefault('distribution_consumer_inputs', {})
+        if obj.project_id not in inputs:
+            inputs[obj.project_id] = distribution_consumer_inputs(obj.project_id)
+        obj._distribution_consumer_inputs = inputs[obj.project_id]
         return snapshot_stale(obj)
 
     def get_distribution_usable(self, obj):

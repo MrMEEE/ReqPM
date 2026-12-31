@@ -154,6 +154,11 @@ Distribution checks use the selected RPM's actual `Requires` and `Provides`,
 not dependency constraints from a different PyPI release. Refresh availability
 after upgrading to replace old snapshots. Missing or unsupported RPM metadata
 is reported as unverified and cannot be bypassed by forcing a version.
+Local consumers' latest spec requirements and recorded missing RPM build
+requirements also affect compatibility, including for previously built packages.
+Recorded build requirements are disregarded when a valid ignore-version override
+is present. Conflicts from build logs require resolving or explicitly ignoring
+the dependent's requirement before selecting the distribution package.
 
 The **Distribution Updated** package filter shows selected RPMs with a newer
 version or release in the configured repositories. The selected and available

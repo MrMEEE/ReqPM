@@ -25,6 +25,15 @@ def package_list_cache_key(project_id=None, scope=''):
     return f'package-list:v1:{project_id or "all"}:{generation}:{digest}'
 
 
+def invalidate_project_package_lists(project_id, *, using='default'):
+    def invalidate():
+        # Rotate keys so an in-flight old response cannot repopulate the current cache.
+        for scope in (project_id, 'all'):
+            cache.set(f'package-list:v1:generation:{scope}', uuid4().hex, timeout=None)
+
+    transaction.on_commit(invalidate, using=using)
+
+
 def package_list_queryset(queryset):
     return queryset.select_related('project').defer('build_log').annotate(
         dependency_count=Count('dependencies', distinct=True),
@@ -69,9 +78,4 @@ def invalidate_package_lists(sender, instance, using, **kwargs):
             'project_id', flat=True,
         ).get(pk=instance.package_id)
 
-    def invalidate():
-        # Rotate keys so an in-flight old response cannot repopulate the current cache.
-        for scope in (project_id, 'all'):
-            cache.set(f'package-list:v1:generation:{scope}', uuid4().hex, timeout=None)
-
-    transaction.on_commit(invalidate, using=using)
+    invalidate_project_package_lists(project_id, using=using)

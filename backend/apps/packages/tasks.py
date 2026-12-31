@@ -183,6 +183,7 @@ def send_package_update(package_id: int):
                         'distribution_error': package.distribution_error,
                         'distribution_stale': status_serializer.get_distribution_stale(package),
                         'distribution_usable': status_serializer.get_distribution_usable(package),
+                        'distribution_update_available': package.distribution_update_available,
                         'distribution_newer': status_serializer.get_distribution_newer(package),
                         'build_started_at': package.build_started_at.isoformat() if package.build_started_at else None,
                         'build_completed_at': package.build_completed_at.isoformat() if package.build_completed_at else None,

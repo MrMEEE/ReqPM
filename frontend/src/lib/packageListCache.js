@@ -27,3 +27,17 @@ export function updatePackageList(data, updated) {
   }
   return result;
 }
+
+export function updatePackageLists(queryClient, updated) {
+  const filteredKeys = queryClient.getQueriesData({ queryKey: ['packages'] })
+    .filter(([key, data]) => {
+      if (key[3] !== true || updated.distribution_update_available == null) return false;
+      const current = data?.results?.find(pkg => pkg.id === updated.id);
+      return current
+        ? Boolean(current.distribution_update_available) !== updated.distribution_update_available
+        : updated.distribution_update_available;
+    })
+    .map(([key]) => key);
+  queryClient.setQueriesData({ queryKey: ['packages'] }, old => updatePackageList(old, updated));
+  filteredKeys.forEach(queryKey => queryClient.invalidateQueries({ queryKey, exact: true }));
+}

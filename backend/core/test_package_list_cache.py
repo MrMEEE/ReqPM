@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
@@ -8,6 +8,12 @@ from rest_framework.test import APIClient
 from backend.apps.packages.models import Package, PackageDependency, PackageExtra
 from backend.apps.packages.serializers import PackageListSerializer
 from backend.apps.projects.models import Project, ProjectCollaborator
+
+
+PROVIDER = {
+    'name': 'python3-one', 'arch': 'noarch', 'evr': '2-1.el10',
+    'repository': 'baseos', 'python': '3', 'version': '2', 'extras': [],
+}
 
 
 @override_settings(CACHES={'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}})
@@ -28,6 +34,50 @@ class PackageListCacheTests(TestCase):
             with patch.object(PackageListSerializer, 'to_representation', side_effect=AssertionError('cache miss')):
                 second = self.client.get(url)
             self.assertEqual(second.data, first.data)
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_bulk_distribution_refresh_invalidates_project_and_global_lists(self, query, _send):
+        from backend.apps.projects.tasks import refresh_distribution_availability_task
+
+        self.package.is_direct_dependency = True
+        self.package.direct_requirements = ['one>=1']
+        self.package.save(update_fields=['is_direct_dependency', 'direct_requirements'])
+        self.assertEqual(self.client.get(self.url).data['packages'][0]['distribution_providers'], [])
+        self.assertEqual(self.client.get('/api/packages/').data['results'][0]['distribution_providers'], [])
+        query.return_value = {'one': [PROVIDER]}
+        with self.captureOnCommitCallbacks(execute=True):
+            refresh_distribution_availability_task.run(self.project.pk)
+        project = self.client.get(self.url).data['packages'][0]
+        global_row = self.client.get('/api/packages/').data['results'][0]
+        self.assertEqual(project['distribution_providers'][0]['version'], '2')
+        self.assertEqual(global_row['distribution_providers'][0]['version'], '2')
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_failed_distribution_refresh_invalidates_cached_error(self, query, _send):
+        from backend.apps.packages.distribution import DistributionQueryError
+        from backend.apps.projects.tasks import refresh_distribution_availability_task
+
+        self.client.get(self.url)
+        self.client.get('/api/packages/')
+        query.side_effect = DistributionQueryError('repository unavailable')
+        with self.captureOnCommitCallbacks(execute=True):
+            with self.assertRaises(DistributionQueryError):
+                refresh_distribution_availability_task.run(self.project.pk)
+        self.assertEqual(self.client.get(self.url).data['packages'][0]['distribution_error'], 'repository unavailable')
+        self.assertEqual(self.client.get('/api/packages/').data['results'][0]['distribution_error'], 'repository unavailable')
+
+    def test_package_websocket_update_includes_distribution_update_flag(self):
+        from backend.apps.packages.tasks import send_package_update
+
+        self.package.distribution_update_available = True
+        self.package.save(update_fields=['distribution_update_available'])
+        layer = Mock(group_send=AsyncMock())
+        with patch('channels.layers.get_channel_layer', return_value=layer):
+            send_package_update(self.package.pk)
+        event = layer.group_send.call_args.args[1]
+        self.assertIs(event['package']['distribution_update_available'], True)
 
     def test_committed_build_and_related_changes_invalidate_lists(self):
         self.client.get(self.url)

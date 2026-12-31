@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { updatePackageList } from '../lib/packageListCache';
+import { updatePackageLists } from '../lib/packageListCache';
 
 export function usePackageListUpdates(projectIds) {
   const queryClient = useQueryClient();
@@ -27,7 +27,7 @@ export function usePackageListUpdates(projectIds) {
           return;
         }
         if (data.type === 'package_update' && data.package?.id) {
-          queryClient.setQueriesData({ queryKey: ['packages'] }, old => updatePackageList(old, data.package));
+          updatePackageLists(queryClient, data.package);
         } else if (data.type === 'project_update') {
           refresh();
         }

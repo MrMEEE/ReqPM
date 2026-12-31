@@ -13,7 +13,7 @@ import UnusedDependencies from '../components/UnusedDependencies';
 import DistributionAvailability, { DistributionBulkConversion, DistributionConversionButton, DistributionRefreshButton } from '../components/DistributionAvailability';
 import { useToast } from '../contexts/ToastContext';
 import { hasCompatibleDistributionCandidate, hasDistributionUpdate, hasIncompatibleDistributionCandidate, hasNewerDistribution, hasVersionConflict, matchesPackageFilters } from '../lib/packageFilters';
-import { packageListQueryOptions, updatePackageList } from '../lib/packageListCache';
+import { packageListQueryOptions, updatePackageList, updatePackageLists } from '../lib/packageListCache';
 import { getPackageDisplayVersion, sortPackages } from '../lib/packageVersion';
 
 const StatusBadge = ({ status }) => {
@@ -293,7 +293,7 @@ export default function ProjectDetail() {
           prevPkgStatusRef.current[updatedPkg.id] = updatedPkg.build_status;
 
           queryClient.setQueryData(['project-packages', id], old => updatePackageList(old, updatedPkg));
-          queryClient.setQueriesData({ queryKey: ['packages'] }, old => updatePackageList(old, updatedPkg));
+          updatePackageLists(queryClient, updatedPkg);
         } else if (data.type === 'project_update') {
           queryClient.invalidateQueries({ queryKey: ['project-packages', id] });
         } else if (data.type === 'initial_data' || data.type === 'refresh') {

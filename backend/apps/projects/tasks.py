@@ -113,10 +113,13 @@ def scan_all_unused_dependencies_task():
 def refresh_distribution_availability_task(project_id: int, force: bool = False):
     from packaging.utils import canonicalize_name
     from backend.apps.packages.distribution import (
-        DistributionQueryError, availability_input_hash, effective_direct_requirements,
-        effective_distribution_requirements, effective_incoming, evaluate_providers, query_distribution,
+        DistributionQueryError, apply_local_consumer_evidence, availability_input_hash,
+        distribution_consumer_inputs, effective_direct_requirements,
+        effective_distribution_requirements, effective_incoming, evaluate_providers,
+        local_consumer_evidence, query_distribution,
     )
     from backend.apps.packages.models import Package, PackageDependency
+    from backend.apps.packages.list_cache import invalidate_project_package_lists
     from backend.apps.packages.distribution_conversion import dependency_satisfied
     from backend.apps.packages.version_invalidation import lock_project_builds
 
@@ -167,10 +170,12 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                 depends_on__project=project,
             ).values_list('depends_on_id', 'package_id', 'version_constraint'):
                 incoming.setdefault(package_id, []).append((dependent_id, requirement))
+            consumer_inputs = distribution_consumer_inputs(project_id)
             checked_at = timezone.now()
             for package in packages:
                 links = effective_incoming(package, incoming.get(package.pk, []), selections)
                 package._distribution_selections = selections
+                package._distribution_consumer_inputs = consumer_inputs
                 requirements = effective_direct_requirements(package) + effective_distribution_requirements(
                     package, links, selections, consumers,
                 )
@@ -186,6 +191,10 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                     rpm_consumers=[rpm_consumers[pk] for pk, _ in links if pk in rpm_consumers],
                     selected=package.distribution_selection.get('provider'),
                 )
+                specs, errors = local_consumer_evidence(package, links, selections, consumer_inputs)
+                package.distribution_providers = apply_local_consumer_evidence(
+                    package.distribution_providers, package, specs, errors,
+                )
                 package.distribution_checked_at = checked_at
                 package.distribution_error = ''
                 package.distribution_config = {
@@ -197,8 +206,9 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                 package.distribution_input_hash = availability_input_hash(package, links, selections)
                 selection = package.distribution_selection
                 # Preserve pre-policy force approvals only for unchanged recorded inputs.
-                if selection.get('forced') and selection.get('input_hash') == availability_input_hash(
-                    package, links, selections, legacy=True,
+                if selection.get('forced') and not errors and selection.get('input_hash') in (
+                    availability_input_hash(package, links, selections, legacy=True),
+                    availability_input_hash(package, links, selections, include_consumer_inputs=False),
                 ):
                     selection['input_hash'] = package.distribution_input_hash
                 package.distribution_update_available = any(
@@ -210,8 +220,10 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
                 'distribution_update_available',
                 'distribution_selection',
             ])
+            invalidate_project_package_lists(project_id)
     except (DistributionQueryError, OSError) as exc:
         Package.objects.filter(project_id=project_id).update(distribution_error=str(exc)[:2000])
+        invalidate_project_package_lists(project_id)
         log_project(project_id, 'error', f'Distribution availability check failed: {exc}')
         send_project_update(project_id)
         raise

@@ -197,6 +197,78 @@ class DistributionAvailabilityTests(TestCase):
 
     @patch('backend.apps.projects.tasks.send_project_update')
     @patch('backend.apps.packages.distribution.query_distribution')
+    def test_build_errors_and_explicit_specs_are_checked_for_all_consumers(self, query, _send):
+        from backend.apps.packages.models import SpecFileRevision
+
+        consumer = Package.objects.create(
+            project=self.project, name='already-built', build_status='completed',
+            analyzed_errors=[{'category': 'Missing Dependencies', 'items': [
+                '(python3dist(requests) < 4~~ with python3dist(requests) >= 3)',
+            ]}],
+        )
+        PackageDependency.objects.create(package=consumer, depends_on=self.package, version_constraint='')
+        query.return_value = {'requests': [{
+            **PROVIDER, 'provides': ['python3dist(requests) = 2.32.4'],
+        }]}
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        provider = self.package.distribution_providers[0]
+        self.assertIs(provider['compatible'], False)
+        self.assertTrue(any('already-built' in reason and '>= 3' in reason for reason in provider['compatibility_reasons']))
+        self.assertFalse(provider['can_force_version'])
+
+        consumer.analyzed_errors = []
+        consumer.save(update_fields=['analyzed_errors'])
+        self.package.refresh_from_db()
+        self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
+        SpecFileRevision.objects.create(
+            package=consumer, content='Name: already-built\nBuildRequires: python3dist(requests) >= 3\n%prep\n',
+        )
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        provider = self.package.distribution_providers[0]
+        self.assertIs(provider['compatible'], False)
+        self.assertTrue(provider['can_force_version'])
+        self.assertTrue(any('already-built' in reason for reason in provider['compatibility_reasons']))
+
+        SpecFileRevision.objects.create(
+            package=consumer, content='Name: already-built\nBuildRequires: python3dist(requests) >= 2\n%prep\n',
+        )
+        self.package.refresh_from_db()
+        self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertIs(self.package.distribution_providers[0]['compatible'], True)
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_validated_ignore_version_override_discards_old_build_error(self, query, _send):
+        from backend.apps.packages.models import SpecFileRevision
+        from backend.apps.packages.version_relax import add_ignore_version_requirement
+
+        consumer = Package.objects.create(
+            project=self.project, name='consumer',
+            analyzed_errors=[{'category': 'Missing Dependencies', 'items': [
+                '(python3dist(requests) < 4~~ with python3dist(requests) >= 3)',
+            ]}],
+        )
+        PackageDependency.objects.create(package=consumer, depends_on=self.package, version_constraint='')
+        spec, _ = add_ignore_version_requirement('Name: consumer\n%prep\n%autosetup\n', 'requests')
+        SpecFileRevision.objects.create(package=consumer, content=spec)
+        query.return_value = {'requests': [PROVIDER]}
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertIs(self.package.distribution_providers[0]['compatible'], True)
+
+        SpecFileRevision.objects.create(package=consumer, content=spec.replace('find %{_builddir}', 'echo', 1))
+        self.assertTrue(PackageDetailSerializer(self.package).data['distribution_stale'])
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertIsNone(self.package.distribution_providers[0]['compatible'])
+        self.assertFalse(self.package.distribution_providers[0]['can_force_version'])
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
     def test_requirement_and_extra_changes_invalidate_result(self, query, _send):
         query.return_value = {'requests': [PROVIDER]}
         refresh_distribution_availability_task.run(self.project.pk)

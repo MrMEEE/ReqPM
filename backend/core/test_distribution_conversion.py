@@ -10,7 +10,7 @@ from django.contrib.auth import get_user_model
 from django.db import connection
 from django.test import TestCase
 from django.utils import timezone
-from rest_framework.test import APIRequestFactory, force_authenticate
+from rest_framework.test import APIClient, APIRequestFactory, force_authenticate
 
 from backend.apps.packages.distribution_conversion import dependency_satisfied
 from backend.apps.packages.distribution import DistributionQueryError
@@ -142,7 +142,7 @@ class DistributionConversionTests(TestCase):
         )
         response = self.convert(self.scan())
         self.assertEqual(response.status_code, 409, response.data)
-        self.assertIn('explicit version override is required', response.data['detail'])
+        self.assertIn('cannot safely satisfy', response.data['detail'])
         self.package.refresh_from_db()
         self.assertEqual(self.package.distribution_selection, {})
         self.assertTrue((self.root / 'package_builds' / str(self.package.pk)).exists())
@@ -205,6 +205,42 @@ class DistributionConversionTests(TestCase):
         self.assertEqual(rpm_transitive.build_status, 'pending')
         self.assertEqual(external.build_status, 'not_required')
         self.assertEqual(self.convert(update, upgrade=True).status_code, 409)
+
+    def test_distribution_selection_update_and_reversal_invalidate_cached_lists(self):
+        client = APIClient()
+        client.force_authenticate(self.user)
+        project_url = f'/api/projects/{self.project.pk}/packages/'
+        global_url = '/api/packages/'
+        provider = self.scan()
+
+        def versions():
+            return [
+                next(row for row in client.get(url).data[key] if row['id'] == self.package.pk)
+                for url, key in ((project_url, 'packages'), (global_url, 'results'))
+            ]
+
+        self.assertTrue(all(not row['distribution_selection'] for row in versions()))
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.convert(provider).status_code, 200)
+        self.assertTrue(all(row['distribution_selection']['provider']['evr'] == provider['evr'] for row in versions()))
+        newer = {**PROVIDER, 'evr': '2.32.4-2.el10'}
+        with patch('backend.apps.packages.distribution.query_distribution', return_value={'requests': [PROVIDER, newer]}):
+            with self.captureOnCommitCallbacks(execute=True):
+                refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        update = next(p for p in self.package.distribution_providers if p['newer_than_selected'])
+        self.assertTrue(all(row['distribution_update_available'] for row in versions()))
+        with self.captureOnCommitCallbacks(execute=True):
+            with patch('backend.apps.packages.tasks.build_single_package_task.delay'), \
+                    patch('backend.apps.packages.tasks.fetch_package_source_task.delay'):
+                self.assertEqual(self.convert(update, upgrade=True).status_code, 200)
+        self.assertTrue(all(row['distribution_selection']['provider']['evr'] == newer['evr'] for row in versions()))
+        self.assertTrue(all(not row['distribution_update_available'] for row in versions()))
+        self.consumer.build_status = 'failed'
+        self.consumer.save(update_fields=['build_status'])
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.convert(mode='local').status_code, 200)
+        self.assertTrue(all(not row['distribution_selection'] and row['version'] == '3' for row in versions()))
 
     def test_update_dispatches_missing_spec_and_source_preparation(self):
         self.assertEqual(self.convert(self.scan()).status_code, 200)
@@ -941,7 +977,7 @@ class DistributionConversionTests(TestCase):
             package=self.consumer, content=SPEC.replace('>= 2', '>= 3'), commit_message='explicit pin',
         )
         provider = self.scan()
-        self.assertTrue(provider['compatible'])
+        self.assertFalse(provider['compatible'])
         self.assertEqual(self.convert(provider).status_code, 409)
         self.assertEqual(self.convert(provider, force=True).status_code, 200)
         self.package.refresh_from_db()

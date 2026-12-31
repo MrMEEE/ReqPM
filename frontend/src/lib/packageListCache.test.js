@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { QueryClient } from '@tanstack/react-query';
-import { updatePackageList } from './packageListCache.js';
+import { updatePackageList, updatePackageLists } from './packageListCache.js';
 
 test('patches cached rows across filtered pages and project lists without changing membership or counts', () => {
   const client = new QueryClient();
@@ -39,4 +39,21 @@ test('updates dependency blockers when a build completes, but preserves version 
   assert.equal(result.results[0].dependency_blockers[0].candidates[0].build_status, 'completed');
   const unverified = updatePackageList({ results: [waiting] }, { id: 1, build_status: 'not_required', distribution_usable: false });
   assert.equal(unverified.results[0].dependency_blockers.length, 2);
+});
+
+test('invalidates update-filtered pages when a distribution update changes membership', () => {
+  const client = new QueryClient();
+  const filtered = ['packages', 1, '', true];
+  const unfiltered = ['packages', 1, '', false];
+  client.setQueryData(filtered, { results: [{ id: 1, distribution_update_available: true }], count: 1 });
+  client.setQueryData(unfiltered, { results: [{ id: 1, distribution_update_available: true }], count: 1 });
+  updatePackageLists(client, { id: 1, distribution_update_available: false, distribution_selection: { provider: { version: '2' } } });
+  assert.equal(client.getQueryState(filtered).isInvalidated, true);
+  assert.equal(client.getQueryState(unfiltered).isInvalidated, false);
+  assert.equal(client.getQueryData(unfiltered).results[0].distribution_selection.provider.version, '2');
+  client.clear();
+  client.setQueryData(filtered, { results: [], count: 0 });
+  updatePackageLists(client, { id: 2, distribution_update_available: true });
+  assert.equal(client.getQueryState(filtered).isInvalidated, true);
+  client.clear();
 });
