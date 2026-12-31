@@ -114,7 +114,7 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
     from packaging.utils import canonicalize_name
     from backend.apps.packages.distribution import (
         DistributionQueryError, availability_input_hash, effective_direct_requirements,
-        effective_incoming, evaluate_providers, query_distribution,
+        effective_distribution_requirements, effective_incoming, evaluate_providers, query_distribution,
     )
     from backend.apps.packages.models import Package, PackageDependency
     from backend.apps.packages.distribution_conversion import dependency_satisfied
@@ -134,6 +134,7 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
             ):
                 raise DistributionQueryError('Project configuration changed during the repository query; retry.')
             packages = list(Package.objects.filter(project=project).select_related('project').prefetch_related('extras'))
+            consumers = {item.pk: item for item in packages}
             rpm_consumers = {}
             for item in packages:
                 if not item.distribution_selection:
@@ -170,9 +171,9 @@ def refresh_distribution_availability_task(project_id: int, force: bool = False)
             for package in packages:
                 links = effective_incoming(package, incoming.get(package.pk, []), selections)
                 package._distribution_selections = selections
-                requirements = effective_direct_requirements(package) + [
-                    requirement for dependent_id, requirement in links if dependent_id not in selections
-                ]
+                requirements = effective_direct_requirements(package) + effective_distribution_requirements(
+                    package, links, selections, consumers,
+                )
                 missing_direct = package.is_direct_dependency and not package.direct_requirements
                 extras = set(package.requested_extras or [])
                 extras.update(extra.name for extra in package.extras.all() if extra.enabled)

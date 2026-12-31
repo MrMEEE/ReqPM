@@ -196,7 +196,10 @@ and RPM compatibility; newly unblocked builds are resumed. Existing selections
 are revalidated on refresh without requiring reselection. Existing force
 approvals are carried forward only if their recorded inputs are unchanged.
 A fully compatible provider needs no force approval; otherwise changed
-effective requirements still require review.
+effective requirements still require review. Refreshing also respects valid,
+consumer-specific spec overrides already created by a forced selection, while
+continuing to check extras, RPM requirements and other consumers' constraints.
+If an override is removed or modified, it no longer exempts that constraint.
 
 When a discovered transitive dependency has an incompatible version, ReqPM
 selects the highest stable PyPI release satisfying all recorded project build

@@ -3,6 +3,7 @@
 import fcntl
 import hashlib
 import json
+import logging
 import re
 import subprocess
 import tempfile
@@ -22,6 +23,9 @@ from backend.plugins.builders.repositories import (
 
 class DistributionQueryError(Exception):
     pass
+
+
+logger = logging.getLogger(__name__)
 
 
 _OUTPUT_LINE = re.compile(r'^DEBUG util\.py:\d+:\s{2}(.*)$')
@@ -71,6 +75,42 @@ def effective_direct_requirements(package):
         requirement.specifier = SpecifierSet()
         effective.append(str(requirement))
     return effective
+
+
+def effective_distribution_requirements(package, links, selections, consumers):
+    """Apply validated, consumer-specific distribution overrides to source edges."""
+    from backend.apps.packages.version_relax import validate_distribution_version_override
+
+    selection = package.distribution_selection
+    overrides = selection.get('overrides', {}) if selection.get('forced') else {}
+    name = package.python_name or package.name
+    requirements = []
+    for dependent_id, raw in links:
+        if dependent_id in selections:
+            continue
+        record = overrides.get(str(dependent_id))
+        consumer = consumers.get(dependent_id)
+        if record and consumer:
+            latest = consumer.spec_revisions.order_by('-created_at', '-id').first()
+            try:
+                if not latest or record.get('provider_id') != package.pk:
+                    raise ValueError('Override or dependent spec is missing')
+                validate_distribution_version_override(latest.content, name, record)
+                text = (raw or '').strip()
+                if text and text[0] in '<>=!~(':
+                    text = f'{name}{text}'
+                requirement = Requirement(text)
+                if canonicalize_name(requirement.name) != canonicalize_name(name):
+                    raise ValueError('Override requirement refers to a different package')
+                requirement.specifier = SpecifierSet()
+                raw = str(requirement)
+            except (InvalidRequirement, KeyError, TypeError, ValueError) as exc:
+                logger.warning(
+                    'Cannot apply distribution override for package %s and dependent %s: %s',
+                    package.pk, dependent_id, exc,
+                )
+        requirements.append(raw)
+    return requirements
 
 
 def parse_mock_repoquery(log):

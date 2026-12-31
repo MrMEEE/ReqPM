@@ -17,7 +17,7 @@ from backend.apps.packages.distribution import DistributionQueryError
 from backend.apps.packages.models import Package, PackageBuild, PackageDependency, SpecFileRevision
 from backend.apps.packages.tasks import (
     prepare_discovered_dependency_task, _discovered_python_requirement, fix_and_rebuild_task,
-    generate_spec_file_task,
+    generate_spec_file_task, trigger_waiting_builds,
 )
 from backend.apps.packages.views import PackageViewSet
 from backend.apps.builds.models import BuildJob, BuildQueue
@@ -539,7 +539,7 @@ class DistributionConversionTests(TestCase):
         self.assertEqual(self.convert(self.scan(), force=True).status_code, 200)
         legacy_hash = self._store_legacy_force_approval()
         provider = self.scan()
-        self.assertFalse(provider['compatible'])
+        self.assertTrue(provider['compatible'])
         self.assertTrue(dependency_satisfied(self.package))
         self.assertNotEqual(self.package.distribution_selection['input_hash'], legacy_hash)
         self.assertEqual(self.package.distribution_selection['input_hash'], self.package.distribution_input_hash)
@@ -555,18 +555,65 @@ class DistributionConversionTests(TestCase):
         self.assertFalse(dependency_satisfied(self.package))
         self.assertEqual(self.package.distribution_selection['input_hash'], legacy_hash)
 
-    def test_refreshed_forced_provider_still_requires_review_after_graph_change(self):
+    def test_refreshed_valid_override_remains_usable_after_compatible_graph_change(self):
+        from backend.apps.packages.serializers import get_dependency_blockers
+
         self.relation.version_constraint = 'requests>=3'
         self.relation.save(update_fields=['version_constraint'])
         self.assertEqual(self.convert(self.scan(), force=True).status_code, 200)
+        self.consumer.build_status = 'waiting_for_deps'
+        self.consumer.save(update_fields=['build_status'])
         other = Package.objects.create(project=self.project, name='other', version='1')
         PackageDependency.objects.create(package=other, depends_on=self.package, version_constraint='requests>=2')
         with patch('backend.apps.packages.distribution.query_distribution', return_value={'requests': [PROVIDER]}), \
              patch('backend.apps.packages.tasks.trigger_waiting_builds') as wake:
             refresh_distribution_availability_task.run(self.project.pk)
         self.package.refresh_from_db()
+        self.assertTrue(dependency_satisfied(self.package))
+        self.assertEqual(get_dependency_blockers(self.consumer), [])
+        wake.assert_called_once_with(self.package.pk)
+
+    def test_invalidated_override_does_not_make_provider_compatible(self):
+        self.relation.version_constraint = 'requests>=3'
+        self.relation.save(update_fields=['version_constraint'])
+        self.assertEqual(self.convert(self.scan(), force=True).status_code, 200)
+        latest = self.consumer.spec_revisions.order_by('-id').first()
+        SpecFileRevision.objects.create(
+            package=self.consumer,
+            content=latest.content.replace('# ReqPM: ignore version requirement for requests',
+                                           '# Removed override'),
+            commit_message='Remove override',
+        )
+        provider = self.scan()
+        self.assertFalse(provider['compatible'])
         self.assertFalse(dependency_satisfied(self.package))
-        wake.assert_not_called()
+
+    def test_refreshed_existing_override_requeues_waiting_dependent(self):
+        self.relation.version_constraint = 'requests<2'
+        self.relation.save(update_fields=['version_constraint'])
+        self.assertEqual(self.convert(self.scan(), force=True).status_code, 200)
+        self.package.refresh_from_db()
+        self.package.distribution_selection['input_hash'] = 'old-approval-hash'
+        self.package.save(update_fields=['distribution_selection'])
+        self.consumer.build_status = 'waiting_for_deps'
+        self.consumer.save(update_fields=['build_status'])
+
+        self.scan()
+        with patch('backend.apps.packages.tasks.build_single_package_task.delay') as queue, \
+                self.captureOnCommitCallbacks(execute=True):
+            trigger_waiting_builds(self.package.pk)
+        self.consumer.refresh_from_db()
+        self.assertTrue(dependency_satisfied(self.package))
+        self.assertEqual(self.consumer.build_status, 'pending')
+        queue.assert_called_once_with(self.consumer.pk)
+
+    def test_override_does_not_ignore_required_extras(self):
+        self.relation.version_constraint = 'requests[security]>=3'
+        self.relation.save(update_fields=['version_constraint'])
+        self.assertEqual(self.convert(self.scan(), force=True).status_code, 200)
+        provider = self.scan()
+        self.assertFalse(provider['compatible'])
+        self.assertIn('Missing RPM extras: security.', provider['compatibility_reasons'])
 
     def test_waiting_blocker_identifies_selected_provider_version_and_review(self):
         from backend.apps.packages.serializers import get_dependency_blockers
