@@ -11,10 +11,27 @@ import re
 from django.conf import settings
 
 from backend.apps.packages.artifact_paths import project_repository_root
+from backend.apps.packages.build_retention import adopt_existing_build, retained_files
 from backend.apps.packages.models import PackageBuild
 from backend.apps.packages.project_repository import refresh_project_repository
 
 logger = logging.getLogger(__name__)
+
+
+def _repository_files_to_remove(package, artifact_basenames: set, keep_builds: bool) -> set:
+    """
+    Which of the package's RPMs leave the project repository.
+
+    The builds kept for the package stay when it is only rebuilt; otherwise
+    they are no longer valid and go as well.
+    """
+    kept = retained_files(package)
+    if keep_builds:
+        return artifact_basenames - kept
+    if package.retained_builds:
+        package.retained_builds = []
+        package.save(update_fields=['retained_builds'])
+    return artifact_basenames | kept
 
 
 def wipe_package_artifacts_for_rebuild(package, reason: str = "") -> dict:
@@ -22,7 +39,7 @@ def wipe_package_artifacts_for_rebuild(package, reason: str = "") -> dict:
     Remove cached sources and built artifacts for a package.
 
     This is used when metadata changes (version/extras) invalidate previous
-    build outputs.
+    build outputs, including the earlier builds kept in the repository.
     """
     from backend.apps.packages.version_invalidation import lock_project_builds
 
@@ -31,6 +48,7 @@ def wipe_package_artifacts_for_rebuild(package, reason: str = "") -> dict:
 
 
 def _wipe_package_artifacts_for_rebuild_locked(package, reason: str) -> dict:
+    adopt_existing_build(package)
     deleted_files = 0
     deleted_dirs = 0
     removed_repo_files = 0
@@ -108,6 +126,7 @@ def _wipe_package_artifacts_for_rebuild_locked(package, reason: str) -> dict:
         except Exception as e:
             logger.warning("Could not remove package build dir %s: %s", pkg_build_dir, e)
 
+    artifact_basenames = _repository_files_to_remove(package, artifact_basenames, keep_builds=False)
     project_repo_root = project_repository_root(package.project_id)
     if project_repo_root.exists() and artifact_basenames:
         for repo_file in project_repo_root.rglob("*"):
@@ -138,20 +157,26 @@ def _wipe_package_artifacts_for_rebuild_locked(package, reason: str) -> dict:
     return cleanup
 
 
-def wipe_package_build_artifacts_for_rebuild(package, reason: str = "", *, strict: bool = False) -> dict:
+def wipe_package_build_artifacts_for_rebuild(package, reason: str = "", *, strict: bool = False,
+                                            keep_builds: bool = False) -> dict:
     """
     Remove built artifacts for a package while preserving fetched sources.
 
     Use this for explicit rebuild operations where stale RPM/SRPM outputs must
     be removed immediately, but source archives should stay intact.
+    ``keep_builds`` leaves the builds kept for the package in the repository:
+    set it when the package is rebuilt as it is, not when its builds became invalid.
     """
     from backend.apps.packages.version_invalidation import lock_project_builds
 
     with lock_project_builds(package.project_id):
-        return _wipe_package_build_artifacts_for_rebuild_locked(package, reason, strict=strict)
+        return _wipe_package_build_artifacts_for_rebuild_locked(
+            package, reason, strict=strict, keep_builds=keep_builds)
 
 
-def _wipe_package_build_artifacts_for_rebuild_locked(package, reason: str, *, strict: bool) -> dict:
+def _wipe_package_build_artifacts_for_rebuild_locked(package, reason: str, *, strict: bool,
+                                                    keep_builds: bool = False) -> dict:
+    adopt_existing_build(package)
     deleted_files = 0
     deleted_dirs = 0
     removed_repo_files = 0
@@ -254,6 +279,7 @@ def _wipe_package_build_artifacts_for_rebuild_locked(package, reason: str, *, st
                 raise
             logger.warning("Could not remove package build dir %s: %s", pkg_build_dir, e)
 
+    artifact_basenames = _repository_files_to_remove(package, artifact_basenames, keep_builds)
     project_repo_root = project_repository_root(package.project_id)
     if project_repo_root.exists() and artifact_basenames:
         if strict:

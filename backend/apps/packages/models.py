@@ -194,6 +194,15 @@ class Package(models.Model):
     rpm_path = models.CharField(max_length=500, blank=True, null=True)
     rpm_metadata = models.JSONField(default=list, blank=True)
     rpm_metadata_error = models.TextField(blank=True)
+    # A database default and a nullable column let workers still running older code add packages.
+    build_number = models.PositiveIntegerField(
+        default=0, db_default=0,
+        help_text=_('Number of the last successful build; it is the release of the built RPMs'),
+    )
+    retained_builds = models.JSONField(
+        default=list, blank=True, null=True,
+        help_text=_('The successful builds, newest first, whose RPMs stay in the repositories'),
+    )
     
     # Timestamps
     created_at = models.DateTimeField(auto_now_add=True)

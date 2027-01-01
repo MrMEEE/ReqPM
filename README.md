@@ -74,6 +74,15 @@ Interactive graph of direct and transitive dependencies, colored by build state.
 ### Package Detail
 ![Package detail](screenshots/package-detail.png)
 
+Every successful build of a package gets the next build number, which becomes
+the release of its RPMs (`python3-foo-1.2.3-4.el10` is build 4), so a newer
+build always replaces an installed one. ReqPM sets it when building; the number
+in the spec's `Release` tag is not used, and a failed build does not use up a
+number. The RPMs of the last three successful builds stay in the project
+repository while the package is only rebuilt. They are removed when its builds
+become invalid: when its version, source or extras change, or when the version
+of a package it depends on changes.
+
 ### Blocked Package
 Packages waiting on dependencies show exactly which packages (and version constraints) are blocking them.
 
@@ -372,7 +381,9 @@ repository containing the release RPMs **plus every completed package of that pr
    indexed with `createrepo_c` and registered as repository `release-<name>` on
    the project. Python requirements of the release that nothing in the
    repository provides are listed on the release page; when the dependency
-   project later builds one of them, it is added to the repository.
+   project later builds one of them, it is added to the repository. The
+   repository of a version keeps the RPMs of that version's last three
+   successful builds, and earlier versions keep their own repositories.
 
 **New version** bumps the version/ref and rebuilds while keeping the current
 spec, including fixes; only `Version`, `Release` and the changelog change.

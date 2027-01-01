@@ -462,6 +462,33 @@ class AssembleRepoTests(ReleaseTestBase):
 
     @patch('backend.apps.releases.tasks.find_unmet_python_requires', return_value=[])
     @patch('backend.apps.releases.tasks.subprocess.run')
+    def test_earlier_builds_kept_for_the_version_stay_in_the_repository(self, run, _unmet):
+        run.return_value = subprocess.CompletedProcess([], 0, '', '')
+        release = self.make_release(status=Release.Status.COMPLETED)
+        first = self._completed_build(release)
+        tasks.assemble_release_repo(release, first)
+
+        # A rebuild removes the first build's results; its RPMs only remain in the repository.
+        Path(first.rpm_files[0]).unlink()
+        rpm = self._fake_rpm(self.tmp / 'rpms', 'demoapp-1.0.0-2.el9.noarch.rpm')
+        Package.objects.filter(pk=release.package_id).update(retained_builds=[
+            {'number': 2, 'version': '1.0.0', 'files': [rpm.name]},
+            {'number': 1, 'version': '1.0.0', 'files': ['demoapp-1.0.0-1.el9.noarch.rpm']},
+            {'number': 0, 'version': '1.0.0', 'files': ['demoapp-1.0.0-0.el9.noarch.rpm']},
+        ])
+        second = ReleaseBuild.objects.create(
+            release=release, version='1.0.0', rhel_version='9',
+            status=ReleaseBuild.Status.COMPLETED, rpm_files=[str(rpm)],
+        )
+        tasks.assemble_release_repo(Release.objects.select_related('package').get(pk=release.pk), second)
+
+        second.refresh_from_db()
+        self.assertEqual(sorted(path.name for path in (Path(second.repo_path) / 'Packages').iterdir()),
+                         ['demoapp-1.0.0-1.el9.noarch.rpm', 'demoapp-1.0.0-2.el9.noarch.rpm'])
+        self.assertEqual(second.repo_package_count, 2)
+
+    @patch('backend.apps.releases.tasks.find_unmet_python_requires', return_value=[])
+    @patch('backend.apps.releases.tasks.subprocess.run')
     def test_failed_reassembly_keeps_the_existing_repository(self, run, _unmet):
         run.return_value = subprocess.CompletedProcess([], 0, '', '')
         release = self.make_release(status=Release.Status.COMPLETED)

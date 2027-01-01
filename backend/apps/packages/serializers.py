@@ -456,6 +456,7 @@ class PackageDetailSerializer(PackageStatusSerializer):
             'build_status', 'build_error_message', 'analyzed_errors',
             'source_fetched', 'source_update_spec_pending', 'has_build_log', 'dependency_blockers', 'status_detail',
             'ignored_version_requirements', 'rpm_metadata', 'rpm_metadata_error',
+            'build_number', 'retained_builds',
             'project', 'project_name', 'dependencies', 'builds',
             'spec_files', 'extras', 'latest_spec',
             'created_at', 'updated_at'
@@ -466,6 +467,7 @@ class PackageDetailSerializer(PackageStatusSerializer):
             'spec_files', 'extras', 'latest_spec', 'created_at', 'updated_at',
             'build_status', 'build_error_message', 'analyzed_errors',
             'source_fetched', 'source_update_spec_pending', 'has_build_log', 'rpm_metadata', 'rpm_metadata_error',
+            'build_number', 'retained_builds',
         ]
     
     def get_has_build_log(self, obj):

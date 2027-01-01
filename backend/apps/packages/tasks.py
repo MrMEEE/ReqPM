@@ -1298,6 +1298,18 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             # doesn't re-stream old content on this fresh build.
             _delete_build_log_files(build_dir)
 
+            # The RPMs carry the build number as their release, so that a new
+            # build replaces an installed one. It only counts once the build succeeds.
+            from backend.apps.packages.build_retention import (
+                adopt_existing_build, record_build, remove_from_project_repository,
+                remove_other_results, stamp_build_number,
+            )
+            adopt_existing_build(package)
+            build_number = package.build_number + 1
+            # Results are named after their build, so leftovers would be taken for this build's.
+            for leftover in [*build_dir.glob('RPMS/*.rpm'), *build_dir.glob('SRPMS/*.rpm')]:
+                leftover.unlink(missing_ok=True)
+
             spec_file = build_dir / f"{package.name}.spec"
             
             # Copy sources from project source directory to build directory
@@ -1501,7 +1513,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             
             # Write spec file AFTER copying sources so it is never overwritten by a
             # stale .spec that may exist in the sources directory.
-            spec_file.write_text(spec_revision.content)
+            spec_file.write_text(stamp_build_number(spec_revision.content, build_number))
             logger.info(f"Wrote spec file: {spec_file} (revision {spec_revision.id})")
             
             # Auto-derive mock config from RHEL version
@@ -1564,7 +1576,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                         spec_revision = _ensure_spec_source0_macro(package, spec_revision, reason='build-retry-srpm')
                         # Write the new spec file
                         spec_file = build_dir / f"{package.name}.spec"
-                        spec_file.write_text(spec_revision.content)
+                        spec_file.write_text(stamp_build_number(spec_revision.content, build_number))
                         logger.info(f"Updated spec file for {package.name}")
                         
                         # Retry SRPM build with new spec
@@ -1774,7 +1786,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
 
                 # Write the new spec file
                 spec_file = build_dir / f"{package.name}.spec"
-                spec_file.write_text(spec_revision.content)
+                spec_file.write_text(stamp_build_number(spec_revision.content, build_number))
                 logger.info(f"Updated spec file for {package.name}")
 
                 if 'BUILD_SUBDIR' in spec_revision.content:
@@ -1881,6 +1893,8 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             srpm_result.srpm_path, rpm_result.rpm_paths = retain_rpm_results(
                 srpm_result.srpm_path, rpm_result.rpm_paths,
             )
+            remove_other_results(package, [srpm_result.srpm_path, *rpm_result.rpm_paths])
+            no_longer_kept = record_build(package, build_number, rpm_result.rpm_paths)
             rpm_file = _pick_main_rpm(rpm_result.rpm_paths) if rpm_result.rpm_paths else None
             package.build_status = 'completed'
             package.build_completed_at = timezone.now()
@@ -1925,6 +1939,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                 # Add newly built RPMs to the project-local repo so subsequent
                 # builds in the same project can depend on them.
                 try:
+                    remove_from_project_repository(project.id, no_longer_kept)
                     _update_project_local_repo(project.id, rpm_result.rpm_paths or [], rhel_version=rhel_version)
                     log_package(package_id, 'info', "RPMs added to project local repo")
                 except Exception as e:
@@ -5023,7 +5038,7 @@ def ai_fixer_reply_task(attempt_id: int):
         if package.build_status in ('building', 'pending', 'fixing'):
             log_package(package_id, 'info', 'AI reply applied; package is already building, not triggering another rebuild')
             return {'applied': applied, 'rebuild': False}
-        wipe_package_build_artifacts_for_rebuild(package, reason='ai-reply')
+        wipe_package_build_artifacts_for_rebuild(package, reason='ai-reply', keep_builds=True)
         reset_package_build_state(package)
         mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
         package.build_status = 'pending'
@@ -6737,7 +6752,8 @@ def fix_and_rebuild_task(self, package_id: int):
                 send_package_update(package_id)
                 return
             errors = package.analyzed_errors or []
-            cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='fix-and-rebuild-task')
+            cleanup = wipe_package_build_artifacts_for_rebuild(
+                package, reason='fix-and-rebuild-task', keep_builds=True)
             reset_package_build_state(package)
             moved_waiting = mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
             package.build_status = 'fixing'

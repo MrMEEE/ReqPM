@@ -402,11 +402,21 @@ def prepare_release_sources(release, reseed: bool = False, changelog_note: str |
             template = resource_templates.select_template(templates, key)
             if template:
                 snapshot = resource_templates.snapshot(resources_dir, template, release.template_parameters)
+                resource_templates.render_resources(resources_dir, template, {
+                    'REQPM_VERSION': version,
+                    'REQPM_PYTHON_VERSION': py_version,
+                    'REQPM_NAME': release.name,
+                    'REQPM_GIT_URL': release.git_url,
+                    'REQPM_WITH_UI': '1' if release.enable_network else '0',
+                    'REQPM_CHANGELOG_DATE': datetime.now().strftime('%a %b %d %Y'),
+                    **{f'REQPM_PARAM_{name.upper()}': value
+                       for name, value in snapshot['parameters'].items()},
+                })
             spec_file = _find_spec(release, resources_dir, template['spec'] if template else '')
             resources_archive = tmp_path / 'release-resources.tar.gz'
             _archive_release_resources(resources_dir, resources_archive)
             extra_files = [p for p in spec_file.parent.iterdir()
-                           if p.is_file() and p.suffix != '.spec' and not p.name.startswith('.')]
+                           if p.is_file() and p.suffix not in ('.spec', '.in') and not p.name.startswith('.')]
             if any(path.name == resources_archive.name for path in extra_files):
                 raise ReleaseError('release-resources.tar.gz is reserved for the resource repository snapshot.')
             extra_files.append(resources_archive)
@@ -640,7 +650,7 @@ def start_release_build_task(release_id: int, reseed: bool = False, changelog_no
     # template) are not picked up into the new release repository.
     from backend.apps.packages.artifact_cleanup import wipe_package_build_artifacts_for_rebuild
     try:
-        wipe_package_build_artifacts_for_rebuild(pkg, reason='release-build')
+        wipe_package_build_artifacts_for_rebuild(pkg, reason='release-build', keep_builds=True)
     except Exception:
         logger.warning(f"Could not clean previous build artifacts of release {release.name}", exc_info=True)
     pkg.build_status = 'pending'
@@ -872,6 +882,15 @@ def assemble_release_repo(release, build) -> Path:
         (staging / 'SRPMS').mkdir(exist_ok=True)
         _link_or_copy(Path(build.srpm_file), staging / 'SRPMS' / Path(build.srpm_file).name)
 
+    # The earlier builds kept for this version only exist in the repository itself.
+    from backend.apps.packages.build_retention import retained_files
+    earlier_rpms = []
+    for name in sorted(retained_files(release.package) if release.package else ()):
+        src, dest = repo_dir / 'Packages' / name, staging / 'Packages' / name
+        if src.is_file() and not dest.exists():
+            _link_or_copy(src, dest)
+            earlier_rpms.append(dest)
+
     dep_rpms = []
     for src in collect_project_rpms(release.project_id, build.rhel_version):
         dest = staging / 'Packages' / src.name
@@ -883,7 +902,7 @@ def assemble_release_repo(release, build) -> Path:
     if result.returncode != 0:
         raise ReleaseError(f"createrepo_c failed: {result.stderr.strip()[-1000:]}")
     unmet = find_unmet_python_requires(
-        release_rpms, release_rpms + dep_rpms,
+        release_rpms, release_rpms + earlier_rpms + dep_rpms,
         frozenset(spec_templates.project_python_names(release, 'not_required')),
     )
 
@@ -894,7 +913,7 @@ def assemble_release_repo(release, build) -> Path:
     shutil.rmtree(previous, ignore_errors=True)
 
     build.repo_path = str(repo_dir)
-    build.repo_package_count = len(release_rpms) + len(dep_rpms)
+    build.repo_package_count = len(release_rpms) + len(earlier_rpms) + len(dep_rpms)
     build.unmet_requires = unmet
     build.save(update_fields=['repo_path', 'repo_package_count', 'unmet_requires'])
 

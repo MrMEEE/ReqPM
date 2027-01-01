@@ -778,7 +778,8 @@ class ProjectViewSet(viewsets.ModelViewSet):
                 flit_relation.dependency_type = 'both'
                 flit_relation.save(update_fields=['dependency_type'])
 
-            cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='dependency-cycle-fix')
+            cleanup = wipe_package_build_artifacts_for_rebuild(
+                package, reason='dependency-cycle-fix', keep_builds=True)
             reset_package_build_state(package)
             mark_dependents_waiting_for_rebuild(package.pk, reason='dependency cycle fix rebuild')
             package.build_status = 'pending'

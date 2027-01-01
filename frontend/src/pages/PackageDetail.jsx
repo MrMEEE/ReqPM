@@ -756,6 +756,19 @@ export default function PackageDetail() {
                 <p className="text-sm text-gray-400">Local package version: {pkg.version}</p>
               )}
             </div>
+            {pkg.build_number > 0 && !pkg.distribution_selection?.provider && (
+              <div>
+                <label className="text-sm font-medium text-gray-400">Build</label>
+                <p className="text-gray-200">
+                  {pkg.build_number}
+                  {pkg.retained_builds?.length > 1 && (
+                    <span className="text-sm text-gray-400">
+                      {' '}(builds {pkg.retained_builds.map((build) => build.number).join(', ')} are in the repository)
+                    </span>
+                  )}
+                </p>
+              </div>
+            )}
             {pkg.git_requirement && (
               <div>
                 <label className="text-sm font-medium text-gray-400">Git source</label>

@@ -817,7 +817,7 @@ class PackageViewSet(viewsets.ModelViewSet):
                     {'detail': 'Package source must be fetched before building'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
-            cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='manual-rebuild')
+            cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='manual-rebuild', keep_builds=True)
             reset_package_build_state(package)
             moved_waiting = mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
             package.archive_build_logs()
@@ -907,7 +907,8 @@ class PackageViewSet(viewsets.ModelViewSet):
                 and package.build_status not in ('building', 'fixing', 'pending')
             )
             if rebuilding:
-                wipe_package_build_artifacts_for_rebuild(package, reason='ignore-version-requirement')
+                wipe_package_build_artifacts_for_rebuild(
+                    package, reason='ignore-version-requirement', keep_builds=True)
                 reset_package_build_state(package)
                 mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
                 package.build_status = 'pending'
@@ -960,7 +961,7 @@ class PackageViewSet(viewsets.ModelViewSet):
                     {'detail': 'Package source must be fetched before building'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
-            cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='fix-and-rebuild')
+            cleanup = wipe_package_build_artifacts_for_rebuild(package, reason='fix-and-rebuild', keep_builds=True)
             analyzed_errors = package.analyzed_errors
             reset_package_build_state(package)
             moved_waiting = mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
