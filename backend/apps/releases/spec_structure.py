@@ -1,5 +1,6 @@
 """Conservative, line-preserving view of RPM package headers."""
 
+import difflib
 import re
 
 HEADER = re.compile(r'^([ \t]*)([A-Za-z][A-Za-z0-9_]*(?:\([^)]*\))?):([ \t]*)(.*?)(\r?\n)?$')
@@ -135,3 +136,97 @@ def edit_spec_fields(content, changes):
         match = HEADER.match(lines[index])
         lines[index] = f'{match.group(1)}{match.group(2)}:{match.group(3)}{value.strip()}{match.group(5) or ""}'
     return ''.join(line + ''.join(inserts.get(index, [])) for index, line in enumerate(lines))
+
+
+CONDITIONAL = re.compile(r'^%(if\w*|else|elif\w*|endif)\b')
+
+
+def _managed_marker(line, kind):
+    stripped = line.strip()
+    return stripped.startswith('# ReqPM:') and stripped.endswith(f'-{kind}')
+
+
+def _is_dependency(line):
+    if _managed_marker(line, 'begin') or _managed_marker(line, 'end'):
+        return True
+    match = HEADER.match(line)
+    return bool(match) and match.group(2).split('(')[0].lower() in REPEATABLE_TAGS
+
+
+def _only_dependencies(lines):
+    """Whether ``lines`` hold just dependencies with their comments and complete conditionals."""
+    depth = 0
+    for line in lines:
+        stripped = line.strip()
+        conditional = CONDITIONAL.match(stripped)
+        if conditional:
+            depth += conditional.group(1).startswith('if') - (conditional.group(1) == 'endif')
+            if depth < 0 or (depth == 0 and conditional.group(1).startswith('el')):
+                return False
+        elif stripped and not stripped.startswith('#') and not _is_dependency(line):
+            return False
+    return depth == 0
+
+
+def _header_sections(lines):
+    """Header line range of each package, keyed by its ``%package`` argument (``None``: main)."""
+    sections, repeated = {}, set()
+    key, start = None, 0
+    for index, line in enumerate([*lines, '%changelog']):
+        section = SECTION.match(line.strip())
+        if not section:
+            continue
+        if start is not None:
+            if key in sections:
+                repeated.add(key)
+            sections[key] = (start, index)
+        key, start = (section.group(2).strip(), index + 1) if section.group(1) == 'package' else (None, None)
+    return {key: span for key, span in sections.items() if key not in repeated}
+
+
+def _split_managed(lines):
+    """``lines`` without the bodies of managed blocks, and those bodies by begin marker."""
+    kept, bodies, body = [], {}, None
+    for line in lines:
+        if _managed_marker(line, 'end'):
+            body = None
+        if body is None:
+            kept.append(line)
+        else:
+            body.append(line)
+        if _managed_marker(line, 'begin'):
+            body = bodies.setdefault(line.strip(), [])
+    return kept, bodies
+
+
+def update_dependency_headers(content, source):
+    """
+    Give ``content`` the dependency headers of ``source``, package by package.
+
+    Every other line of ``content`` is kept, as are the packages that only one
+    of the specs has and the bodies of ReqPM-managed blocks.
+    """
+    if source and not source.endswith('\n'):
+        source += '\n'
+    lines = content.splitlines(keepends=True)
+    source_lines = source.splitlines(keepends=True)
+    source_sections = _header_sections(source_lines)
+    # From the end, so the line numbers of earlier packages stay valid.
+    for key, (start, end) in sorted(_header_sections(lines).items(), key=lambda item: -item[1][0]):
+        if key not in source_sections:
+            continue
+        current, bodies = _split_managed(lines[start:end])
+        wanted = _split_managed(source_lines[slice(*source_sections[key])])[0]
+        merged = []
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, current, wanted, autojunk=False).get_opcodes():
+            old, new = current[i1:i2], wanted[j1:j2]
+            if tag == 'equal':
+                merged += old
+            elif _only_dependencies(old) and _only_dependencies(new) and any(map(_is_dependency, old + new)):
+                # Comments and conditionals around a dependency change belong to it.
+                merged += new
+            else:
+                merged += [line for line in old if not _is_dependency(line)]
+                merged += [line for line in new if _is_dependency(line)]
+        lines[start:end] = [part for line in merged for part in (line, *bodies.get(line.strip(), ()))]
+    return ''.join(lines)

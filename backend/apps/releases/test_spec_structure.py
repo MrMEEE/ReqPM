@@ -1,6 +1,6 @@
 from django.test import SimpleTestCase
 
-from backend.apps.releases.spec_structure import edit_spec_fields, spec_packages
+from backend.apps.releases.spec_structure import edit_spec_fields, spec_packages, update_dependency_headers
 
 
 SPEC = '''Name: demo
@@ -128,3 +128,44 @@ class SpecStructureTests(SimpleTestCase):
         with self.assertRaises(ValueError):
             edit_spec_fields(SPEC, [{'op': 'add', 'package': -1, 'tag': 'URL', 'value': 'a'},
                                     {'op': 'add', 'package': -1, 'tag': 'url', 'value': 'b'}])
+
+    def test_dependency_headers_follow_the_source_and_everything_else_is_kept(self):
+        saved = (
+            '%global helper 2.5\nName: demo\nVersion: 24.6\nSummary: Edited\nRequires: old-main\n'
+            '%if %{with_ui}\nBuildRequires: nodejs\n'
+            '# ReqPM:project-buildrequires-begin\nBuildRequires: python3dist(built)\n'
+            '# ReqPM:project-buildrequires-end\n%endif\n'
+            '%description\nDemo\n'
+            '%package core\nSummary: Core\nRequires: hand-added\n%description core\nCore\n'
+            '%package extra\nRequires: only-in-saved\n%description extra\nExtra\n'
+            '%install\nmake install FIXED=1\nRequires: not-a-header\n'
+        )
+        source = (
+            '%global helper 1.0\nName: demo\nVersion: 0.1\nSummary: Demo\nRequires: new-main >= 2\n'
+            '%if %{with_ui}\nBuildRequires: nodejs\nBuildRequires: npm\n'
+            '# ReqPM:project-buildrequires-begin\n# ReqPM:project-buildrequires-end\n%endif\n'
+            '%if 0%{?rhel} >= 10\n# Newer releases only\nBuildRequires: golang\n%endif\n'
+            '%description\nDemo\n'
+            '%package core\nSummary: Core\n# Undeclared import\nRequires(post): systemd\n%description core\nCore\n'
+            '%package new\nRequires: only-in-source\n%description new\nNew\n'
+            '%install\nmake install\n'
+        )
+        self.assertEqual(update_dependency_headers(saved, source), (
+            '%global helper 2.5\nName: demo\nVersion: 24.6\nSummary: Edited\nRequires: new-main >= 2\n'
+            '%if %{with_ui}\nBuildRequires: nodejs\nBuildRequires: npm\n'
+            '# ReqPM:project-buildrequires-begin\nBuildRequires: python3dist(built)\n'
+            '# ReqPM:project-buildrequires-end\n%endif\n'
+            '%if 0%{?rhel} >= 10\n# Newer releases only\nBuildRequires: golang\n%endif\n'
+            '%description\nDemo\n'
+            '%package core\nSummary: Core\n# Undeclared import\nRequires(post): systemd\n%description core\nCore\n'
+            '%package extra\nRequires: only-in-saved\n%description extra\nExtra\n'
+            '%install\nmake install FIXED=1\nRequires: not-a-header\n'
+        ))
+
+    def test_dependency_next_to_another_changed_header_is_still_updated(self):
+        saved = 'Name: demo\nSummary: Edited\nRequires: old\nURL: https://edited.example\n%description\nDemo\n'
+        source = 'Name: demo\nSummary: Demo\nRequires: new\nURL: https://example\n%description\nDemo\n'
+        self.assertEqual(
+            update_dependency_headers(saved, source),
+            'Name: demo\nSummary: Edited\nURL: https://edited.example\nRequires: new\n%description\nDemo\n',
+        )

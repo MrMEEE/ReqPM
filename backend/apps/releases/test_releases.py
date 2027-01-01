@@ -245,6 +245,32 @@ class PrepareReleaseSourcesTests(ReleaseTestBase):
         with self.assertRaisesRegex(TemplateError, 'not defined'):
             tasks.prepare_release_sources(release)
 
+    def test_update_dependencies_keeps_the_rest_of_the_saved_spec(self):
+        repo = self._resources_repo(manifest=False, spec=(
+            'Name: demoapp\nVersion: 0.1\nRelease: 1\nRequires: first\n'
+            '%description\nx\n%install\nmake install\n'
+        ))
+        release = self.make_release(spec_repo_url=str(repo))
+        revision, _ = tasks.prepare_release_sources(release)
+        SpecFileRevision.objects.create(
+            package=release.package, commit_message='Manual fix',
+            content=revision.content.replace('make install', 'make install FIXED=1'),
+        )
+        (repo / 'demo.spec').write_text(
+            (repo / 'demo.spec').read_text().replace('Requires: first', 'Requires: second')
+            .replace('make install', 'make all'))
+        _git(repo, 'commit', '-qam', 'change')
+
+        kept, _ = tasks.prepare_release_sources(release)
+        self.assertIn('Requires: first\n', kept.content)
+
+        updated, _ = tasks.prepare_release_sources(release, update_dependencies=True)
+        self.assertIn('Requires: second\n', updated.content)
+        self.assertNotIn('Requires: first', updated.content)
+        self.assertIn('make install FIXED=1', updated.content)
+        self.assertIn('Version: 1.0.0', updated.content)
+        self.assertTrue(updated.commit_message.startswith('Update dependencies: Release resources from'))
+
     def test_resources_without_manifest_only_use_the_spec(self):
         release = self.make_release(spec_repo_url=str(self._resources_repo(manifest=False)))
         build = ReleaseBuild.objects.create(release=release, version=release.version)
@@ -505,6 +531,15 @@ class ReleaseApiTests(ReleaseTestBase):
         })
         self.assertEqual(response.status_code, 202)
         enqueue.assert_called_once_with(release.pk, reseed=False, build_target=f'builder:{builder.pk}')
+
+    @patch('backend.apps.releases.tasks.start_release_build_task.delay')
+    def test_update_spec_build_is_queued(self, enqueue):
+        release = self.make_release()
+        self.client.force_login(self.user)
+        response = self.client.post(f'/api/releases/{release.pk}/build/', {'update_dependencies': True},
+                                    format='json')
+        self.assertEqual(response.status_code, 202)
+        enqueue.assert_called_once_with(release.pk, reseed=False, update_dependencies=True)
 
     @override_settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes',
                               'BUILDER_REGISTRY': 'registry.example'})

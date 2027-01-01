@@ -115,7 +115,7 @@ class ReleaseViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def build(self, request, pk=None):
-        """POST /api/releases/{id}/build/  body: {"reseed": bool}"""
+        """POST /api/releases/{id}/build/  body: {"reseed": bool, "update_dependencies": bool}"""
         release = self.get_object()
         from backend.apps.builds.remote import validate_build_target
         try:
@@ -125,14 +125,15 @@ class ReleaseViewSet(viewsets.ModelViewSet):
         if self._is_busy(release) or release.tests.filter(active=True).exists():
             return Response({'detail': 'A build of this release is already in progress.'},
                             status=status.HTTP_409_CONFLICT)
-        reseed = bool(request.data.get('reseed', False))
+        options = {'reseed': bool(request.data.get('reseed', False))}
+        if request.data.get('update_dependencies') and not options['reseed']:
+            options['update_dependencies'] = True
+        if build_target != 'auto':
+            options['build_target'] = build_target
         release.status = Release.Status.PREPARING
         release.status_message = ''
         release.save(update_fields=['status', 'status_message', 'updated_at'])
-        if build_target == 'auto':
-            release_tasks.start_release_build_task.delay(release.id, reseed=reseed)
-        else:
-            release_tasks.start_release_build_task.delay(release.id, reseed=reseed, build_target=build_target)
+        release_tasks.start_release_build_task.delay(release.id, **options)
         return Response({'detail': 'Release build queued', 'status': release.status},
                         status=status.HTTP_202_ACCEPTED)
 

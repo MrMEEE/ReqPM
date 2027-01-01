@@ -4,6 +4,7 @@ import BuildButton from '../components/BuildButton';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   Rocket, Loader, Play, RefreshCw, Trash2, Download, ExternalLink, AlertTriangle, ArrowUpCircle, GitBranch,
+  PackageCheck,
 } from 'lucide-react';
 import { releasesAPI } from '../lib/api';
 import { useToast } from '../contexts/ToastContext';
@@ -131,7 +132,8 @@ function ReleaseResourcesSettings({ release, busy, onSaved }) {
         ))}
       <p className="text-xs text-gray-500">
         Spec, logos, configs and build helpers. Commit resources before building.
-        Fresh spec build replaces the current spec; normal builds preserve its fixes.
+        Fresh spec build replaces the current spec and Update spec build only its dependency headers;
+        normal builds preserve the spec.
       </p>
       <button type="submit" disabled={busy || mutation.isPending
         || Object.entries(form).every(([key, value]) => (
@@ -170,7 +172,7 @@ export default function ReleaseDetail() {
   };
 
   const buildMutation = useMutation({
-    mutationFn: ({ reseed, target }) => releasesAPI.build(id, { reseed, build_target: target }),
+    mutationFn: ({ target, ...options }) => releasesAPI.build(id, { ...options, build_target: target }),
     onSuccess: () => {
       toast.success('Release build queued');
       refresh();
@@ -273,6 +275,19 @@ export default function ReleaseDetail() {
               {testActive ? 'Stop Test' : 'Test'}
             </button>
           )}
+          <BuildButton
+            onBuild={(target) => {
+              if (window.confirm('Replace the dependency headers of the current spec with those of a fresh spec? '
+                + 'The rest of the spec, including fixes, is kept.')) {
+                buildMutation.mutate({ update_dependencies: true, target });
+              }
+            }}
+            disabled={busy || testActive || buildMutation.isPending}
+            title="Take Requires, BuildRequires and the other dependency headers from a fresh spec before building"
+            className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50"
+          >
+            <PackageCheck className="h-4 w-4" /> Update spec build
+          </BuildButton>
           <BuildButton
             onBuild={(target) => {
               if (window.confirm('Discard the current spec (including fixes) and start from a fresh spec?')) {

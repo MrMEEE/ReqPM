@@ -20,7 +20,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from backend.apps.releases import resource_templates, spec_templates
+from backend.apps.releases import resource_templates, spec_structure, spec_templates
 from backend.core.git_auth import git_auth_env
 from .vm_tests import start_release_test, stop_release_test  # noqa: F401
 
@@ -361,14 +361,16 @@ def _archive_release_resources(checkout: Path, destination: Path) -> None:
                         recursive=False)
 
 
-def prepare_release_sources(release, reseed: bool = False, changelog_note: str | None = None, build=None):
+def prepare_release_sources(release, reseed: bool = False, changelog_note: str | None = None, build=None,
+                            update_dependencies: bool = False):
     """
     Produce the source tarball (and spec-repo extras) and make sure the latest
     spec revision targets ``release.version``.
 
     The latest spec revision is kept between builds so manual and AI fixes
     survive; it is only replaced by a fresh spec when ``reseed`` is set or no
-    revision exists yet.
+    revision exists yet. ``update_dependencies`` gives it just the dependency
+    headers of the fresh spec.
 
     Returns ``(spec_revision, git_commit)``.
     """
@@ -436,12 +438,19 @@ def prepare_release_sources(release, reseed: bool = False, changelog_note: str |
                     package=package, content=content, commit_message=seed_message,
                 )
         else:
-            content = set_spec_version(latest.content, version, changelog_note, python_version=py_version)
+            content, message = latest.content, changelog_note or f"Set version to {version}"
+            if update_dependencies:
+                content = spec_structure.update_dependency_headers(content, seed_spec)
+                if content != latest.content:
+                    message = f"Update dependencies: {seed_message}"
+                    _log(release, 'info', 'Updated the dependency headers from the fresh spec')
+                else:
+                    _log(release, 'info', 'The dependency headers already match the fresh spec')
+            content = set_spec_version(content, version, changelog_note, python_version=py_version)
             content = spec_templates.apply_managed_blocks(content, release)
             if content != latest.content:
                 latest = SpecFileRevision.objects.create(
-                    package=package, content=content,
-                    commit_message=changelog_note or f"Set version to {version}",
+                    package=package, content=content, commit_message=message,
                 )
 
         spec_name = spec_tag(latest.content, 'Name') or release.name
@@ -587,7 +596,7 @@ def sync_release_status(release) -> None:
 
 @shared_task
 def start_release_build_task(release_id: int, reseed: bool = False, changelog_note: str = '',
-                             build_target: str = 'auto'):
+                             build_target: str = 'auto', update_dependencies: bool = False):
     """Prepare sources for the release and hand the backing package to the build pipeline."""
     from backend.apps.releases.models import Release, ReleaseBuild
     from backend.apps.packages.tasks import build_single_package_task
@@ -606,7 +615,7 @@ def start_release_build_task(release_id: int, reseed: bool = False, changelog_no
     _set_release_status(release, Release.Status.PREPARING, '')
     try:
         revision, commit = prepare_release_sources(release, reseed=reseed, changelog_note=changelog_note or None,
-                                                   build=build)
+                                                   build=build, update_dependencies=update_dependencies)
     except Exception as exc:
         message = str(exc)
         logger.exception(f"Preparing release {release.name} failed")
