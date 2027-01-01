@@ -136,6 +136,139 @@ class ProjectViewSet(viewsets.ModelViewSet):
             'project_id': project.id,
             'status': 'pending'
         })
+
+    @action(detail=True, methods=['post'], url_path='source-review')
+    def start_source_review(self, request, pk=None):
+        from uuid import uuid4
+        from django.core.cache import cache
+        from backend.apps.projects.source_update import SOURCE_REVIEW_TTL, source_review_cache_key
+        from backend.apps.projects.tasks import prepare_source_review_task
+
+        project = self.get_object()
+        if project.source_update_graph_pending:
+            return Response({
+                'detail': 'Wait for the previous source update dependency resolution to finish.',
+            }, status=status.HTTP_409_CONFLICT)
+        if project.status in ('cloning', 'analyzing'):
+            return Response({'detail': 'Wait for project analysis to finish.'}, status=status.HTTP_409_CONFLICT)
+        review_id = str(uuid4())
+        key = source_review_cache_key(project.pk, request.user.pk, review_id)
+        cache.set(key, {'status': 'pending'}, SOURCE_REVIEW_TTL)
+        try:
+            prepare_source_review_task.delay(project.pk, request.user.pk, review_id)
+        except Exception:
+            cache.delete(key)
+            raise
+        return Response({'review_id': review_id, 'status': 'pending'}, status=status.HTTP_202_ACCEPTED)
+
+    @action(detail=True, methods=['get'], url_path=r'source-review/(?P<review_id>[0-9a-f-]{36})')
+    def source_review(self, request, pk=None, review_id=None):
+        from django.core.cache import cache
+        from backend.apps.projects.source_update import (
+            SOURCE_REVIEW_TTL, source_review_apply_lock_key, source_review_cache_key, source_review_fingerprint,
+        )
+
+        project = self.get_object()
+        review = cache.get(source_review_cache_key(project.pk, request.user.pk, review_id))
+        if review is None:
+            return Response({'detail': 'Source review not found or expired.'}, status=status.HTTP_404_NOT_FOUND)
+        if review['status'] == 'applying':
+            from backend.reqpm.celery import app as celery_app
+
+            if celery_app.AsyncResult(review['task_id']).state in ('FAILURE', 'REVOKED'):
+                key = source_review_cache_key(project.pk, request.user.pk, review_id)
+                review = cache.get(key)
+                if review and review['status'] == 'applying':
+                    review = {
+                        'status': 'failed',
+                        'detail': 'The update worker stopped. Package state may have changed; check the worker logs.',
+                    }
+                    cache.set(key, review, SOURCE_REVIEW_TTL)
+                elif not review:
+                    return Response({'detail': 'Source review not found or expired.'}, status=status.HTTP_404_NOT_FOUND)
+                lock_key = source_review_apply_lock_key(project.pk)
+                if cache.get(lock_key) == review_id:
+                    cache.delete(lock_key)
+        if review['status'] == 'ready' and review['review']['fingerprint'] != source_review_fingerprint(project):
+            return Response({
+                'status': 'stale', 'detail': 'The project changed after this review was prepared; start a new review.',
+            }, status=status.HTTP_409_CONFLICT)
+        return Response({key: value for key, value in review.items() if key != 'trusted_review'})
+
+    @action(detail=True, methods=['post'], url_path=r'source-review/(?P<review_id>[0-9a-f-]{36})/apply')
+    def apply_source_review(self, request, pk=None, review_id=None):
+        from collections.abc import Mapping
+        from uuid import uuid4
+        from django.core.cache import cache
+        from backend.apps.projects.source_update import (
+            SOURCE_REVIEW_APPLY_TTL, SOURCE_REVIEW_TTL, SourceUpdateError,
+            source_review_apply_lock_key, source_review_cache_key,
+            source_review_fingerprint,
+        )
+        from backend.apps.projects.tasks import apply_source_review_task
+
+        project = self.get_object()
+        key = source_review_cache_key(project.pk, request.user.pk, review_id)
+        state = cache.get(key)
+        if not state:
+            return Response({'detail': 'Source review not found or expired.'}, status=status.HTTP_404_NOT_FOUND)
+        if state['status'] != 'ready':
+            return Response({'detail': 'Source review is not ready to apply.'}, status=status.HTTP_409_CONFLICT)
+        review = state['review']
+        if not review.get('distribution_review_complete'):
+            return Response({'detail': 'Distribution compatibility review is not complete.'},
+                            status=status.HTTP_409_CONFLICT)
+        trusted_review = state.get('trusted_review')
+        if not trusted_review:
+            return Response({'detail': 'Source review data expired; start a new review.'},
+                            status=status.HTTP_409_CONFLICT)
+        if not isinstance(request.data, Mapping) or set(request.data) != {'decisions', 'providers'}:
+            return Response({'detail': 'Provide reviewed package decisions and provider choices.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        decisions = request.data['decisions']
+        provider_choices = request.data['providers']
+        names = [change['name'] for change in review['changes']]
+        if not isinstance(decisions, dict) or set(decisions) != set(names) or any(
+            not isinstance(value, bool) for value in decisions.values()
+        ):
+            return Response({'detail': 'Provide one true or false decision for each reviewed package.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        expected_choices = {
+            change['name'] for change in review['changes']
+            if decisions[change['name']] and change.get('kind') != 'remove'
+        }
+        if not isinstance(provider_choices, dict) or set(provider_choices) != expected_choices:
+            return Response({
+                'detail': 'Choose a local build or reviewed distribution provider for each accepted package.',
+            }, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            from backend.apps.projects.source_update import reviewed_rpm_selections
+            reviewed_rpm_selections(project, trusted_review, decisions, provider_choices)
+        except SourceUpdateError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        if review['fingerprint'] != source_review_fingerprint(project):
+            return Response({'detail': 'The project changed; start a new review.'}, status=status.HTTP_409_CONFLICT)
+        lock_key = source_review_apply_lock_key(project.pk)
+        if not cache.add(lock_key, review_id, SOURCE_REVIEW_APPLY_TTL):
+            return Response({'detail': 'A source update is already applying.'}, status=status.HTTP_409_CONFLICT)
+        task_id = str(uuid4())
+        cache.set(key, {
+            'status': 'applying', 'review': review, 'trusted_review': trusted_review, 'task_id': task_id,
+        }, SOURCE_REVIEW_APPLY_TTL)
+        try:
+            apply_source_review_task.apply_async(
+                args=[project.pk, request.user.pk, review_id, decisions, provider_choices],
+                task_id=task_id,
+            )
+        except Exception:
+            # Publishing can fail after the broker has accepted the task.
+            logger.exception('Could not confirm source review task submission for project %s', project.pk)
+            return Response({
+                'status': 'applying',
+                'detail': 'Could not confirm task submission. Check this review before trying again; '
+                          'the update may still run.',
+            }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return Response({'status': 'applying'}, status=status.HTTP_202_ACCEPTED)
     
     @action(detail=True, methods=['post'])
     def analyze(self, request, pk=None):
@@ -682,7 +815,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
 
         packages_to_fetch = [
             package for package in packages_with_specs
-            if not package.source_fetched
+            if not package.source_fetched and not package.source_update_spec_pending
         ]
 
         # Trigger source fetching only for missing sources.
@@ -703,6 +836,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
             'count': count,
             'package_ids': package_ids,
             'missing_spec_count': missing_spec_count,
+            'pending_updated_spec_count': packages_with_specs.filter(source_update_spec_pending=True).count(),
         })
     
     def _get_all_transitive_dependencies(self, packages):
@@ -757,8 +891,13 @@ class ProjectViewSet(viewsets.ModelViewSet):
         from backend.apps.projects.tasks import log_project
         from backend.apps.packages.distribution_conversion import dependency_satisfied
         from backend.apps.packages.version_invalidation import lock_project_builds
+        from backend.apps.builds.remote import validate_build_target
 
         project = self.get_object()
+        try:
+            build_target = validate_build_target(request.data.get('build_target', 'auto'))
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         
         # Check if we should include transitive dependencies (default: true)
         include_transitive = request.query_params.get('include_transitive', 'true').lower() in ('true', '1', 'yes')
@@ -802,8 +941,9 @@ class ProjectViewSet(viewsets.ModelViewSet):
                 package.archive_build_logs()
                 package.build_error_message = ''
                 package.build_status = 'waiting_for_deps' if unbuilt_deps else 'pending'
+                package.build_target = build_target
                 package.save(update_fields=[
-                    'build_status', 'build_error_message', 'build_log', 'build_root_log', 'build_state_log',
+                    'build_status', 'build_error_message', 'build_target', 'build_log', 'build_root_log', 'build_state_log',
                     'last_build_log', 'last_build_root_log', 'last_build_state_log',
                 ])
             all_names.append(package.name)

@@ -3,6 +3,7 @@ Git operations utilities
 """
 import shutil
 import tempfile
+import hashlib
 from pathlib import Path
 from typing import List, Optional, Tuple
 import git
@@ -12,6 +13,11 @@ import logging
 from backend.core.git_auth import git_auth_env, git_environment
 
 logger = logging.getLogger(__name__)
+
+
+def project_cache_name(project_id: int, url: str) -> str:
+    digest = hashlib.sha256(url.encode('utf-8')).hexdigest()[:20]
+    return f'project-{project_id}-{digest}'
 
 
 class GitManager:
@@ -34,6 +40,7 @@ class GitManager:
         tag: Optional[str] = None,
         commit: Optional[str] = None,
         credential=None,
+        cache_name: Optional[str] = None,
     ) -> Tuple[bool, str, Optional[str]]:
         """
         Clone or update a Git repository
@@ -50,7 +57,9 @@ class GitManager:
         """
         try:
             # Generate cache directory name from URL
-            repo_name = self._get_repo_name(url)
+            repo_name = cache_name or self._get_repo_name(url)
+            if Path(repo_name).name != repo_name or repo_name in ('.', '..'):
+                raise ValueError('Invalid Git cache name')
             repo_path = self.cache_dir / repo_name
             
             # Clone or update repository
@@ -58,30 +67,20 @@ class GitManager:
                 if repo_path.exists():
                     logger.info(f"Updating repository: {url}")
                     repo = git.Repo(repo_path)
+                    if repo.remotes.origin.url != url:
+                        raise ValueError('Cached repository URL does not match the project URL')
                     
                     # Fetch latest changes
                     with repo.git.custom_environment(**env):
-                        repo.remotes.origin.fetch()
+                        repo.git.fetch('--force', '--prune', '--prune-tags', 'origin')
                 else:
                     logger.info(f"Cloning repository: {url}")
                     repo = git.Repo.clone_from(url, repo_path, env=env)
             
             # Checkout specific ref
-            ref = tag or commit or branch or 'main'
-            try:
-                repo.git.checkout(ref)
-                logger.info(f"Checked out: {ref}")
-            except GitCommandError as e:
-                # Try alternative default branch names
-                for default_branch in ['master', 'develop']:
-                    try:
-                        repo.git.checkout(default_branch)
-                        logger.info(f"Checked out default branch: {default_branch}")
-                        break
-                    except GitCommandError:
-                        continue
-                else:
-                    raise e
+            ref = f'refs/tags/{tag}' if tag else commit or f'refs/remotes/origin/{branch or "main"}'
+            repo.git.checkout('--detach', ref)
+            logger.info(f"Checked out: {ref}")
             
             return True, str(repo_path), None
         
@@ -105,7 +104,10 @@ class GitManager:
         try:
             repo = git.Repo(repo_path)
             
-            branches = [ref.name for ref in repo.refs if not ref.name.startswith('origin/')]
+            branches = [
+                ref.name.removeprefix('origin/') for ref in repo.remotes.origin.refs
+                if ref.name != 'origin/HEAD'
+            ]
             tags = [tag.name for tag in repo.tags]
             
             return branches, tags
@@ -223,7 +225,7 @@ class GitManager:
         if name.endswith('.git'):
             name = name[:-4]
         return name
-    
+
     def find_requirements_files(self, repo_path: str) -> List[str]:
         """
         Find all requirements files in a repository

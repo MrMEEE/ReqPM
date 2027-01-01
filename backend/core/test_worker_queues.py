@@ -118,6 +118,55 @@ class SeparateSlotTests(TestCase):
         self.assertEqual(package.build_status, 'pending')
         dispatch.assert_called_once_with(package.id)
 
+    def test_isolated_source_cache_is_separate_by_package_and_version(self):
+        owner = get_user_model().objects.create_user(username='source-cache', email='source-cache@example.com')
+        project = Project.objects.create(name='source-cache', owner=owner)
+        legacy = Package.objects.create(project=project, name='demo', version='1')
+        isolated = Package.objects.create(
+            project=project, name='demo', version='2', source_cache_isolated=True,
+        )
+        with tempfile.TemporaryDirectory() as root, override_settings(REQPM={**settings.REQPM, 'BUILD_DIR': root}):
+            legacy.source_directory.mkdir(parents=True)
+            (legacy.source_directory / 'demo-1.tar.gz').write_bytes(b'old')
+            self.assertTrue(legacy.source_fetched)
+            self.assertFalse(isolated.source_fetched)
+            version_two = isolated.source_directory
+            version_two.mkdir(parents=True)
+            (version_two / 'demo-2.tar.gz').write_bytes(b'new')
+            self.assertTrue(isolated.source_fetched)
+            isolated.version = '3'
+            isolated.save(update_fields=['version'])
+            self.assertNotEqual(isolated.source_directory, version_two)
+            self.assertFalse(isolated.source_fetched)
+            self.assertTrue(legacy.source_fetched)
+
+    def test_source_fetch_uses_isolated_package_directory(self):
+        owner = get_user_model().objects.create_user(username='source-fetch', email='source-fetch@example.com')
+        project = Project.objects.create(name='source-fetch', owner=owner)
+        package = Package.objects.create(
+            project=project, name='demo', version='2', source_cache_isolated=True,
+        )
+        SpecFileRevision.objects.create(package=package, content='Name: demo')
+        with tempfile.TemporaryDirectory() as root, override_settings(REQPM={**settings.REQPM, 'BUILD_DIR': root}):
+            legacy = Path(root) / 'sources' / package.name
+            legacy.mkdir(parents=True)
+            (legacy / 'demo-1.tar.gz').write_bytes(b'old')
+
+            def fetch(*, spec_file, sources_dir):
+                (Path(sources_dir) / 'demo-2.tar.gz').write_bytes(b'new')
+                return SimpleNamespace(success=True)
+
+            with patch.object(task_limiter, 'try_acquire'), \
+                    patch('backend.plugins.builders.mock.MockBuilder') as builder, \
+                    patch('backend.core.source_archives.valid_source_archive', return_value=True), \
+                    patch.object(tasks, '_ensure_spec_source0_macro', side_effect=lambda _p, revision, **_kw: revision), \
+                    patch.object(tasks, 'send_package_update'):
+                builder.return_value.fetch_sources.side_effect = fetch
+                tasks.fetch_package_source_task.run(package.id)
+            self.assertEqual(builder.return_value.fetch_sources.call_args.kwargs['sources_dir'], str(package.source_directory))
+            self.assertEqual(Path(package.source_path).read_bytes(), b'new')
+            self.assertEqual((legacy / 'demo-1.tar.gz').read_bytes(), b'old')
+
 
 class WorkerStartupResetTests(TestCase):
     def setUp(self):

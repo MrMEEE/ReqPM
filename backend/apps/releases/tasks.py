@@ -586,7 +586,8 @@ def sync_release_status(release) -> None:
 # ---------------------------------------------------------------------------
 
 @shared_task
-def start_release_build_task(release_id: int, reseed: bool = False, changelog_note: str = ''):
+def start_release_build_task(release_id: int, reseed: bool = False, changelog_note: str = '',
+                             build_target: str = 'auto'):
     """Prepare sources for the release and hand the backing package to the build pipeline."""
     from backend.apps.releases.models import Release, ReleaseBuild
     from backend.apps.packages.tasks import build_single_package_task
@@ -634,7 +635,8 @@ def start_release_build_task(release_id: int, reseed: bool = False, changelog_no
     except Exception:
         logger.warning(f"Could not clean previous build artifacts of release {release.name}", exc_info=True)
     pkg.build_status = 'pending'
-    pkg.save(update_fields=['build_status', 'updated_at'])
+    pkg.build_target = build_target
+    pkg.save(update_fields=['build_status', 'build_target', 'updated_at'])
     _notify(release)
     build_single_package_task.delay(pkg.id)
     return build.id

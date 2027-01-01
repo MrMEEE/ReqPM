@@ -9,6 +9,7 @@ import AIConversations from '../components/AIConversations';
 import DependencyBlockers, { IgnoredVersionRequirements } from '../components/DependencyBlockers';
 import PackageDependencies from '../components/PackageDependencies';
 import ConfirmDialog from '../components/ConfirmDialog';
+import BuildButton from '../components/BuildButton';
 import VersionDropdown from '../components/VersionDropdown';
 import RpmMetadata from '../components/RpmMetadata';
 import DistributionAvailability, { DistributionConversion, DistributionRefreshButton } from '../components/DistributionAvailability';
@@ -290,8 +291,8 @@ export default function PackageDetail() {
   });
 
   const buildPackageMutation = useMutation({
-    mutationFn: async () => {
-      const response = await packagesAPI.buildPackage(id);
+    mutationFn: async (target) => {
+      const response = await packagesAPI.buildPackage(id, target);
       return response.data;
     },
     onSuccess: () => {
@@ -306,8 +307,8 @@ export default function PackageDetail() {
   });
 
   const rebuildPackageMutation = useMutation({
-    mutationFn: async () => {
-      const response = await packagesAPI.rebuildPackage(id);
+    mutationFn: async (target) => {
+      const response = await packagesAPI.rebuildPackage(id, target);
       return response.data;
     },
     onSuccess: () => {
@@ -369,8 +370,8 @@ export default function PackageDetail() {
   });
 
   const fixAndRebuildMutation = useMutation({
-    mutationFn: async () => {
-      const response = await packagesAPI.fixAndRebuild(id);
+    mutationFn: async (target) => {
+      const response = await packagesAPI.fixAndRebuild(id, target);
       return response.data;
     },
     onSuccess: () => {
@@ -641,38 +642,38 @@ export default function PackageDetail() {
               Cancel
             </button>
           ) : pkg.distribution_selection?.provider ? null : pkg.build_status === 'not_built' ? (
-            <button
-              onClick={() => buildPackageMutation.mutate()}
+            <BuildButton
+              onBuild={(target) => buildPackageMutation.mutate(target)}
               disabled={!pkg.source_fetched || !specFiles?.length || buildPackageMutation.isPending}
               className="px-3 py-1.5 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 text-sm"
               title={!pkg.source_fetched ? 'Fetch source first' : !specFiles?.length ? 'Generate spec file first' : 'Build package'}
             >
               <Hammer className="h-3.5 w-3.5" />
               Build
-            </button>
+            </BuildButton>
           ) : (
-            <button
-              onClick={() => rebuildPackageMutation.mutate()}
+            <BuildButton
+              onBuild={(target) => rebuildPackageMutation.mutate(target)}
               disabled={!pkg.source_fetched || !specFiles?.length || rebuildPackageMutation.isPending || ['building', 'fixing'].includes(pkg.build_status)}
               className="px-3 py-1.5 bg-orange-600 text-white rounded-lg hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 text-sm"
               title="Rebuild package"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Rebuild
-            </button>
+            </BuildButton>
           )}
 
           {/* Fix & Rebuild */}
           {!pkg.distribution_selection?.provider && ['missing_packages', 'failed'].includes(pkg.build_status) && pkg.source_fetched && specFiles?.length > 0 && (
-            <button
-              onClick={() => fixAndRebuildMutation.mutate()}
+            <BuildButton
+              onBuild={(target) => fixAndRebuildMutation.mutate(target)}
               disabled={fixAndRebuildMutation.isPending}
               className="px-3 py-1.5 bg-teal-600 text-white rounded-lg hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 text-sm"
               title="Apply auto-fixes to spec and rebuild"
             >
               <Wrench className="h-3.5 w-3.5" />
               Fix &amp; Rebuild
-            </button>
+            </BuildButton>
           )}
 
           <button

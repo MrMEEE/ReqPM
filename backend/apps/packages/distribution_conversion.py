@@ -10,6 +10,7 @@ from pathlib import Path
 from django.conf import settings
 from django.utils import timezone
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 from backend.apps.builds.models import BuildQueue
@@ -287,7 +288,7 @@ def _mismatched_requirement(raw, name, version):
 
 
 def convert_distribution(package_id, *, provider=None, force=False, user=None, automatic=False,
-                         upgrade=False, cancel_build_ids=()):
+                         upgrade=False, cancel_build_ids=(), on_mutation_start=None):
     """Convert to a verified provider, or revert to a locally built package."""
     project_id = Package.objects.only('project_id').get(pk=package_id).project_id
     errors = []
@@ -296,6 +297,10 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
         package = Package.objects.select_for_update().select_related('project').get(pk=package_id)
         dependents = dependent_packages(package)
         if automatic:
+            if canonicalize_name(package.python_name or package.name) in {
+                canonicalize_name(name) for name in package.project.source_update_skipped
+            }:
+                raise DistributionConversionError('Source update for this package was skipped; review it manually.')
             if not package.distribution_auto_select_pending or provider is None or force:
                 raise DistributionConversionError('Package is not eligible for automatic selection.')
             if package.build_status != 'not_built' or any(
@@ -424,6 +429,8 @@ def convert_distribution(package_id, *, provider=None, force=False, user=None, a
                 'update_from_evr': selection['provider']['evr'],
             } for item in updated_providers]
 
+        if on_mutation_start is not None:
+            on_mutation_start()
         if busy:
             _cancel_conversion_builds(busy)
         invalidated, errors = invalidate_built_dependents(package, dependents, force_ids=approved_ids)

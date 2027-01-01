@@ -263,6 +263,7 @@ CELERY_TASK_ROUTES = {
 if mock_task_queue := os.getenv('MOCK_TASK_QUEUE'):
     for task in (
         'backend.apps.projects.tasks.refresh_distribution_availability_task',
+        'backend.apps.projects.tasks.prepare_source_review_task',
         'backend.apps.packages.tasks.prepare_discovered_dependency_task',
         'backend.apps.builds.tasks.cleanup_mock_roots_task',
     ):

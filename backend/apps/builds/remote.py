@@ -39,6 +39,22 @@ def online_builders():
     )
 
 
+def validate_build_target(value):
+    """Validate an explicit build destination before changing build state."""
+    if value in ('auto', 'reqpm'):
+        return value
+    if not isinstance(value, str) or not value.startswith('builder:'):
+        raise ValueError('Invalid build destination.')
+    suffix = value.partition(':')[2]
+    if not suffix.isascii() or not suffix.isdecimal() or len(suffix) > 19 or not 1 <= int(suffix) <= 2**63 - 1:
+        raise ValueError('Invalid build destination.')
+    if settings.REQPM.get('BUILD_EXECUTOR') != 'kubernetes' or not settings.REQPM.get('BUILDER_REGISTRY'):
+        raise ValueError('Remote builders are not configured.')
+    if not online_builders().filter(pk=int(suffix), slots__gt=0).exists():
+        raise ValueError('The selected remote builder is disconnected or disabled.')
+    return f'builder:{int(suffix)}'
+
+
 def online_slots():
     """Extra build capacity provided by the connected builders."""
     if not settings.REQPM.get('BUILDER_REGISTRY'):
@@ -99,20 +115,23 @@ def _failed(message, start, resource_failure=''):
     )
 
 
-def build_remotely(build_args, *, package_id, memory_limit, timeout):
+def build_remotely(build_args, *, package_id, memory_limit, timeout, requested_builder_id=None):
     """Run a ``MockBuilder.build_rpm`` call on a builder, or return None to build locally."""
     from .models import RemoteBuild
 
+    strict = requested_builder_id is not None
     if package_id is None or not settings.REQPM.get('BUILDER_REGISTRY'):
-        return None
+        return _failed('Remote builder is unavailable.', time.time(), 'builder') if strict else None
     build = None
     start = time.time()
     try:
-        if not free_slots():
+        if strict and not online_builders().filter(pk=requested_builder_id, slots__gt=0).exists():
+            return _failed('The selected remote builder is disconnected or disabled.', start, 'builder')
+        if not strict and not free_slots():
             return None
         image = builder_image()
         if not image:
-            return None
+            return _failed('The remote builder image is unavailable.', start, 'builder') if strict else None
         output_dir = Path(build_args['output_dir'])
         output_dir.mkdir(parents=True, exist_ok=True)
         # Logs of an earlier build must not be shown as this one's.
@@ -122,14 +141,18 @@ def build_remotely(build_args, *, package_id, memory_limit, timeout):
             package_id=package_id, request=build_args, image=image,
             memory_limit=str(memory_limit or ''), timeout=timeout,
             worker=os.getenv('POD_NAME', ''), worker_seen_at=timezone.now(),
+            requested_builder_id=requested_builder_id,
         )
-        return _wait(build, start)
+        result = _wait(build, start)
+        if strict and result is None:
+            return _failed('The selected remote builder did not complete the build.', start, 'builder')
+        return result
     except SoftTimeLimitExceeded:
         return _failed(f'Build timed out after {int(time.time() - start) // 60} minutes',
                        start, 'timeout')
     except Exception:
-        logger.exception('Remote build of package %s failed; building locally', package_id)
-        return None
+        logger.exception('Remote build of package %s failed', package_id)
+        return _failed('The selected remote builder failed; check worker logs.', start, 'builder') if strict else None
     finally:
         if build is not None:
             # A builder still working on it is told to stop.
@@ -147,6 +170,7 @@ def _wait(build, start):
     from .models import RemoteBuild
 
     announced = False
+    claimed_at = None
     while True:
         time.sleep(POLL_SECONDS)
         RemoteBuild.objects.filter(pk=build.pk).update(worker_seen_at=timezone.now())
@@ -155,6 +179,12 @@ def _wait(build, start):
             return _failed('Build cancelled', start)
 
         if current.status == RemoteBuild.Status.QUEUED:
+            if current.requested_builder_id:
+                if not online_builders().filter(pk=current.requested_builder_id, slots__gt=0).exists():
+                    return _failed('The selected remote builder disconnected while waiting.', start, 'builder')
+                if time.time() - start >= current.timeout:
+                    return _failed('Timed out waiting for the selected remote builder.', start, 'builder')
+                continue
             # A compare-and-delete: a builder may be claiming it right now.
             if time.time() - start >= CLAIM_TIMEOUT and RemoteBuild.objects.filter(
                 pk=build.pk, status=RemoteBuild.Status.QUEUED,
@@ -165,6 +195,7 @@ def _wait(build, start):
         name = current.builder.name if current.builder else 'removed builder'
         if not announced:
             announced = True
+            claimed_at = time.time()
             _log(build.package_id, 'info', f'Building on remote builder {name}')
         if current.status == RemoteBuild.Status.FINISHED:
             return BuildResult(**current.result)
@@ -175,5 +206,6 @@ def _wait(build, start):
             _log(build.package_id, 'warning', f'Lost contact with builder {name}')
             return None
         # The builder enforces the timeout; this covers one that does not.
-        if time.time() - start > build.timeout + CLAIM_TIMEOUT + 600:
+        deadline_start = claimed_at if build.requested_builder_id else start
+        if time.time() - deadline_start > build.timeout + CLAIM_TIMEOUT + 600:
             return _failed(f'Build timed out after {build.timeout // 60} minutes', start, 'timeout')

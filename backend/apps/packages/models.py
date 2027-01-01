@@ -118,6 +118,10 @@ class Package(models.Model):
     git_python_version = models.CharField(max_length=100, blank=True)
     git_metadata = models.JSONField(default=dict, blank=True)
     requested_extras = models.JSONField(default=list, blank=True)
+    source_cache_isolated = models.BooleanField(default=False, db_default=False)
+    source_cache_generation = models.CharField(max_length=32, blank=True, default='', db_default='')
+    source_update_spec_pending = models.BooleanField(default=False, db_default=False)
+    build_target = models.CharField(max_length=32, default='auto')
     
     # Status
     status = models.CharField(
@@ -244,7 +248,7 @@ class Package(models.Model):
     @property
     def source_fetched(self):
         """Check if source file has been downloaded."""
-        return self._existing_source_path() is not None
+        return not self.source_update_spec_pending and self._existing_source_path() is not None
 
     def _existing_source_path(self):
         from pathlib import Path
@@ -285,11 +289,15 @@ class Package(models.Model):
 
     @property
     def source_directory(self):
+        import hashlib
         from pathlib import Path
 
         root = Path(settings.REQPM['BUILD_DIR'])
         if self.git_requirement:
             return root / 'git_sources' / str(self.project_id) / str(self.pk)
+        if self.source_cache_isolated and not self.is_release:
+            version_key = hashlib.sha256(self.version.encode()).hexdigest()
+            return root / 'package_sources' / str(self.project_id) / str(self.pk) / version_key / self.source_cache_generation
         return root / 'sources' / self.name
 
 

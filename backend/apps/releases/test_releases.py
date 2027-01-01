@@ -477,8 +477,55 @@ class ReleaseStatusSyncTests(ReleaseTestBase):
         self.assertIsNotNone(stale.finished_at)
         self.assertEqual(ReleaseBuild.objects.get(id=new_id).status, ReleaseBuild.Status.BUILDING)
 
+    @patch('backend.apps.packages.tasks.build_single_package_task.delay')
+    def test_release_preparation_preserves_selected_builder(self, enqueue):
+        release = self.make_release()
+        build_id = tasks.start_release_build_task(release.id, build_target='builder:42')
+        self.assertIsNotNone(build_id)
+        release.package.refresh_from_db()
+        self.assertEqual(release.package.build_target, 'builder:42')
+        enqueue.assert_called_once_with(release.package.pk)
+
 
 class ReleaseApiTests(ReleaseTestBase):
+    @override_settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes',
+                              'BUILDER_REGISTRY': 'registry.example'})
+    @patch('backend.apps.releases.tasks.start_release_build_task.delay')
+    def test_release_build_queues_selected_builder(self, enqueue):
+        from django.utils import timezone
+        from backend.apps.builds.models import RemoteBuilder
+
+        release = self.make_release()
+        builder = RemoteBuilder.objects.create(
+            name='builder', token_hash='hash', slots=1, last_seen_at=timezone.now(),
+        )
+        self.client.force_login(self.user)
+        response = self.client.post(f'/api/releases/{release.pk}/build/', {
+            'build_target': f'builder:{builder.pk}',
+        })
+        self.assertEqual(response.status_code, 202)
+        enqueue.assert_called_once_with(release.pk, reseed=False, build_target=f'builder:{builder.pk}')
+
+    @override_settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes',
+                              'BUILDER_REGISTRY': 'registry.example'})
+    @patch('backend.apps.releases.tasks.start_release_build_task.delay')
+    def test_new_release_version_queues_selected_builder(self, enqueue):
+        from django.utils import timezone
+        from backend.apps.builds.models import RemoteBuilder
+
+        release = self.make_release()
+        builder = RemoteBuilder.objects.create(
+            name='builder', token_hash='hash', slots=1, last_seen_at=timezone.now(),
+        )
+        self.client.force_login(self.user)
+        response = self.client.post(f'/api/releases/{release.pk}/new_version/', {
+            'version': '2.0.0', 'git_ref': 'main', 'build_target': f'builder:{builder.pk}',
+        })
+        self.assertEqual(response.status_code, 202)
+        enqueue.assert_called_once_with(
+            release.pk, changelog_note='Update to 2.0.0', build_target=f'builder:{builder.pk}',
+        )
+
     def setUp(self):
         super().setUp()
         self.client = APIClient()

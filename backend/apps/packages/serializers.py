@@ -325,7 +325,7 @@ class PackageListSerializer(PackageStatusSerializer):
             'status', 'project', 'project_name',
             'dependency_count', 'spec_files_count', 'requirements_file',
             'is_direct_dependency', 'dependent_packages', 'extras',
-            'source_fetched', 'source_path',
+            'source_fetched', 'source_path', 'source_update_spec_pending',
             'build_system',
             'build_status', 'build_started_at', 'build_completed_at',
             'build_error_message', 'build_dependency_repo_url', 'analyzed_errors', 'srpm_path', 'rpm_path',
@@ -335,7 +335,7 @@ class PackageListSerializer(PackageStatusSerializer):
         read_only_fields = [
             'id', 'project_name', 'dependency_count', 'spec_files_count',
             'git_requirement', 'git_commit', 'git_python_version',
-            'dependent_packages', 'extras', 'source_fetched', 'source_path',
+            'dependent_packages', 'extras', 'source_fetched', 'source_path', 'source_update_spec_pending',
             'build_status', 'build_started_at', 'build_completed_at',
             'build_dependency_repo_url', 'srpm_path', 'rpm_path', 'created_at', 'updated_at', 'last_built_at'
         ]
@@ -454,7 +454,7 @@ class PackageDetailSerializer(PackageStatusSerializer):
             'status', 'build_order', 'summary', 'description', 'license', 'homepage',
             'build_system', 'autofix_enabled',
             'build_status', 'build_error_message', 'analyzed_errors',
-            'source_fetched', 'has_build_log', 'dependency_blockers', 'status_detail',
+            'source_fetched', 'source_update_spec_pending', 'has_build_log', 'dependency_blockers', 'status_detail',
             'ignored_version_requirements', 'rpm_metadata', 'rpm_metadata_error',
             'project', 'project_name', 'dependencies', 'builds',
             'spec_files', 'extras', 'latest_spec',
@@ -465,7 +465,7 @@ class PackageDetailSerializer(PackageStatusSerializer):
             'git_requirement', 'git_commit', 'git_python_version', 'git_build_sources',
             'spec_files', 'extras', 'latest_spec', 'created_at', 'updated_at',
             'build_status', 'build_error_message', 'analyzed_errors',
-            'source_fetched', 'has_build_log', 'rpm_metadata', 'rpm_metadata_error',
+            'source_fetched', 'source_update_spec_pending', 'has_build_log', 'rpm_metadata', 'rpm_metadata_error',
         ]
     
     def get_has_build_log(self, obj):

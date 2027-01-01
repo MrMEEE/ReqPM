@@ -83,6 +83,40 @@ curl -H "Authorization: Bearer YOUR_TOKEN" \
 }
 ```
 
+#### Preview changes from source
+
+`POST /api/projects/{id}/source-review/` starts an asynchronous, read-only review
+and returns a `review_id`. Poll `GET /api/projects/{id}/source-review/{review_id}/`
+for `pending`, `ready`, or `failed`. Reviews are private to the requester and
+expire after one hour. A review returns HTTP 409 if project state changed after
+preparation. Local `-r` / `--requirement` includes are read relative to the
+containing file; missing files, cycles, and paths outside the repository fail
+the review.
+
+The project page's **Update Source** button displays this preview and offers
+compatible distribution packages or local builds for each accepted package.
+`POST /api/projects/{id}/source-review/{review_id}/apply/` accepts:
+
+```json
+{
+  "decisions": {"package-name": true},
+  "providers": {"package-name": null}
+}
+```
+
+Use `null` for a local build. A distribution provider is identified by the exact
+provider object returned in that review. Reviews are revalidated on apply.
+For a Git-to-PyPI transition, the review identifies the current Git commit and
+the proposed PyPI version. Accepting switches sources and invalidates affected
+builds; skipping retains the Git source until a later review accepts the change.
+The PyPI release identity, source distribution and enabled extras must be
+verifiable, and dependencies that still specify a direct source URL must first
+be updated. If these checks fail, the transition cannot be accepted and the
+Git source can be retained.
+Builds wait for the full dependency graph to be recalculated after a switch.
+If resolution fails or a worker stops, use **Retry dependency resolution** on
+the project page; builds remain paused until resolution succeeds.
+
 ### 3. View Discovered Packages
 
 ```bash

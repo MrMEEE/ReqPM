@@ -96,7 +96,7 @@ class ProjectDetailSerializer(serializers.ModelSerializer):
             'id', 'name', 'description', 'git_url', 'branch', 'tag',
             'git_commit', 'requirements_files', 'build_version', 'python_version',
             'rhel_version',
-            'status', 'status_message', 'owner',
+            'status', 'status_message', 'source_update_graph_pending', 'owner',
             'git_ssh_key', 'git_api_token', 'git_credential',
             'spec_repo_url', 'spec_repo_ssh_key', 'spec_repo_api_token',
             'parallel_builds', 'build_repositories', 'enable_epel',
@@ -105,7 +105,7 @@ class ProjectDetailSerializer(serializers.ModelSerializer):
             'created_at', 'updated_at', 'last_build_at'
         ]
         read_only_fields = [
-            'id', 'git_commit', 'status', 'status_message', 'owner',
+            'id', 'git_commit', 'status', 'status_message', 'source_update_graph_pending', 'owner',
             'branches', 'build_configs', 'collaborators',
             'package_count', 'build_count',
             'created_at', 'updated_at', 'last_build_at'

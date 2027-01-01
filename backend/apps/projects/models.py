@@ -44,6 +44,8 @@ class Project(models.Model):
         default=list,
         help_text=_('List of requirements file paths in repo, e.g., ["requirements.txt", "requirements/base.txt"]')
     )
+    source_update_skipped = models.JSONField(default=list, blank=True)
+    source_update_graph_pending = models.BooleanField(default=False, db_default=False)
     build_version = models.CharField(max_length=50)
     python_version = models.CharField(
         max_length=10,

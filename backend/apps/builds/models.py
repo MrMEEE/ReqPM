@@ -277,6 +277,7 @@ class RemoteBuild(models.Model):
         CANCELLED = 'cancelled', _('Cancelled')
 
     package_id = models.IntegerField(db_index=True)
+    requested_builder_id = models.PositiveIntegerField(null=True, blank=True)
     builder = models.ForeignKey(
         RemoteBuilder, on_delete=models.SET_NULL, null=True, blank=True, related_name='builds',
     )

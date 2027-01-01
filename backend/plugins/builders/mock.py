@@ -811,18 +811,25 @@ class MockBuilder(BaseBuilder):
         Uses --no-clean to reuse the bootstrap chroot (which is shared).
         """
         package_id = kwargs.pop('package_id', None)
+        build_target = kwargs.pop('build_target', 'auto')
         if self.executor == 'kubernetes':
             from backend.apps.builds.remote import build_remotely
             from .pod import build_rpm_in_pod
             build_args = {'srpm_path': srpm_path, 'target': target, 'arch': arch,
                           'output_dir': output_dir, **kwargs}
             # A connected builder machine takes precedence over a build pod.
-            result = build_remotely(
-                build_args, package_id=package_id,
-                memory_limit=self.pod_memory_limit, timeout=self.build_timeout,
-            )
-            if result is not None:
-                return result
+            if build_target != 'reqpm':
+                requested_builder_id = int(build_target.split(':', 1)[1]) if build_target.startswith('builder:') else None
+                result = build_remotely(
+                    build_args, package_id=package_id,
+                    memory_limit=self.pod_memory_limit, timeout=self.build_timeout,
+                    requested_builder_id=requested_builder_id,
+                )
+                if result is not None:
+                    return result
+                if requested_builder_id is not None:
+                    return BuildResult(success=False, error_message='The selected remote builder could not run the build.',
+                                       resource_failure='builder')
             return build_rpm_in_pod(
                 build_args,
                 memory_limit=self.pod_memory_limit,
@@ -833,6 +840,9 @@ class MockBuilder(BaseBuilder):
                 disk_limit=self.pod_disk_limit,
             )
 
+        if build_target.startswith('builder:'):
+            return BuildResult(success=False, error_message='Remote builders are not supported by this executor.',
+                               resource_failure='builder')
         start_time = time.time()
         
         # Ensure GPG keys are up to date before building

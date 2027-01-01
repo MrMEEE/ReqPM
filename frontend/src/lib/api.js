@@ -105,6 +105,10 @@ export const projectsAPI = {
   update: (id, data) => api.patch(`/projects/${id}/`, data),
   delete: (id) => api.delete(`/projects/${id}/`),
   sync: (id) => api.post(`/projects/${id}/sync/`),
+  startSourceReview: (id) => api.post(`/projects/${id}/source-review/`),
+  sourceReview: (id, reviewId) => api.get(`/projects/${id}/source-review/${reviewId}/`),
+  applySourceReview: (id, reviewId, decisions, providers) =>
+    api.post(`/projects/${id}/source-review/${reviewId}/apply/`, { decisions, providers }),
   analyze: (id) => api.post(`/projects/${id}/analyze/`),
   resolveDependencies: (id) => api.post(`/projects/${id}/resolve_dependencies/`),
   generateSpecs: (id) => api.post(`/projects/${id}/generate_specs/`),
@@ -127,7 +131,7 @@ export const projectsAPI = {
   reviewUnusedDependencies: (id, data) => api.post(`/projects/${id}/review-unused-dependencies/`, data),
   applyDependencyCycleFix: (id, data) => api.post(`/projects/${id}/apply-dependency-cycle-fix/`, data),
   fetchAllSources: (id) => api.post(`/projects/${id}/fetch-all-sources/`),
-  buildAllPackages: (id) => api.post(`/projects/${id}/build-all-packages/`),
+  buildAllPackages: (id, buildTarget = 'auto') => api.post(`/projects/${id}/build-all-packages/`, { build_target: buildTarget }),
 };
 
 // Packages API
@@ -160,9 +164,9 @@ export const packagesAPI = {
   setAutofix: (id, enabled) => api.patch(`/packages/${id}/set-autofix/`, { enabled }),
   changeBuildSystem: (id, buildSystem) => api.patch(`/packages/${id}/change-build-system/`, { build_system: buildSystem }),
   convertDistribution: (id, data) => api.post(`/packages/${id}/convert-distribution/`, data),
-  buildPackage: (id) => api.post(`/packages/${id}/build_package/`),
-  rebuildPackage: (id) => api.post(`/packages/${id}/rebuild_package/`),
-  fixAndRebuild: (id) => api.post(`/packages/${id}/fix_and_rebuild/`),
+  buildPackage: (id, buildTarget = 'auto') => api.post(`/packages/${id}/build_package/`, { build_target: buildTarget }),
+  rebuildPackage: (id, buildTarget = 'auto') => api.post(`/packages/${id}/rebuild_package/`, { build_target: buildTarget }),
+  fixAndRebuild: (id, buildTarget = 'auto') => api.post(`/packages/${id}/fix_and_rebuild/`, { build_target: buildTarget }),
   ignoreVersionRequirement: (id, dependency) =>
     api.post(`/packages/${id}/ignore-version-requirement/`, { dependency }),
   restoreVersionRequirement: (id, dependency) =>
@@ -282,6 +286,7 @@ export const settingsAPI = {
 
 // Builder machines API (administrators only)
 export const buildersAPI = {
+  connected: () => api.get('/builders/connected/'),
   list: () => api.get('/builders/'),
   info: () => api.get('/builders/info/'),
   create: (name) => api.post('/builders/', { name }),

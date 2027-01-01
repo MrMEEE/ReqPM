@@ -233,8 +233,21 @@ def log_package(package_id: int, level: str, message: str):
         logger.error(f"Failed to create package log: {e}")
 
 
+def _source_update_skipped(package):
+    from packaging.utils import canonicalize_name
+    from backend.apps.projects.models import Project
+
+    skipped = Project.objects.values_list('source_update_skipped', flat=True).get(pk=package.project_id)
+    return canonicalize_name(package.python_name or package.name) in {
+        canonicalize_name(name) for name in skipped
+    }
+
+
 @shared_task(bind=True, max_retries=3)
-def generate_spec_file_task(self, package_id: int, force: bool = False, auto_build: bool = False, auto_fetch: bool = True):
+def generate_spec_file_task(
+    self, package_id: int, force: bool = False, auto_build: bool = False, auto_fetch: bool = True,
+    respect_source_skips: bool = False,
+):
     """
     Generate RPM spec file for a package
     
@@ -245,6 +258,17 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
         auto_fetch: If True (default), automatically fetch sources after spec generation
     """
     from backend.apps.builds.concurrency import task_limiter
+
+    def defer_for_source_graph():
+        logger.info('Deferring spec generation until source dependency resolution: %s', package_id)
+        generate_spec_file_task.apply_async(
+            args=[package_id],
+            kwargs={
+                'force': force, 'auto_build': auto_build, 'auto_fetch': auto_fetch,
+                'respect_source_skips': respect_source_skips,
+            },
+            countdown=30,
+        )
     
     try:
         # Acquire job slot with concurrency limiting
@@ -254,7 +278,14 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
             from backend.apps.packages.version_invalidation import lock_project_builds
             
             package = Package.objects.get(id=package_id)
+            if package.project.source_update_graph_pending:
+                defer_for_source_graph()
+                return
+            if respect_source_skips and _source_update_skipped(package):
+                logger.info("Skipping automatic spec generation for deferred source update: %s", package_id)
+                return
             initial_version = package.version
+            initial_source_generation = package.source_cache_generation
             from backend.apps.projects.cleanup_review import package_cleanup_pending
             if package_cleanup_pending(package):
                 logger.info("Skipping spec generation pending package removal: %s", package_id)
@@ -268,7 +299,7 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
                 return
             
             # Check if spec file already exists
-            if not force and SpecFileRevision.objects.filter(package=package).exists():
+            if not force and not package.source_update_spec_pending and SpecFileRevision.objects.filter(package=package).exists():
                 logger.info(f"Spec file already exists for package {package_id}")
                 log_package(package_id, 'info', "Spec file already exists, skipping generation")
                 return
@@ -277,16 +308,34 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
                 from backend.core.git_spec import generate_git_spec
                 if not package.git_commit or not package.git_metadata:
                     raise ValueError('Git source metadata has not been prepared; fetch sources first')
+                initial_git_commit = package.git_commit
+                initial_git_requirement = package.git_requirement
+                initial_git_metadata = package.git_metadata
+                initial_extras = sorted(package.enabled_extras)
                 content = generate_git_spec(
-                    package.name, package.git_commit, package.git_metadata, package.enabled_extras,
+                    package.name, initial_git_commit, initial_git_metadata, initial_extras,
                 )
-                SpecFileRevision.objects.create(
-                    package=package, content=content,
-                    commit_message=f'Git source {package.git_commit}',
-                )
-                package.status = 'ready'
-                package.status_message = f'Git spec generated for commit {package.git_commit}'
-                package.save(update_fields=['status', 'status_message'])
+                with lock_project_builds(package.project_id):
+                    package.refresh_from_db()
+                    if package.project.source_update_graph_pending:
+                        defer_for_source_graph()
+                        return
+                    if (
+                        package.distribution_selection or package.git_requirement != initial_git_requirement
+                        or package.git_commit != initial_git_commit or package.git_metadata != initial_git_metadata
+                        or sorted(package.enabled_extras) != initial_extras
+                        or (respect_source_skips and _source_update_skipped(package))
+                    ):
+                        logger.info("Skipping superseded Git spec generation for package %s", package_id)
+                        return
+                    SpecFileRevision.objects.create(
+                        package=package, content=content,
+                        commit_message=f'Git source {package.git_commit}',
+                    )
+                    package.status = 'ready'
+                    package.status_message = f'Git spec generated for commit {package.git_commit}'
+                    package.source_update_spec_pending = False
+                    package.save(update_fields=['status', 'status_message', 'source_update_spec_pending'])
                 send_package_update(package_id)
                 log_package(package_id, 'info', package.status_message)
                 if auto_fetch and not package.source_fetched:
@@ -318,9 +367,27 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
             
             with lock_project_builds(package.project_id):
                 package.refresh_from_db()
-                if package.distribution_selection or package.version != initial_version:
+                if package.project.source_update_graph_pending:
+                    defer_for_source_graph()
+                    return
+                if (
+                    package.distribution_selection or package.version != initial_version
+                    or package.source_cache_generation != initial_source_generation
+                    or (respect_source_skips and _source_update_skipped(package))
+                ):
                     logger.info("Skipping superseded spec generation for package %s", package_id)
                     return
+                if initial_version:
+                    from packaging.version import InvalidVersion, Version
+                    try:
+                        same_version = Version(pkg_info.version) == Version(initial_version)
+                    except InvalidVersion:
+                        same_version = pkg_info.version == initial_version
+                    if not same_version:
+                        message = f'PyPI returned version {pkg_info.version} instead of {initial_version}.'
+                        log_package(package_id, 'error', message)
+                        logger.error('%s Package %s', message, package_id)
+                        return
                 if not package.version and pkg_info.version:
                     package.version = pkg_info.version
                     package.save(update_fields=['version'])
@@ -344,7 +411,15 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
                 build_system = pypi_client.detect_build_system(package.name, pkg_info.version)
                 with lock_project_builds(package.project_id):
                     package.refresh_from_db()
-                    if package.distribution_selection or package.version != generation_version:
+                    if package.project.source_update_graph_pending:
+                        defer_for_source_graph()
+                        return
+                    if (
+                        package.distribution_selection or package.version != generation_version
+                        or package.source_cache_generation != initial_source_generation
+                        or package.project.python_version != python_version
+                        or (respect_source_skips and _source_update_skipped(package))
+                    ):
                         logger.info("Skipping superseded spec generation for package %s", package_id)
                         return
                     if package.build_system == 'unknown':
@@ -377,7 +452,15 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
             from backend.core.spec_generator import ensure_enabled_extras
             with lock_project_builds(package.project_id):
                 package.refresh_from_db()
-                if package.distribution_selection or package.version != generation_version:
+                if package.project.source_update_graph_pending:
+                    defer_for_source_graph()
+                    return
+                if (
+                    package.distribution_selection or package.version != generation_version
+                    or package.source_cache_generation != initial_source_generation
+                    or package.project.python_version != python_version
+                    or (respect_source_skips and _source_update_skipped(package))
+                ):
                     logger.info("Skipping superseded spec generation for package %s", package_id)
                     return
                 spec_content = ensure_enabled_extras(
@@ -391,7 +474,8 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
                 )
                 package.status = 'ready'
                 package.status_message = f"Spec file generated for version {pkg_info.version}"
-                package.save(update_fields=['status', 'status_message'])
+                package.source_update_spec_pending = False
+                package.save(update_fields=['status', 'status_message', 'source_update_spec_pending'])
             
             # Send WebSocket update
             send_package_update(package_id)
@@ -403,7 +487,10 @@ def generate_spec_file_task(self, package_id: int, force: bool = False, auto_bui
             # Automatically sync extras from PyPI after spec generation
             log_package(package_id, 'debug', f"Syncing package extras from PyPI...")
             try:
-                sync_package_extras_task.delay(package_id)
+                if respect_source_skips:
+                    sync_package_extras_task.delay(package_id, respect_source_skips=True)
+                else:
+                    sync_package_extras_task.delay(package_id)
                 log_package(package_id, 'debug', f"Extras sync task queued")
             except Exception as sync_error:
                 logger.warning(f"Failed to queue extras sync for package {package_id}: {sync_error}")
@@ -479,7 +566,7 @@ def update_package_metadata_task(self, package_id: int):
 
 
 @shared_task(bind=True, max_retries=3)
-def sync_package_extras_task(self, package_id: int):
+def sync_package_extras_task(self, package_id: int, respect_source_skips: bool = False):
     """
     Sync package extras from PyPI metadata
     
@@ -494,13 +581,26 @@ def sync_package_extras_task(self, package_id: int):
         import requests
         
         package = Package.objects.get(id=package_id)
+        if respect_source_skips and _source_update_skipped(package):
+            logger.info("Skipping automatic extras sync for deferred source update: %s", package_id)
+            return
+        initial_source = (package.version, package.git_requirement, package.source_cache_generation)
+        from backend.apps.packages.version_invalidation import lock_project_builds
         if package.git_requirement:
-            if not package.git_commit or not package.git_metadata:
-                raise ValueError('Git source metadata has not been prepared')
-            for name, dependencies in package.git_metadata['extras'].items():
-                extra, _ = PackageExtra.objects.get_or_create(package=package, name=name)
-                extra.dependencies = ', '.join(dependencies)
-                extra.save(update_fields=['dependencies'])
+            with lock_project_builds(package.project_id):
+                package.refresh_from_db()
+                if (
+                    (respect_source_skips and _source_update_skipped(package))
+                    or (package.version, package.git_requirement, package.source_cache_generation) != initial_source
+                ):
+                    logger.info("Skipping superseded extras sync for package %s", package_id)
+                    return
+                if not package.git_commit or not package.git_metadata:
+                    raise ValueError('Git source metadata has not been prepared')
+                for name, dependencies in package.git_metadata['extras'].items():
+                    extra, _ = PackageExtra.objects.get_or_create(package=package, name=name)
+                    extra.dependencies = ', '.join(dependencies)
+                    extra.save(update_fields=['dependencies'])
             log_package(package_id, 'info', f'Extras synchronized from Git commit {package.git_commit}')
             return
         log_package(package_id, 'info', f"Syncing extras from PyPI...")
@@ -519,46 +619,49 @@ def sync_package_extras_task(self, package_id: int):
         extras_data = _extract_extras_from_pypi_info(info)
         from packaging.utils import canonicalize_name
         normalized_extras = {canonicalize_name(name): dependencies for name, dependencies in extras_data.items()}
-        requested = {canonicalize_name(name) for name in package.requested_extras}
-        missing_requested = requested - set(normalized_extras)
-        if missing_requested:
-            raise ValueError(f"PyPI metadata does not define requested extras: {', '.join(sorted(missing_requested))}")
         extras_data = normalized_extras
-        
-        # Create or update PackageExtra records
-        created_count = 0
-        updated_count = 0
-        existing_by_name = {}
-        for extra in PackageExtra.objects.filter(package=package):
-            name = canonicalize_name(extra.name)
-            if name in existing_by_name:
-                raise ValueError(f'Conflicting existing extras: {name}')
-            existing_by_name[name] = extra
-        
-        for extra_name, dependencies in extras_data.items():
-            deps_str = ', '.join(dependencies) if dependencies else ''
-            extra = existing_by_name.get(extra_name)
-            if extra is None:
-                PackageExtra.objects.create(package=package, name=extra_name, dependencies=deps_str)
-                created_count += 1
-                log_package(package_id, 'debug', f"Created extra: {extra_name}")
-            else:
-                # Update dependencies if changed
-                if extra.dependencies != deps_str or extra.name != extra_name:
+
+        with lock_project_builds(package.project_id):
+            package.refresh_from_db()
+            if (
+                (respect_source_skips and _source_update_skipped(package))
+                or (package.version, package.git_requirement, package.source_cache_generation) != initial_source
+            ):
+                logger.info("Skipping superseded extras sync for package %s", package_id)
+                return
+            requested = {canonicalize_name(name) for name in package.requested_extras}
+            missing_requested = requested - set(extras_data)
+            if missing_requested:
+                raise ValueError(f"PyPI metadata does not define requested extras: {', '.join(sorted(missing_requested))}")
+            created_count = 0
+            updated_count = 0
+            existing_by_name = {}
+            for extra in PackageExtra.objects.filter(package=package):
+                name = canonicalize_name(extra.name)
+                if name in existing_by_name:
+                    raise ValueError(f'Conflicting existing extras: {name}')
+                existing_by_name[name] = extra
+
+            for extra_name, dependencies in extras_data.items():
+                deps_str = ', '.join(dependencies) if dependencies else ''
+                extra = existing_by_name.get(extra_name)
+                if extra is None:
+                    PackageExtra.objects.create(package=package, name=extra_name, dependencies=deps_str)
+                    created_count += 1
+                    log_package(package_id, 'debug', f"Created extra: {extra_name}")
+                elif extra.dependencies != deps_str or extra.name != extra_name:
                     extra.name = extra_name
                     extra.dependencies = deps_str
                     extra.save()
                     updated_count += 1
                     log_package(package_id, 'debug', f"Updated extra: {extra_name}")
-        
-        # Remove extras that no longer exist in PyPI
-        existing_extras = PackageExtra.objects.filter(package=package)
-        deleted_count = 0
-        for extra in existing_extras:
-            if canonicalize_name(extra.name) not in extras_data:
-                extra.delete()
-                deleted_count += 1
-                log_package(package_id, 'debug', f"Removed extra: {extra.name}")
+
+            deleted_count = 0
+            for extra in PackageExtra.objects.filter(package=package):
+                if canonicalize_name(extra.name) not in extras_data:
+                    extra.delete()
+                    deleted_count += 1
+                    log_package(package_id, 'debug', f"Removed extra: {extra.name}")
 
         cleanup = None
         if created_count > 0 or deleted_count > 0:
@@ -574,7 +677,10 @@ def sync_package_extras_task(self, package_id: int):
                 if not package.distribution_selection:
                     cleanup = wipe_package_artifacts_for_rebuild(package, reason='sync-extras-added-removed')
                     reset_package_build_state(package)
-                    generate_spec_file_task.delay(package.id, force=True)
+                    if respect_source_skips:
+                        generate_spec_file_task.delay(package.id, force=True, respect_source_skips=True)
+                    else:
+                        generate_spec_file_task.delay(package.id, force=True)
             resolve_dependencies_task.delay(package.project.id)
         
         log_message = f"Synced extras: {created_count} created, {updated_count} updated, {deleted_count} removed"
@@ -697,7 +803,9 @@ def scan_packages_for_missing_extras_task(self, project_id: int | None = None):
 
 
 @shared_task
-def generate_all_spec_files_task(project_id: int, only_missing: bool = False):
+def generate_all_spec_files_task(
+    project_id: int, only_missing: bool = False, exclude_names=None, respect_source_skips: bool = False,
+):
     """
     Generate spec files for all packages in a project
     
@@ -710,6 +818,18 @@ def generate_all_spec_files_task(project_id: int, only_missing: bool = False):
     from backend.apps.projects.models import ProjectLog
     
     packages = Package.objects.filter(project_id=project_id).exclude_releases()
+    if respect_source_skips:
+        from backend.apps.projects.models import Project
+        excluded_now = Project.objects.values_list('source_update_skipped', flat=True).get(pk=project_id)
+        exclude_names = [*(exclude_names or []), *excluded_now]
+    if exclude_names:
+        from packaging.utils import canonicalize_name
+        excluded = {canonicalize_name(name) for name in exclude_names}
+        ids = [
+            pk for pk, name, python_name in packages.values_list('pk', 'name', 'python_name')
+            if canonicalize_name(python_name or name) in excluded
+        ]
+        packages = packages.exclude(pk__in=ids)
     if only_missing:
         packages = packages.filter(spec_revisions__isnull=True).distinct()
     
@@ -721,7 +841,12 @@ def generate_all_spec_files_task(project_id: int, only_missing: bool = False):
     
     for package in packages:
         # Force regeneration to update existing specs; don't auto-fetch (sources already present)
-        generate_spec_file_task.delay(package.id, force=True, auto_fetch=False)
+        if respect_source_skips:
+            generate_spec_file_task.delay(
+                package.id, force=True, auto_fetch=False, respect_source_skips=True,
+            )
+        else:
+            generate_spec_file_task.delay(package.id, force=True, auto_fetch=False)
     
     logger.info(f"Triggered spec file generation for {packages.count()} packages in project {project_id}")
 
@@ -782,6 +907,11 @@ def fetch_package_source_task(self, package_id: int, auto_build: bool = False):
             if package.distribution_selection:
                 logger.info("Skipping source fetch for distribution package %s", package_id)
                 return
+            if package.source_update_spec_pending:
+                message = 'Source update requires a new spec before fetching sources.'
+                log_package(package_id, 'warning', message)
+                logger.warning('%s Package %s', message, package_id)
+                return
             if package.is_release:
                 from backend.apps.releases.tasks import prepare_release_sources_task
                 prepare_release_sources_task.delay(package_id=package_id, auto_build=auto_build)
@@ -815,7 +945,7 @@ def fetch_package_source_task(self, package_id: int, auto_build: bool = False):
             log_package(package_id, 'info', f"Starting source fetching...")
             
             # Prepare directory for sources
-            sources_dir = Path(settings.REQPM['BUILD_DIR']) / 'sources' / package.name
+            sources_dir = package.source_directory
             sources_dir.mkdir(parents=True, exist_ok=True)
             
             # Write spec file temporarily
@@ -968,7 +1098,25 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             from backend.apps.projects.cleanup_review import package_cleanup_pending
             project_id = Package.objects.values_list('project_id', flat=True).get(pk=package_id)
             with lock_project_builds(project_id):
+                from django.core.cache import cache
+                from backend.apps.projects.source_update import source_review_apply_lock_key
+                if cache.get(source_review_apply_lock_key(project_id)):
+                    logger.info('Deferring package build %s while a source update is applying.', package_id)
+                    build_single_package_task.apply_async(
+                        args=[package_id],
+                        kwargs={'slot_wait': True, 'autofix_token': autofix_token},
+                        countdown=30,
+                    )
+                    return
                 package = Package.objects.get(pk=package_id)
+                if package.project.source_update_graph_pending:
+                    logger.info('Deferring build %s until source dependency resolution.', package_id)
+                    build_single_package_task.apply_async(
+                        args=[package_id],
+                        kwargs={'slot_wait': True, 'autofix_token': autofix_token},
+                        countdown=30,
+                    )
+                    return
                 if package_cleanup_pending(package):
                     logger.info("Ignoring build pending package removal: %s", package_id)
                     build_single_package_task.apply_async(
@@ -976,6 +1124,16 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                         kwargs={'slot_wait': True, 'autofix_token': autofix_token},
                         countdown=30,
                     )
+                    return
+                if package.source_update_spec_pending:
+                    message = 'Source update requires a new spec before building.'
+                    if package.build_status in _SLOT_WAIT_STATUSES:
+                        package.build_status = 'failed'
+                        package.build_error_message = message
+                        package.save(update_fields=['build_status', 'build_error_message'])
+                        log_package(package_id, 'error', message)
+                        send_package_update(package_id)
+                    logger.warning('%s Package %s', message, package_id)
                     return
             if package.distribution_selection:
                 logger.info("Ignoring build for distribution-provided package %s", package_id)
@@ -1013,12 +1171,32 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
             previous_git_commit = package.git_commit
             with lock_project_builds(project.id):
                 package.refresh_from_db()
+                from django.core.cache import cache
+                from backend.apps.projects.source_update import source_review_apply_lock_key
+                if (
+                    package.project.source_update_graph_pending
+                    or cache.get(source_review_apply_lock_key(project.id))
+                ):
+                    build_single_package_task.apply_async(
+                        args=[package_id],
+                        kwargs={'slot_wait': True, 'autofix_token': autofix_token},
+                        countdown=30,
+                    )
+                    return
                 if package_cleanup_pending(package):
                     build_single_package_task.apply_async(
                         args=[package_id],
                         kwargs={'slot_wait': True, 'autofix_token': autofix_token},
                         countdown=30,
                     )
+                    return
+                if package.source_update_spec_pending:
+                    message = 'Source update requires a new spec before building.'
+                    package.build_status = 'failed'
+                    package.build_error_message = message
+                    package.save(update_fields=['build_status', 'build_error_message'])
+                    log_package(package_id, 'error', message)
+                    send_package_update(package_id)
                     return
                 if (
                     package.version != previous_version
@@ -1475,6 +1653,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                 enable_network=_release_network,
                 prefer_local_repo=package.is_release,
                 external_repositories=project.build_repositories,
+                **({'build_target': package.build_target} if package.build_target != 'auto' else {}),
             )
             
             # Fixer loop — keep applying rule-based and AI fixes until the build
@@ -1638,6 +1817,7 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                     enable_network=_release_network,
                     prefer_local_repo=package.is_release,
                     external_repositories=project.build_repositories,
+                    **({'build_target': package.build_target} if package.build_target != 'auto' else {}),
                 )
                 if not rpm_result.success:
                     logger.warning(f"RPM build still failed after auto-fix attempt {_fix_attempt} for {package.name}")
@@ -1817,6 +1997,9 @@ def _resource_failure_error(result) -> dict:
     elif result.resource_failure == 'disk':
         category = 'Out of Disk Space'
         suggestion = 'Raise BUILD_POD_DISK_LIMIT or free disk space on the node and rebuild.'
+    elif result.resource_failure == 'builder':
+        category = 'Builder Unavailable'
+        suggestion = 'Check the selected build machine or choose another destination and rebuild.'
     else:
         category = 'Build Timeout'
         suggestion = 'Raise BUILD_TIMEOUT_SECONDS or the build CPU limit and rebuild.'

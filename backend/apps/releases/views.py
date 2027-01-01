@@ -117,6 +117,11 @@ class ReleaseViewSet(viewsets.ModelViewSet):
     def build(self, request, pk=None):
         """POST /api/releases/{id}/build/  body: {"reseed": bool}"""
         release = self.get_object()
+        from backend.apps.builds.remote import validate_build_target
+        try:
+            build_target = validate_build_target(request.data.get('build_target', 'auto'))
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         if self._is_busy(release) or release.tests.filter(active=True).exists():
             return Response({'detail': 'A build of this release is already in progress.'},
                             status=status.HTTP_409_CONFLICT)
@@ -124,7 +129,10 @@ class ReleaseViewSet(viewsets.ModelViewSet):
         release.status = Release.Status.PREPARING
         release.status_message = ''
         release.save(update_fields=['status', 'status_message', 'updated_at'])
-        release_tasks.start_release_build_task.delay(release.id, reseed=reseed)
+        if build_target == 'auto':
+            release_tasks.start_release_build_task.delay(release.id, reseed=reseed)
+        else:
+            release_tasks.start_release_build_task.delay(release.id, reseed=reseed, build_target=build_target)
         return Response({'detail': 'Release build queued', 'status': release.status},
                         status=status.HTTP_202_ACCEPTED)
 
@@ -132,6 +140,11 @@ class ReleaseViewSet(viewsets.ModelViewSet):
     def new_version(self, request, pk=None):
         """POST /api/releases/{id}/new_version/  body: {"version": "...", "git_ref": "..."}"""
         release = self.get_object()
+        from backend.apps.builds.remote import validate_build_target
+        try:
+            build_target = validate_build_target(request.data.get('build_target', 'auto'))
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         if self._is_busy(release) or release.tests.filter(active=True).exists():
             return Response({'detail': 'A build of this release is already in progress.'},
                             status=status.HTTP_409_CONFLICT)
@@ -144,9 +157,10 @@ class ReleaseViewSet(viewsets.ModelViewSet):
         release.status_message = ''
         release.save(update_fields=['version', 'git_ref', 'status', 'status_message', 'updated_at'])
         release_tasks.ensure_release_package(release)
-        release_tasks.start_release_build_task.delay(
-            release.id, changelog_note=f"Update to {version}",
-        )
+        options = {'changelog_note': f"Update to {version}"}
+        if build_target != 'auto':
+            options['build_target'] = build_target
+        release_tasks.start_release_build_task.delay(release.id, **options)
         return Response(ReleaseSerializer(release, context={'request': request}).data,
                         status=status.HTTP_202_ACCEPTED)
 

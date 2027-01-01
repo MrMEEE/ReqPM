@@ -863,6 +863,21 @@ class BuildDependencyRoutingTests(TestCase):
         self.ai_queue.assert_not_called()
         self.queue.assert_not_called()
 
+    def test_selected_builder_failure_does_not_run_spec_fixers(self):
+        self.package.build_target = 'builder:42'
+        self.package.save(update_fields=['build_target'])
+        self.builder.build_rpm.return_value = BuildResult(
+            success=False, error_message='Builder disconnected', resource_failure='builder',
+        )
+
+        self.run_build()
+
+        self.assertEqual(self.builder.build_rpm.call_args.kwargs['build_target'], 'builder:42')
+        self.assertEqual(self.package.build_status, 'failed')
+        self.assertEqual(self.package.analyzed_errors[0]['category'], 'Builder Unavailable')
+        self.fixer_round.assert_not_called()
+        self.ai_queue.assert_not_called()
+
     def test_packaging_failure_still_runs_spec_fixers(self):
         self.builder.build_rpm.return_value = BuildResult(
             success=False, log_output=self.packaging_log, error_message='file missing',

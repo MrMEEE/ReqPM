@@ -147,6 +147,12 @@ def build_package_task(self, build_queue_id: int):
                 from backend.apps.packages.version_invalidation import lock_project_builds
                 with lock_project_builds(queue_item.package.project_id):
                     queue_item.refresh_from_db()
+                    from django.core.cache import cache
+                    from backend.apps.projects.source_update import source_review_apply_lock_key
+                    if cache.get(source_review_apply_lock_key(queue_item.package.project_id)):
+                        logger.info('Deferring queued build %s while a source update is applying.', build_queue_id)
+                        build_package_task.apply_async(args=[build_queue_id], countdown=30)
+                        return
                     from backend.apps.projects.cleanup_review import package_cleanup_pending
                     if package_cleanup_pending(queue_item.package):
                         logger.info("Ignoring queued build pending package removal: %s", build_queue_id)
@@ -157,6 +163,19 @@ def build_package_task(self, build_queue_id: int):
                         return
                     package = queue_item.package
                     package.refresh_from_db()
+                    if package.project.source_update_graph_pending:
+                        logger.info('Deferring queued build %s until source dependency resolution.', build_queue_id)
+                        build_package_task.apply_async(args=[build_queue_id], countdown=30)
+                        return
+                    if package.source_update_spec_pending:
+                        from django.db import transaction
+                        queue_item.status = 'failed'
+                        queue_item.error_message = 'Source update requires a new spec before building.'
+                        queue_item.save(update_fields=['status', 'error_message'])
+                        send_queue_item_update(queue_item.id)
+                        send_build_job_update(queue_item.build_job_id)
+                        transaction.on_commit(lambda: check_build_job_completion.delay(queue_item.build_job_id))
+                        return
                     if package.distribution_selection:
                         from django.db import transaction
                         queue_item.status = 'failed'
@@ -507,6 +526,13 @@ def create_build_job_task(self, project_id: int, rhel_versions: list, triggered_
         from backend.apps.packages.version_invalidation import lock_project_builds
         with lock_project_builds(project_id):
             project.refresh_from_db()
+            if project.source_update_graph_pending:
+                build_job.status = 'failed'
+                build_job.status_message = 'Source update dependency resolution is still pending; retry the build.'
+                build_job.completed_at = timezone.now()
+                build_job.save(update_fields=['status', 'status_message', 'completed_at'])
+                send_build_job_update(build_job.id)
+                return
             packages = list(Package.objects.filter(
                 project=project,
             ).exclude_releases().select_related('project').order_by('build_order', 'name'))
@@ -565,6 +591,11 @@ def process_build_queue(build_job_id: int):
     
     try:
         build_job = BuildJob.objects.get(id=build_job_id)
+        from django.core.cache import cache
+        from backend.apps.projects.source_update import source_review_apply_lock_key
+        if cache.get(source_review_apply_lock_key(build_job.project_id)):
+            process_build_queue.apply_async(args=[build_job_id], countdown=30)
+            return
         if not BuildJob.objects.filter(
             pk=build_job_id, status__in=('pending', 'preparing', 'queued', 'running', 'building'),
         ).update(status='running', started_at=timezone.now()):

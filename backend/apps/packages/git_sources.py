@@ -93,11 +93,13 @@ def refresh_git_source(package, *, allow_queued_package=False):
     from backend.apps.packages.dependency_resolution import recalculate_dependencies
     from backend.core.git_sources import prepare_git_source
 
+    expected_source = (package.git_requirement, package.git_commit, package.source_cache_generation)
     with tempfile.TemporaryDirectory(prefix='reqpm-git-refresh-') as directory:
         source = prepare_git_source(package.git_requirement, package.name, Path(directory))
         changed = apply_git_source(
             package, package.git_requirement, source, package.requested_extras,
             allow_queued_package=allow_queued_package,
+            expected_source=expected_source,
         )
     created = recalculate_dependencies(package, allow_pending=allow_queued_package)
     return changed, created
@@ -110,6 +112,8 @@ def apply_git_source(
     requested_extras: list[str],
     *,
     allow_queued_package: bool = False,
+    isolate_cache: bool = False,
+    expected_source: tuple[str, str, str] | None = None,
 ) -> bool:
     """Install a snapshot only after checking affected builds and local artifacts."""
     requested = sorted({canonicalize_name(extra) for extra in requested_extras})
@@ -124,6 +128,10 @@ def apply_git_source(
     failure = None
     with lock_project_builds(package.project_id):
         current = Package.objects.select_for_update().get(pk=package.pk)
+        if expected_source is not None and (
+            current.git_requirement, current.git_commit, current.source_cache_generation
+        ) != expected_source:
+            raise GitSourceConflict('Package source changed while refreshing Git; retry.')
         changed = (
             current.git_requirement != requirement or current.git_commit != source.commit
             or current.version != version
@@ -183,9 +191,14 @@ def apply_git_source(
                 current.summary = str(source.metadata.get('summary') or '')[:500]
                 current.license = str(source.metadata.get('license') or '')[:100]
                 current.sources_fetched_at = timezone.now()
+                if isolate_cache:
+                    from uuid import uuid4
+                    current.source_cache_isolated = True
+                    current.source_cache_generation = uuid4().hex
                 current.save(update_fields=[
                     'git_requirement', 'git_commit', 'git_archive_sha256', 'git_python_version', 'git_metadata',
                     'requested_extras', 'version', 'summary', 'license', 'sources_fetched_at', 'build_status',
+                    *(['source_cache_isolated', 'source_cache_generation'] if isolate_cache else []),
                 ])
 
                 source_dir = current.source_directory

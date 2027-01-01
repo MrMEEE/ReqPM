@@ -323,6 +323,8 @@ class PackageViewSet(viewsets.ModelViewSet):
         package = self.get_object()
         if package.distribution_selection:
             return Response({'detail': 'Convert this package to a local build first.'}, status=status.HTTP_409_CONFLICT)
+        if package.source_update_spec_pending:
+            return Response({'detail': 'Generate the updated spec before fetching sources.'}, status=status.HTTP_409_CONFLICT)
         
         # Trigger source fetching
         fetch_package_source_task.delay(package.id)
@@ -655,12 +657,19 @@ class PackageViewSet(viewsets.ModelViewSet):
         from backend.apps.packages.tasks import build_single_package_task
         from backend.apps.packages.distribution_conversion import dependency_satisfied
         from backend.apps.packages.version_invalidation import lock_project_builds
+        from backend.apps.builds.remote import validate_build_target
         
         package = self.get_object()
+        try:
+            build_target = validate_build_target(request.data.get('build_target', 'auto'))
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         with lock_project_builds(package.project_id):
             package.refresh_from_db()
             if package.distribution_selection:
                 return Response({'detail': 'Convert this package to a local build first.'}, status=status.HTTP_409_CONFLICT)
+            if package.source_update_spec_pending:
+                return Response({'detail': 'Generate the updated spec before building.'}, status=status.HTTP_409_CONFLICT)
             if package.build_status in ('building', 'fixing', 'pending'):
                 return Response({'detail': 'A build or fix is already active or queued.'}, status=status.HTTP_409_CONFLICT)
             if not package.spec_revisions.exists():
@@ -680,8 +689,9 @@ class PackageViewSet(viewsets.ModelViewSet):
             package.archive_build_logs()
             package.build_status = 'waiting_for_deps' if unbuilt_deps else 'pending'
             package.build_error_message = ''
+            package.build_target = build_target
             package.save(update_fields=[
-                'build_status', 'build_error_message', 'build_log', 'build_root_log', 'build_state_log',
+                'build_status', 'build_error_message', 'build_target', 'build_log', 'build_root_log', 'build_state_log',
                 'last_build_log', 'last_build_root_log', 'last_build_state_log',
             ])
         from backend.apps.packages.tasks import send_package_update
@@ -782,12 +792,19 @@ class PackageViewSet(viewsets.ModelViewSet):
         """
         from backend.apps.packages.tasks import build_single_package_task, mark_dependents_waiting_for_rebuild
         from backend.apps.packages.version_invalidation import lock_project_builds
+        from backend.apps.builds.remote import validate_build_target
         
         package = self.get_object()
+        try:
+            build_target = validate_build_target(request.data.get('build_target', 'auto'))
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         with lock_project_builds(package.project_id):
             package.refresh_from_db()
             if package.distribution_selection:
                 return Response({'detail': 'Convert this package to a local build first.'}, status=status.HTTP_409_CONFLICT)
+            if package.source_update_spec_pending:
+                return Response({'detail': 'Generate the updated spec before building.'}, status=status.HTTP_409_CONFLICT)
             if package.build_status in ('building', 'fixing', 'pending'):
                 return Response({'detail': 'A build or fix is already active or queued.'}, status=status.HTTP_409_CONFLICT)
             if not package.spec_revisions.exists():
@@ -806,8 +823,9 @@ class PackageViewSet(viewsets.ModelViewSet):
             package.archive_build_logs()
             package.build_status = 'pending'
             package.build_error_message = ''
+            package.build_target = build_target
             package.save(update_fields=[
-                'build_status', 'build_error_message', 'build_log', 'build_root_log', 'build_state_log',
+                'build_status', 'build_error_message', 'build_target', 'build_log', 'build_root_log', 'build_state_log',
                 'last_build_log', 'last_build_root_log', 'last_build_state_log',
             ])
         
@@ -919,8 +937,13 @@ class PackageViewSet(viewsets.ModelViewSet):
         """
         from backend.apps.packages.tasks import fix_and_rebuild_task, mark_dependents_waiting_for_rebuild
         from backend.apps.packages.version_invalidation import lock_project_builds
+        from backend.apps.builds.remote import validate_build_target
 
         package = self.get_object()
+        try:
+            build_target = validate_build_target(request.data.get('build_target', 'auto'))
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         with lock_project_builds(package.project_id):
             package.refresh_from_db()
             if package.distribution_selection:
@@ -943,7 +966,8 @@ class PackageViewSet(viewsets.ModelViewSet):
             moved_waiting = mark_dependents_waiting_for_rebuild(package.id, reason='dependency rebuild in progress')
             package.build_status = 'pending'
             package.analyzed_errors = analyzed_errors
-            package.save(update_fields=['build_status', 'analyzed_errors'])
+            package.build_target = build_target
+            package.save(update_fields=['build_status', 'analyzed_errors', 'build_target'])
 
         fix_and_rebuild_task.delay(package.id)
 

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import BuildButton from '../components/BuildButton';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   Rocket, Loader, Play, RefreshCw, Trash2, Download, ExternalLink, AlertTriangle, ArrowUpCircle, GitBranch,
@@ -169,7 +170,7 @@ export default function ReleaseDetail() {
   };
 
   const buildMutation = useMutation({
-    mutationFn: (reseed) => releasesAPI.build(id, { reseed }),
+    mutationFn: ({ reseed, target }) => releasesAPI.build(id, { reseed, build_target: target }),
     onSuccess: () => {
       toast.success('Release build queued');
       refresh();
@@ -253,13 +254,13 @@ export default function ReleaseDetail() {
           {release.status_message && <p className="text-sm text-gray-400 mt-1">{release.status_message}</p>}
         </div>
         <div className="flex flex-wrap gap-2">
-          <button
-            onClick={() => buildMutation.mutate(false)}
+          <BuildButton
+            onBuild={(target) => buildMutation.mutate({ reseed: false, target })}
             disabled={busy || testActive || buildMutation.isPending}
             className="flex items-center gap-2 px-3 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50"
           >
             <Play className="h-4 w-4" /> Build
-          </button>
+          </BuildButton>
           {(testActive || lastCompleted?.has_test) && (
             <button
               onClick={() => testMutation.mutate(testActive)}
@@ -272,10 +273,10 @@ export default function ReleaseDetail() {
               {testActive ? 'Stop Test' : 'Test'}
             </button>
           )}
-          <button
-            onClick={() => {
+          <BuildButton
+            onBuild={(target) => {
               if (window.confirm('Discard the current spec (including fixes) and start from a fresh spec?')) {
-                buildMutation.mutate(true);
+                buildMutation.mutate({ reseed: true, target });
               }
             }}
             disabled={busy || testActive || buildMutation.isPending}
@@ -283,7 +284,7 @@ export default function ReleaseDetail() {
             className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50"
           >
             <RefreshCw className="h-4 w-4" /> Fresh spec build
-          </button>
+          </BuildButton>
           <button
             onClick={() => setShowNewVersion((v) => !v)}
             disabled={busy || testActive}
@@ -315,7 +316,7 @@ export default function ReleaseDetail() {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            newVersionMutation.mutate(newVersion);
+            newVersionMutation.mutate({ ...newVersion, build_target: 'auto' });
           }}
           className="bg-gray-800 rounded-lg p-4 border border-gray-700 flex flex-wrap items-end gap-4"
         >
@@ -337,13 +338,13 @@ export default function ReleaseDetail() {
               className="px-3 py-2 bg-gray-900 border border-gray-600 rounded-lg text-gray-200"
             />
           </label>
-          <button
-            type="submit"
+          <BuildButton
+            onBuild={(target) => newVersionMutation.mutate({ ...newVersion, build_target: target })}
             disabled={newVersionMutation.isPending}
             className="px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50"
           >
             Build new version
-          </button>
+          </BuildButton>
           <p className="text-xs text-gray-500 w-full">
             The current spec, including any fixes, is kept; only Version/Release and the changelog are updated.
           </p>

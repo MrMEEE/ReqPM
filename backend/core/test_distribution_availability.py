@@ -71,6 +71,117 @@ class DistributionAvailabilityTests(TestCase):
             is_direct_dependency=True, direct_requirements=['requests>=2,<3'],
         )
 
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    @patch('backend.apps.packages.distribution_conversion.convert_distribution')
+    def test_skipped_requirement_is_not_automatically_converted(self, convert, query, _send):
+        self.project.source_update_skipped = ['requests']
+        self.project.save(update_fields=['source_update_skipped'])
+        self.package.distribution_auto_select_pending = True
+        self.package.save(update_fields=['distribution_auto_select_pending'])
+        query.return_value = {'requests': [PROVIDER]}
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertTrue(self.package.distribution_providers[0]['compatible'])
+        self.assertFalse(self.package.distribution_selection)
+        self.assertTrue(self.package.distribution_auto_select_pending)
+        convert.assert_not_called()
+
+    def test_automatic_conversion_rechecks_skipped_decision_under_project_lock(self):
+        from backend.apps.packages.distribution_conversion import DistributionConversionError, convert_distribution
+
+        self.project.source_update_skipped = ['Requests']
+        self.project.save(update_fields=['source_update_skipped'])
+        self.package.distribution_auto_select_pending = True
+        self.package.save(update_fields=['distribution_auto_select_pending'])
+        with self.assertRaisesRegex(DistributionConversionError, 'was skipped'):
+            convert_distribution(self.package.pk, provider=PROVIDER, automatic=True)
+        self.package.refresh_from_db()
+        self.assertTrue(self.package.distribution_auto_select_pending)
+        self.assertFalse(self.package.distribution_selection)
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    @patch('backend.apps.packages.distribution_conversion.convert_distribution')
+    def test_skip_recorded_during_refresh_preserves_pending_selection(self, convert, query, _send):
+        from backend.apps.packages.distribution_conversion import DistributionConversionError
+
+        self.package.distribution_auto_select_pending = True
+        self.package.save(update_fields=['distribution_auto_select_pending'])
+        query.return_value = {'requests': [PROVIDER]}
+
+        def skipped_before_conversion(*args, **kwargs):
+            Project.objects.filter(pk=self.project.pk).update(source_update_skipped=['requests'])
+            raise DistributionConversionError('Source update was skipped.')
+
+        convert.side_effect = skipped_before_conversion
+        refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertTrue(self.package.distribution_auto_select_pending)
+        self.assertFalse(self.package.distribution_selection)
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_refresh_preserves_skipped_package_distribution_selection(self, query, _send):
+        selected = {
+            **PROVIDER, 'requires': ['python3dist(other) >= 1'],
+            'provides': ['python3dist(requests) = 2.32.4'],
+        }
+        selection = {'provider': selected, 'forced': True, 'overrides': {}, 'input_hash': 'original'}
+        self.package.distribution_selection = selection
+        self.package.build_status = 'not_required'
+        self.package.save(update_fields=['distribution_selection', 'build_status'])
+        self.project.source_update_skipped = ['requests']
+        self.project.save(update_fields=['source_update_skipped'])
+        query.return_value = {'requests': [{**selected, 'requires': ['python3dist(other) >= 2']}]}
+        with patch('backend.apps.packages.tasks.trigger_waiting_builds'):
+            refresh_distribution_availability_task.run(self.project.pk)
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.distribution_selection, selection)
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    @patch('backend.apps.packages.distribution_conversion.convert_distribution')
+    def test_reviewed_refresh_does_not_auto_select(self, convert, query, _send):
+        from backend.apps.projects.source_update import source_review_fingerprint
+
+        self.package.distribution_auto_select_pending = True
+        self.package.save(update_fields=['distribution_auto_select_pending'])
+        query.return_value = {'requests': [{
+            **PROVIDER, 'requires': [], 'provides': ['python3dist(requests) = 2.32.4'],
+        }]}
+        result = refresh_distribution_availability_task.run(
+            self.project.pk, force=True, auto_select=False,
+            expected_fingerprint=source_review_fingerprint(self.project),
+        )
+        self.package.refresh_from_db()
+        self.assertTrue(self.package.distribution_providers[0]['compatible'])
+        self.assertTrue(self.package.distribution_auto_select_pending)
+        self.assertFalse(self.package.distribution_selection)
+        self.assertEqual(result['fingerprint'], source_review_fingerprint(self.project))
+        convert.assert_not_called()
+
+    @patch('backend.apps.projects.tasks.send_project_update')
+    @patch('backend.apps.packages.distribution.query_distribution')
+    def test_reviewed_refresh_rejects_changes_during_repository_query(self, query, _send):
+        from backend.apps.projects.source_update import source_review_fingerprint
+
+        fingerprint = source_review_fingerprint(self.project)
+
+        def mutate(*args, **kwargs):
+            Package.objects.filter(pk=self.package.pk).update(version='3')
+            return {'requests': [PROVIDER]}
+
+        query.side_effect = mutate
+        with self.assertRaisesRegex(ValueError, 'project changed during reviewed distribution refresh'):
+            refresh_distribution_availability_task.run(
+                self.project.pk, force=True, auto_select=False, expected_fingerprint=fingerprint,
+            )
+        self.package.refresh_from_db()
+        self.assertEqual(self.package.version, '3')
+        self.assertEqual(self.package.distribution_providers, [])
+        self.assertEqual(self.package.distribution_error, '')
+
     def test_newer_distribution_compares_python_versions_for_local_builds(self):
         serializer = PackageStatusSerializer()
         self.package.version = '2.9'

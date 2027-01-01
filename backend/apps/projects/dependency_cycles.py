@@ -3,9 +3,7 @@ import difflib
 import hashlib
 import re
 import tarfile
-from pathlib import Path
 
-from django.conf import settings
 from packaging.version import InvalidVersion, Version
 
 from backend.apps.packages.models import Package, PackageDependency, SpecFileRevision
@@ -75,10 +73,7 @@ def _components(nodes, edges):
 def _verified_sbom_source(package):
     if package.name.lower().replace('_', '-') != 'python-sbom-backend' or package.version != '0.1.1':
         return False
-    archive_path = (
-        Path(settings.REQPM['BUILD_DIR']) / 'sources' / package.name
-        / 'python_sbom_backend-0.1.1.tar.gz'
-    )
+    archive_path = package.source_directory / 'python_sbom_backend-0.1.1.tar.gz'
     if not archive_path.is_file():
         return False
     with archive_path.open('rb') as source:

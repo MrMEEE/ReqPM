@@ -352,6 +352,14 @@ class RemoteBuilderViewSet(viewsets.ModelViewSet):
     pagination_class = None
     http_method_names = ['get', 'post', 'patch', 'delete']
 
+    @action(detail=False, permission_classes=[IsAuthenticated])
+    def connected(self, request):
+        from backend.apps.builds.remote import online_builders
+
+        if settings.REQPM.get('BUILD_EXECUTOR') != 'kubernetes' or not settings.REQPM.get('BUILDER_REGISTRY'):
+            return Response([])
+        return Response(list(online_builders().filter(slots__gt=0).values('id', 'name')))
+
     @action(detail=False)
     def info(self, request):
         return Response({'supported': (

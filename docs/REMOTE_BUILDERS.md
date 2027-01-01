@@ -71,7 +71,7 @@ Other commands:
 ```sh
 ./reqpm.sh status
 ./reqpm.sh logs builders
-./reqpm.sh stop-builders           # running builds are moved to build pods
+./reqpm.sh stop-builders           # automatic builds can fall back to build pods
 ./reqpm.sh stop-builders --drain   # finish running builds, take no new ones
 ```
 
@@ -90,14 +90,19 @@ They do not restart automatically after a reboot; run `start-builders` again
 
 ## How builds are distributed
 
-- A connected machine with a free slot takes the next build. Otherwise the build
-  runs in an OpenShift build pod as before.
+- When a builder is connected, package and release build buttons offer a
+  destination menu. Select **ReqPM** to use a build pod or select a specific
+  machine. The main button keeps the automatic behavior.
+- For automatic builds, a connected machine with a free slot takes the next
+  build. Otherwise the build runs in an OpenShift build pod as before.
 - Connected slots are added to **Maximum Concurrent Builds**. Each waiting build
   still occupies one build worker process, so the total is also bounded by
   `BUILD_WORKERS` × build worker replicas (16 with the default template).
-- A build no machine claims within 30 seconds, or whose machine disappears for
-  3 minutes, runs in a build pod instead. So does a build a machine could not
-  start, for example because the image pull failed.
+- An automatic build no machine claims within 30 seconds, or whose machine
+  disappears for 3 minutes, runs in a build pod instead. Explicitly selected
+  machines wait for an available slot up to the build timeout and never fall
+  back to another destination: the build fails if the machine disconnects or
+  cannot complete it.
 - Cancelling a package stops its container at the machine's next poll.
 - After a server update the machine pulls the new image at its next build and
   removes the old one.

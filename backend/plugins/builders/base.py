@@ -20,7 +20,7 @@ class BuildResult:
     state_log_output: str = ""
     error_message: str = ""
     build_duration: int = 0  # seconds
-    # 'timeout', 'oom' or 'disk' when the build was stopped by a resource limit.
+    # 'timeout', 'oom', 'disk' or 'builder' when infrastructure stopped the build.
     resource_failure: str = ""
     
     def __post_init__(self):

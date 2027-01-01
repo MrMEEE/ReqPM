@@ -84,7 +84,11 @@ def _json(request):
 
 
 def _claim(builder):
-    queued = remote.live_builds().filter(status=RemoteBuild.Status.QUEUED)
+    from django.db.models import Q
+    queued = remote.live_builds().filter(
+        Q(requested_builder_id__isnull=True) | Q(requested_builder_id=builder.pk),
+        status=RemoteBuild.Status.QUEUED,
+    )
     for build in queued[:10]:
         # Only one builder wins the conditional update.
         if RemoteBuild.objects.filter(pk=build.pk, status=RemoteBuild.Status.QUEUED).update(

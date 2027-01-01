@@ -194,13 +194,11 @@ class DependencyResolver:
             List of lists, where each inner list contains packages
             that can be built in parallel (same dependency level)
         """
-        # Calculate in-degree for each package
-        in_degree = {pkg: 0 for pkg in dependency_tree}
-        
-        for pkg, deps in dependency_tree.items():
-            for dep in deps:
-                if dep in in_degree:
-                    in_degree[dep] += 1
+        # Count each package's unresolved dependencies.
+        in_degree = {
+            pkg: sum(dep in dependency_tree for dep in set(deps))
+            for pkg, deps in dependency_tree.items()
+        }
         
         # Build levels
         levels = []

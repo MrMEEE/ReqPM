@@ -5,6 +5,8 @@ import { useState, useEffect, useRef } from 'react';
 import { projectsAPI, buildsAPI, packagesAPI } from '../lib/api';
 import { MockStatus } from '../components/SystemHealthBanner';
 import ConfirmDialog from '../components/ConfirmDialog';
+import BuildButton from '../components/BuildButton';
+import SourceUpdateDialog from '../components/SourceUpdateDialog';
 import VersionDropdown from '../components/VersionDropdown';
 import CredentialSelect from '../components/CredentialSelect';
 import LivePackageBuildLog from '../components/LivePackageBuildLog';
@@ -134,6 +136,7 @@ export default function ProjectDetail() {
   const queryClient = useQueryClient();
   const toast = useToast();
   const [showEditRequirements, setShowEditRequirements] = useState(false);
+  const [showSourceUpdate, setShowSourceUpdate] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const [showEditConfig, setShowEditConfig] = useState(false);
   const [showRegenerateConfirm, setShowRegenerateConfirm] = useState(false);
@@ -604,11 +607,11 @@ export default function ProjectDetail() {
   };
 
   const buildPackageMutation = useMutation({
-    mutationFn: async (packageId) => {
-      const response = await packagesAPI.buildPackage(packageId);
+    mutationFn: async ({ packageId, target }) => {
+      const response = await packagesAPI.buildPackage(packageId, target);
       return response.data;
     },
-    onMutate: (packageId) => {
+    onMutate: ({ packageId }) => {
       const setPending = (pkg) => pkg.id === packageId ? { ...pkg, build_status: 'pending' } : pkg;
       queryClient.setQueryData(['project-packages', id], (old) => {
         if (!old) return old;
@@ -631,11 +634,11 @@ export default function ProjectDetail() {
   });
 
   const rebuildPackageMutation = useMutation({
-    mutationFn: async (packageId) => {
-      const response = await packagesAPI.rebuildPackage(packageId);
+    mutationFn: async ({ packageId, target }) => {
+      const response = await packagesAPI.rebuildPackage(packageId, target);
       return response.data;
     },
-    onMutate: (packageId) => {
+    onMutate: ({ packageId }) => {
       const setPending = (pkg) => pkg.id === packageId ? { ...pkg, build_status: 'pending' } : pkg;
       queryClient.setQueryData(['project-packages', id], (old) => {
         if (!old) return old;
@@ -671,8 +674,8 @@ export default function ProjectDetail() {
   });
 
   const buildAllPackagesMutation = useMutation({
-    mutationFn: async () => {
-      const response = await projectsAPI.buildAllPackages(id);
+    mutationFn: async (target) => {
+      const response = await projectsAPI.buildAllPackages(id, target);
       return response.data;
     },
     onSuccess: (data) => {
@@ -702,20 +705,20 @@ export default function ProjectDetail() {
     },
   });
 
-  const handleBuildPackage = (packageId) => {
-    buildPackageMutation.mutate(packageId);
+  const handleBuildPackage = (packageId, target) => {
+    buildPackageMutation.mutate({ packageId, target });
   };
 
-  const handleRebuildPackage = (packageId) => {
-    rebuildPackageMutation.mutate(packageId);
+  const handleRebuildPackage = (packageId, target) => {
+    rebuildPackageMutation.mutate({ packageId, target });
   };
 
   const fixAndRebuildMutation = useMutation({
-    mutationFn: async (packageId) => {
-      const response = await packagesAPI.fixAndRebuild(packageId);
+    mutationFn: async ({ packageId, target }) => {
+      const response = await packagesAPI.fixAndRebuild(packageId, target);
       return response.data;
     },
-    onMutate: (packageId) => {
+    onMutate: ({ packageId }) => {
       const setPending = (pkg) => pkg.id === packageId ? { ...pkg, build_status: 'pending' } : pkg;
       queryClient.setQueryData(['project-packages', id], (old) => {
         if (!old) return old;
@@ -737,16 +740,16 @@ export default function ProjectDetail() {
     },
   });
 
-  const handleFixAndRebuild = (packageId) => {
-    fixAndRebuildMutation.mutate(packageId);
+  const handleFixAndRebuild = (packageId, target) => {
+    fixAndRebuildMutation.mutate({ packageId, target });
   };
 
   const handleCancelBuild = (packageId) => {
     cancelBuildMutation.mutate(packageId);
   };
 
-  const handleBuildAllPackages = () => {
-    buildAllPackagesMutation.mutate();
+  const handleBuildAllPackages = (target) => {
+    buildAllPackagesMutation.mutate(target);
   };
 
   const handleRegenerateSpecs = () => {
@@ -819,6 +822,15 @@ export default function ProjectDetail() {
         </div>
         <div className="flex items-center gap-3">
           <button
+            onClick={() => setShowSourceUpdate(true)}
+            disabled={project.source_update_graph_pending || ['cloning', 'analyzing'].includes(project.status)}
+            className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors"
+            title="Review changes from the selected source"
+          >
+            <RefreshCw className="h-4 w-4" />
+            Update Source
+          </button>
+          <button
             onClick={() => navigate(`/projects/${id}/dependency-map`)}
             className="flex items-center gap-2 px-4 py-2 bg-teal-700 text-white rounded-lg hover:bg-teal-600 transition-colors"
             title="View dependency map for this project"
@@ -864,15 +876,15 @@ export default function ProjectDetail() {
                 <Download className={`h-4 w-4 ${fetchAllSourcesMutation.isPending || fetchAllSourcesPending ? 'animate-spin' : ''}`} />
                 {fetchAllSourcesPending ? 'Fetching Sources…' : 'Fetch All Sources'}
               </button>
-              <button
-                onClick={handleBuildAllPackages}
+              <BuildButton
+                onBuild={handleBuildAllPackages}
                 disabled={buildAllPackagesMutation.isPending}
                 className="flex items-center gap-2 px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700 disabled:opacity-50 transition-colors"
                 title="Build all packages that failed or haven't been built yet"
               >
                 <Hammer className={`h-4 w-4 ${buildAllPackagesMutation.isPending ? 'animate-spin' : ''}`} />
                 Build All Packages
-              </button>
+              </BuildButton>
             </>
           )}
           {(['pending', 'failed', 'cloning', 'analyzing'].includes(project.status)) && (
@@ -898,6 +910,19 @@ export default function ProjectDetail() {
         </div>
       </div>
 
+      {project.source_update_graph_pending && (
+        <div className="rounded border border-yellow-700 bg-yellow-900/20 p-4 text-yellow-200" role="status">
+          <p>Source update dependency resolution is pending. Builds are paused until it completes.</p>
+          <button
+            type="button"
+            onClick={() => resolveDependenciesMutation.mutate()}
+            disabled={resolveDependenciesMutation.isPending}
+            className="mt-2 rounded bg-yellow-700 px-3 py-1 text-white hover:bg-yellow-600 disabled:opacity-50"
+          >
+            Retry dependency resolution
+          </button>
+        </div>
+      )}
       <DependencyCycles projectId={id} />
       <UnusedDependencies projectId={id} />
       <div className="mb-4 flex flex-wrap items-start gap-3">
@@ -1441,44 +1466,35 @@ export default function ProjectDetail() {
                                   Cancel
                                 </button>
                               ) : pkg.distribution_selection?.provider ? null : pkg.build_status === 'not_built' ? (
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleBuildPackage(pkg.id);
-                                  }}
+                                <BuildButton
+                                  onBuild={(target) => handleBuildPackage(pkg.id, target)}
                                   disabled={!pkg.source_fetched || !pkg.spec_files_count || ['building', 'fixing'].includes(pkg.build_status)}
                                   className="px-3 py-1 bg-green-600 text-white rounded hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
                                   title={!pkg.source_fetched ? "Fetch source first" : !pkg.spec_files_count ? "Generate spec file first" : "Build package"}
                                 >
                                   <Hammer className="h-3 w-3" />
                                   Build
-                                </button>
+                                </BuildButton>
                               ) : (
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleRebuildPackage(pkg.id);
-                                  }}
+                                <BuildButton
+                                  onBuild={(target) => handleRebuildPackage(pkg.id, target)}
                                   disabled={!pkg.source_fetched || !pkg.spec_files_count || ['building', 'fixing'].includes(pkg.build_status)}
                                   className="px-3 py-1 bg-orange-600 text-white rounded hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
                                   title="Rebuild package"
                                 >
                                   <RefreshCw className="h-3 w-3" />
                                   Rebuild
-                                </button>
+                                </BuildButton>
                               )}
                               {['missing_packages', 'failed'].includes(pkg.build_status) && pkg.source_fetched && pkg.spec_files_count > 0 && (
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleFixAndRebuild(pkg.id);
-                                  }}
+                                <BuildButton
+                                  onBuild={(target) => handleFixAndRebuild(pkg.id, target)}
                                   className="px-3 py-1 bg-teal-600 text-white rounded hover:bg-teal-700 flex items-center gap-1"
                                   title="Apply auto-fixes to spec and rebuild"
                                 >
                                   <Wrench className="h-3 w-3" />
                                   Fix &amp; Rebuild
-                                </button>
+                                </BuildButton>
                               )}
                             </div>
                           </td>
@@ -1848,44 +1864,35 @@ export default function ProjectDetail() {
                                   Cancel
                                 </button>
                               ) : pkg.distribution_selection?.provider ? null : pkg.build_status === 'not_built' ? (
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleBuildPackage(pkg.id);
-                                  }}
+                                <BuildButton
+                                  onBuild={(target) => handleBuildPackage(pkg.id, target)}
                                   disabled={!pkg.source_fetched || !pkg.spec_files_count || ['building', 'fixing'].includes(pkg.build_status)}
                                   className="px-3 py-1 bg-green-600 text-white rounded hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
                                   title={!pkg.source_fetched ? "Fetch source first" : !pkg.spec_files_count ? "Generate spec file first" : "Build package"}
                                 >
                                   <Hammer className="h-3 w-3" />
                                   Build
-                                </button>
+                                </BuildButton>
                               ) : (
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleRebuildPackage(pkg.id);
-                                  }}
+                                <BuildButton
+                                  onBuild={(target) => handleRebuildPackage(pkg.id, target)}
                                   disabled={!pkg.source_fetched || !pkg.spec_files_count || ['building', 'fixing'].includes(pkg.build_status)}
                                   className="px-3 py-1 bg-orange-600 text-white rounded hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
                                   title="Rebuild package"
                                 >
                                   <RefreshCw className="h-3 w-3" />
                                   Rebuild
-                                </button>
+                                </BuildButton>
                               )}
                               {['missing_packages', 'failed'].includes(pkg.build_status) && pkg.source_fetched && pkg.spec_files_count > 0 && (
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleFixAndRebuild(pkg.id);
-                                  }}
+                                <BuildButton
+                                  onBuild={(target) => handleFixAndRebuild(pkg.id, target)}
                                   className="px-3 py-1 bg-teal-600 text-white rounded hover:bg-teal-700 flex items-center gap-1"
                                   title="Apply auto-fixes to spec and rebuild"
                                 >
                                   <Wrench className="h-3 w-3" />
                                   Fix &amp; Rebuild
-                                </button>
+                                </BuildButton>
                               )}
                             </div>
                           </td>
@@ -1956,6 +1963,16 @@ export default function ProjectDetail() {
       </div>
       
       {/* Edit Requirements Modal */}
+      {showSourceUpdate && (
+        <SourceUpdateDialog
+          projectId={id}
+          onClose={() => {
+            setShowSourceUpdate(false);
+            queryClient.invalidateQueries({ queryKey: ['project', id] });
+            queryClient.invalidateQueries({ queryKey: ['project-packages', id] });
+          }}
+        />
+      )}
       {showEditRequirements && (
         <EditRequirementsModal
           project={project}
