@@ -8,5 +8,9 @@ RUN microdnf install -y --setopt=install_weak_deps=0 \
       createrepo_c gnupg2 tar gzip findutils sudo openssh-clients catatonit \
     && microdnf clean all
 RUN printf "\nconfig_opts['isolation'] = 'simple'\nconfig_opts['use_bootstrap'] = False\nconfig_opts['use_bootstrap_image'] = False\n" >> /etc/mock/site-defaults.cfg
+# Without a bootstrap chroot, Mock installs build roots with this image's RPM
+# configuration. The base image only installs C.utf8 language files, which
+# would leave every build root without translations (e.g. Django's catalogs).
+RUN rm -f /etc/rpm/macros.image-language-conf
 
 USER 1001
