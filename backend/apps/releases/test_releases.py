@@ -756,6 +756,12 @@ class ReleaseApiTests(ReleaseTestBase):
         response = anon.get(f'/api/releases/{release.id}/repo/../secret')
         self.assertEqual(response.status_code, 404)
 
+        response = anon.get(f'/api/releases/{release.id}/repo/1.0.0/el9')
+        self.assertEqual(response.status_code, 302)
+        response = anon.get(response['Location'])
+        self.assertIn(b'<a href="repodata/">repodata/</a>', response.content)
+        self.assertEqual(anon.get(f'/api/releases/{release.id}/repo/../').status_code, 404)
+
         release.public_repo = False
         release.save()
         response = anon.get(f'/api/releases/{release.id}/repo/1.0.0/el9/repodata/repomd.xml')

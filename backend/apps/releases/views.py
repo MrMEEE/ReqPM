@@ -9,7 +9,8 @@ from kombu.exceptions import OperationalError
 
 from django.db import IntegrityError, transaction
 from django.db.models import Q
-from django.http import FileResponse, Http404, HttpResponse
+from django.http import FileResponse, Http404, HttpResponse, HttpResponseRedirect
+from django.utils.html import format_html, format_html_join
 from rest_framework import filters, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -314,7 +315,7 @@ class ReleaseRepoFileView(APIView):
     Serve repository files for dnf: /api/releases/{id}/repo/<version|latest>/el<N>/...
 
     Public when the release has ``public_repo`` set, otherwise only for users with
-    access to the release's project.
+    access to the release's project. Directories are shown as an index.
     """
 
     permission_classes = [AllowAny]
@@ -334,7 +335,19 @@ class ReleaseRepoFileView(APIView):
         from backend.apps.packages.artifact_paths import release_repository_root
         root = release_repository_root(release.id).resolve()
         target = (root / subpath).resolve()
-        if root not in target.parents or not target.is_file():
+        if root not in target.parents:
+            raise Http404
+        if target.is_dir():
+            if not request.path.endswith('/'):
+                return HttpResponseRedirect(request.path + '/')
+            entries = sorted(target.iterdir(), key=lambda entry: (entry.is_file(), entry.name))
+            names = [entry.name + ('/' if entry.is_dir() else '') for entry in entries
+                     if not entry.name.startswith('.')]
+            return HttpResponse(format_html(
+                '<!doctype html><title>{0}</title><h1>{0}</h1><ul><li><a href="../">../</a></li>{1}</ul>',
+                f'{release.name}: {subpath}', format_html_join('', '<li><a href="{0}">{0}</a></li>', zip(names)),
+            ))
+        if not target.is_file():
             raise Http404
         content_type = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
         if target.suffix == '.rpm':

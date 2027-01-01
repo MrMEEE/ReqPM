@@ -4,7 +4,7 @@ import BuildButton from '../components/BuildButton';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   Rocket, Loader, Play, RefreshCw, Trash2, Download, ExternalLink, AlertTriangle, ArrowUpCircle, GitBranch,
-  PackageCheck,
+  PackageCheck, Copy,
 } from 'lucide-react';
 import { releasesAPI } from '../lib/api';
 import { useToast } from '../contexts/ToastContext';
@@ -164,6 +164,13 @@ export default function ReleaseDetail() {
     queryKey: ['release-builds', id, release?.status, release?.latest_build?.status],
     queryFn: async () => (await releasesAPI.builds(id)).data,
     enabled: !!release,
+  });
+
+  const lastCompletedId = (builds || []).find((b) => b.status === 'completed')?.id;
+  const { data: repoConfig } = useQuery({
+    queryKey: ['release-repo-file', id, lastCompletedId, release?.public_repo],
+    queryFn: async () => (await releasesAPI.repoFile(id)).data,
+    enabled: !!lastCompletedId,
   });
 
   const refresh = () => {
@@ -439,7 +446,11 @@ export default function ReleaseDetail() {
               </p>
               <div className="text-xs text-gray-400 space-y-1">
                 <div>
-                  Base URL: <code className="text-gray-200">{repoUrl}</code>
+                  Base URL:{' '}
+                  <a href={repoUrl} target="_blank" rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-mono text-indigo-300 hover:text-indigo-200 break-all">
+                    {repoUrl} <ExternalLink className="h-3 w-3 shrink-0" />
+                  </a>
                 </div>
                 <div>
                   On disk: <code className="text-gray-200">{lastCompleted.repo_path}</code>
@@ -451,6 +462,29 @@ export default function ReleaseDetail() {
                   </div>
                 )}
               </div>
+              {repoConfig && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <h3 className="text-sm font-medium text-gray-300">
+                      Configuration{' '}
+                      <span className="font-normal text-gray-500">
+                        (/etc/yum.repos.d/reqpm-release-{release.name}.repo)
+                      </span>
+                    </h3>
+                    <button
+                      onClick={() => navigator.clipboard.writeText(repoConfig)
+                        .then(() => toast.success('Repository configuration copied'))
+                        .catch(() => toast.error('Could not copy the configuration'))}
+                      className="flex items-center gap-1 text-xs text-gray-300 hover:text-white"
+                    >
+                      <Copy className="h-3.5 w-3.5" /> Copy
+                    </button>
+                  </div>
+                  <pre className="text-xs font-mono text-gray-200 bg-gray-900 border border-gray-700 rounded-lg p-3 overflow-x-auto">
+                    {repoConfig}
+                  </pre>
+                </div>
+              )}
               {lastCompleted.rpm_names?.length > 0 && (
                 <div>
                   <h3 className="text-sm font-medium text-gray-300 mb-1">Release RPMs</h3>
