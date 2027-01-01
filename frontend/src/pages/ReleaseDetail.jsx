@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import BuildButton from '../components/BuildButton';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -64,7 +64,7 @@ function TemplateSettings({ release, busy, onSaved }) {
   const mutation = useMutation({
     mutationFn: () => releasesAPI.update(release.id, form),
     onSuccess: () => {
-      toast.success('Template saved; use "Fresh spec build" after changing the template');
+      toast.success('Template saved; use "Fresh spec" after changing the template');
       onSaved();
     },
     onError: (err) => toast.error(apiErrorMessage(err)),
@@ -102,7 +102,7 @@ function ReleaseResourcesSettings({ release, busy, onSaved }) {
     mutationFn: () => releasesAPI.update(release.id, Object.fromEntries(Object.entries(form)
       .map(([key, value]) => [key, typeof value === 'string' ? value.trim() : value]))),
     onSuccess: () => {
-      toast.success('Release resources saved; use Fresh spec build to load the repository spec');
+      toast.success('Release resources saved; use Fresh spec to load the repository spec');
       onSaved();
     },
     onError: (err) => toast.error(apiErrorMessage(err)),
@@ -132,8 +132,8 @@ function ReleaseResourcesSettings({ release, busy, onSaved }) {
         ))}
       <p className="text-xs text-gray-500">
         Spec, logos, configs and build helpers. Commit resources before building.
-        Fresh spec build replaces the current spec and Update spec build only its dependency headers;
-        normal builds preserve the spec.
+        Fresh spec replaces the current spec and Update spec only its dependency headers;
+        builds preserve the spec.
       </p>
       <button type="submit" disabled={busy || mutation.isPending
         || Object.entries(form).every(([key, value]) => (
@@ -171,10 +171,25 @@ export default function ReleaseDetail() {
     queryClient.invalidateQueries({ queryKey: ['release-builds', id] });
   };
 
+  // The spec shown on this page changes when a spec update or a build finishes.
+  const status = release?.status;
+  useEffect(() => {
+    queryClient.invalidateQueries({ queryKey: ['release-spec-packages'] });
+  }, [status, queryClient]);
+
   const buildMutation = useMutation({
-    mutationFn: ({ target, ...options }) => releasesAPI.build(id, { ...options, build_target: target }),
+    mutationFn: (target) => releasesAPI.build(id, { build_target: target }),
     onSuccess: () => {
       toast.success('Release build queued');
+      refresh();
+    },
+    onError: (err) => toast.error(apiErrorMessage(err)),
+  });
+
+  const specMutation = useMutation({
+    mutationFn: (fresh) => releasesAPI.updateSpec(id, { fresh }),
+    onSuccess: () => {
+      toast.success('Spec update queued; nothing is built');
       refresh();
     },
     onError: (err) => toast.error(apiErrorMessage(err)),
@@ -257,7 +272,7 @@ export default function ReleaseDetail() {
         </div>
         <div className="flex flex-wrap gap-2">
           <BuildButton
-            onBuild={(target) => buildMutation.mutate({ reseed: false, target })}
+            onBuild={(target) => buildMutation.mutate(target)}
             disabled={busy || testActive || buildMutation.isPending}
             className="flex items-center gap-2 px-3 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50"
           >
@@ -275,31 +290,32 @@ export default function ReleaseDetail() {
               {testActive ? 'Stop Test' : 'Test'}
             </button>
           )}
-          <BuildButton
-            onBuild={(target) => {
+          <button
+            onClick={() => {
               if (window.confirm('Replace the dependency headers of the current spec with those of a fresh spec? '
-                + 'The rest of the spec, including fixes, is kept.')) {
-                buildMutation.mutate({ update_dependencies: true, target });
+                + 'The rest of the spec, including fixes, is kept. Nothing is built.')) {
+                specMutation.mutate(false);
               }
             }}
-            disabled={busy || testActive || buildMutation.isPending}
-            title="Take Requires, BuildRequires and the other dependency headers from a fresh spec before building"
+            disabled={busy || specMutation.isPending}
+            title="Take Requires, BuildRequires and the other dependency headers from a fresh spec, without building"
             className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50"
           >
-            <PackageCheck className="h-4 w-4" /> Update spec build
-          </BuildButton>
-          <BuildButton
-            onBuild={(target) => {
-              if (window.confirm('Discard the current spec (including fixes) and start from a fresh spec?')) {
-                buildMutation.mutate({ reseed: true, target });
+            <PackageCheck className="h-4 w-4" /> Update spec
+          </button>
+          <button
+            onClick={() => {
+              if (window.confirm('Discard the current spec (including fixes) and replace it with a fresh spec? '
+                + 'Nothing is built.')) {
+                specMutation.mutate(true);
               }
             }}
-            disabled={busy || testActive || buildMutation.isPending}
-            title="Regenerate the spec (or re-read it from the spec repository) before building"
+            disabled={busy || specMutation.isPending}
+            title="Regenerate the spec (or re-read it from the spec repository), without building"
             className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50"
           >
-            <RefreshCw className="h-4 w-4" /> Fresh spec build
-          </BuildButton>
+            <RefreshCw className="h-4 w-4" /> Fresh spec
+          </button>
           <button
             onClick={() => setShowNewVersion((v) => !v)}
             disabled={busy || testActive}

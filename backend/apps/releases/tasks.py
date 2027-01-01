@@ -596,7 +596,7 @@ def sync_release_status(release) -> None:
 
 @shared_task
 def start_release_build_task(release_id: int, reseed: bool = False, changelog_note: str = '',
-                             build_target: str = 'auto', update_dependencies: bool = False):
+                             build_target: str = 'auto'):
     """Prepare sources for the release and hand the backing package to the build pipeline."""
     from backend.apps.releases.models import Release, ReleaseBuild
     from backend.apps.packages.tasks import build_single_package_task
@@ -615,7 +615,7 @@ def start_release_build_task(release_id: int, reseed: bool = False, changelog_no
     _set_release_status(release, Release.Status.PREPARING, '')
     try:
         revision, commit = prepare_release_sources(release, reseed=reseed, changelog_note=changelog_note or None,
-                                                   build=build, update_dependencies=update_dependencies)
+                                                   build=build)
     except Exception as exc:
         message = str(exc)
         logger.exception(f"Preparing release {release.name} failed")
@@ -669,6 +669,26 @@ def prepare_release_sources_task(release_id: int | None = None, package_id: int 
     except Exception as exc:
         _log(release, 'error', f"Source preparation failed: {exc}")
         _set_release_status(release, Release.Status.FAILED, str(exc))
+
+
+@shared_task
+def update_release_spec_task(release_id: int, fresh: bool = False, status: str = '', status_message: str = ''):
+    """
+    Load a fresh spec, or only its dependency headers, without building.
+
+    ``status`` and ``status_message`` are the release's state to return to.
+    """
+    from backend.apps.releases.models import Release
+
+    release = Release.objects.select_related('project', 'package').get(id=release_id)
+    try:
+        prepare_release_sources(release, reseed=fresh, update_dependencies=not fresh)
+    except Exception as exc:
+        logger.exception(f"Updating the spec of release {release.name} failed")
+        status_message = f"Spec update failed: {exc}"
+        _log(release, 'error', status_message)
+    _set_release_status(release, status or Release.Status.DRAFT, status_message)
+    _notify(release)
 
 
 def on_release_package_built(package_id: int, rpm_paths: list[str], srpm_path: str | None, rhel_version) -> None:

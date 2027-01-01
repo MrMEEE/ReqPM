@@ -503,6 +503,24 @@ class ReleaseStatusSyncTests(ReleaseTestBase):
         self.assertIsNotNone(stale.finished_at)
         self.assertEqual(ReleaseBuild.objects.get(id=new_id).status, ReleaseBuild.Status.BUILDING)
 
+    @patch('backend.apps.releases.tasks.prepare_release_sources')
+    def test_spec_update_does_not_build_and_restores_the_release_state(self, prepare):
+        release = self.make_release(status=Release.Status.PREPARING)
+        state = (Release.Status.COMPLETED, 'Repository ready')
+
+        tasks.update_release_spec_task(release.id, False, *state)
+        self.assertEqual(prepare.call_args.kwargs, {'reseed': False, 'update_dependencies': True})
+        release.refresh_from_db()
+        self.assertEqual((release.status, release.status_message), state)
+        self.assertFalse(release.builds.exists())
+
+        prepare.side_effect = tasks.ReleaseError('boom')
+        tasks.update_release_spec_task(release.id, True, *state)
+        self.assertEqual(prepare.call_args.kwargs, {'reseed': True, 'update_dependencies': False})
+        release.refresh_from_db()
+        self.assertEqual((release.status, release.status_message),
+                         (Release.Status.COMPLETED, 'Spec update failed: boom'))
+
     @patch('backend.apps.packages.tasks.build_single_package_task.delay')
     def test_release_preparation_preserves_selected_builder(self, enqueue):
         release = self.make_release()
@@ -532,14 +550,15 @@ class ReleaseApiTests(ReleaseTestBase):
         self.assertEqual(response.status_code, 202)
         enqueue.assert_called_once_with(release.pk, reseed=False, build_target=f'builder:{builder.pk}')
 
-    @patch('backend.apps.releases.tasks.start_release_build_task.delay')
-    def test_update_spec_build_is_queued(self, enqueue):
-        release = self.make_release()
+    @patch('backend.apps.releases.tasks.update_release_spec_task.delay')
+    def test_spec_update_is_queued_and_holds_off_builds(self, enqueue):
+        release = self.make_release(status=Release.Status.COMPLETED, status_message='Repository ready')
         self.client.force_login(self.user)
-        response = self.client.post(f'/api/releases/{release.pk}/build/', {'update_dependencies': True},
-                                    format='json')
+        response = self.client.post(f'/api/releases/{release.pk}/update_spec/', {'fresh': True}, format='json')
         self.assertEqual(response.status_code, 202)
-        enqueue.assert_called_once_with(release.pk, reseed=False, update_dependencies=True)
+        enqueue.assert_called_once_with(release.pk, True, Release.Status.COMPLETED, 'Repository ready')
+        self.assertEqual(self.client.post(f'/api/releases/{release.pk}/build/').status_code, 409)
+        self.assertEqual(self.client.post(f'/api/releases/{release.pk}/update_spec/').status_code, 409)
 
     @override_settings(REQPM={**settings.REQPM, 'BUILD_EXECUTOR': 'kubernetes',
                               'BUILDER_REGISTRY': 'registry.example'})

@@ -243,6 +243,7 @@ export const releasesAPI = {
   update: (id, data) => api.patch(`/releases/${id}/`, data),
   delete: (id) => api.delete(`/releases/${id}/`),
   build: (id, data = {}) => api.post(`/releases/${id}/build/`, data),
+  updateSpec: (id, data = {}) => api.post(`/releases/${id}/update_spec/`, data),
   newVersion: (id, data) => api.post(`/releases/${id}/new_version/`, data),
   builds: (id) => api.get(`/releases/${id}/builds/`),
   test: (id) => api.post(`/releases/${id}/test/`),

@@ -349,9 +349,9 @@ repository containing the release RPMs **plus every completed package of that pr
    `release-resources.tar.gz`, containing a `release-resources/` directory, for
    specs needing nested assets. Reference it with a `SourceN` entry and extract
    `%{SOURCEN}` during `%prep`. Symlinks and special files are rejected.
-   **Fresh spec build** loads the repository spec; ordinary builds retain the
-   current saved spec and its manual/AI fixes while refreshing resource files.
-   **Update spec build** loads only the repository spec's dependency headers.
+   **Fresh spec** loads the repository spec; builds retain the current saved
+   spec and its manual/AI fixes while refreshing resource files. **Update spec**
+   loads only the repository spec's dependency headers. Neither starts a build.
    Without one, ReqPM generates a generic pyproject-based spec with the
    application package and a `python3-<name>` subpackage. Anything more specific
    to an application belongs in its resource repository, as a
@@ -376,12 +376,13 @@ repository containing the release RPMs **plus every completed package of that pr
 
 **New version** bumps the version/ref and rebuilds while keeping the current
 spec, including fixes; only `Version`, `Release` and the changelog change.
-**Fresh spec build** discards the spec and starts over. **Update spec build**
+**Fresh spec** discards the spec and starts over. **Update spec**
 keeps the spec but takes the dependency headers (`Requires`, `BuildRequires`,
 `Recommends`, `Suggests`, `Supplements`, `Enhances`, `Conflicts`,
 `BuildConflicts`, `Obsoletes` and `Provides`) of each package from a fresh
 spec, replacing dependency lines edited by hand; packages that only one of the
-two specs has are left alone. Every build is kept in the build history.
+two specs has are left alone. Both only change the spec; use **Build**
+afterwards. Every build is kept in the build history.
 
 Install from the repository with the downloadable `.repo` file, or point dnf at
 `/api/releases/<id>/repo/latest/el<N>/`. That endpoint requires authentication unless
