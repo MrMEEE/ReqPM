@@ -435,6 +435,7 @@ def clone_project_task(self, project_id: int, sync: bool = False, resume_stuck: 
             return
         
         log_project(project_id, 'info', f"Repository cloned successfully to {repo_path}")
+        project.last_pulled_at = timezone.now()
         
         # Get current commit hash
         commit_hash = git_manager.get_commit_hash(repo_path)
@@ -466,12 +467,12 @@ def clone_project_task(self, project_id: int, sync: bool = False, resume_stuck: 
         
         project.status = 'ready'
         if sync and commit_hash and commit_hash == previous_commit:
-            project.save(update_fields=['status', 'git_commit', 'updated_at'])
+            project.save(update_fields=['status', 'git_commit', 'last_pulled_at', 'updated_at'])
             log_project(project_id, 'info', f"Auto-sync: no new commits ({commit_hash[:8]}), nothing to update")
             return
 
         project.last_build_at = timezone.now()
-        project.save(update_fields=['status', 'git_commit', 'last_build_at', 'updated_at'])
+        project.save(update_fields=['status', 'git_commit', 'last_build_at', 'last_pulled_at', 'updated_at'])
         
         log_project(project_id, 'info', "Clone completed successfully")
         logger.info(f"Successfully cloned project {project_id}")
@@ -541,7 +542,8 @@ def analyze_requirements_task(self, project_id: int, sync: bool = False):
             if not commit_hash:
                 raise RequirementsParseError('Could not determine the project checkout commit.')
             project.git_commit = commit_hash
-            project.save(update_fields=['git_commit'])
+            project.last_pulled_at = timezone.now()
+            project.save(update_fields=['git_commit', 'last_pulled_at'])
         if not project.git_commit:
             raise RequirementsParseError('Project checkout has no recorded commit; sync the project first.')
         

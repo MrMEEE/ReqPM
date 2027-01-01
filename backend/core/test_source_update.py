@@ -1049,6 +1049,21 @@ class SourceUpdateReviewTests(TestCase):
         self.assertTrue(Package.objects.filter(project=self.project, name='demo').exists())
         self.assertFalse(Package.objects.filter(project=self.project, name='unreviewed').exists())
 
+    def test_every_pull_is_recorded_even_without_new_commits(self):
+        from backend.apps.projects.tasks import clone_project_task
+
+        with patch('backend.apps.projects.tasks.analyze_requirements_task.delay'), \
+             patch('backend.apps.packages.tasks.generate_all_spec_files_task.delay'), \
+             patch('backend.apps.packages.tasks.refresh_missing_packages_state_task.delay'), \
+             patch('backend.apps.projects.tasks.resolve_dependencies_task.delay'):
+            clone_project_task.run(self.project.pk, sync=True)
+            self.project.refresh_from_db()
+            first = self.project.last_pulled_at
+            self.assertIsNotNone(first)
+            clone_project_task.run(self.project.pk, sync=True)
+        self.project.refresh_from_db()
+        self.assertGreater(self.project.last_pulled_at, first)
+
     @patch('backend.apps.projects.source_update.PyPIClient')
     @patch('backend.apps.projects.source_update.query_distribution', return_value={})
     def test_previously_skipped_change_can_be_accepted_if_source_reverts(self, query, pypi):

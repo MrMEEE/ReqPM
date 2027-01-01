@@ -108,6 +108,9 @@ class Project(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     last_build_at = models.DateTimeField(null=True, blank=True)
+    last_pulled_at = models.DateTimeField(
+        null=True, blank=True, help_text=_('When the source repository was last fetched'),
+    )
     
     class Meta:
         db_table = 'projects'

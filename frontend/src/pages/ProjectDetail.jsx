@@ -1043,6 +1043,12 @@ export default function ProjectDetail() {
                 <p className="text-gray-200 font-mono text-sm">{project.git_commit.substring(0, 8)}</p>
               </div>
             )}
+            {project.last_pulled_at && (
+              <div>
+                <label className="text-sm font-medium text-gray-400">Last pulled</label>
+                <p className="text-gray-200">{new Date(project.last_pulled_at).toLocaleString()}</p>
+              </div>
+            )}
           </div>
         </div>
 

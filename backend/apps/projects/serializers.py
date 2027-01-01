@@ -102,13 +102,13 @@ class ProjectDetailSerializer(serializers.ModelSerializer):
             'parallel_builds', 'build_repositories', 'enable_epel',
             'branches', 'build_configs', 'collaborators',
             'package_count', 'build_count',
-            'created_at', 'updated_at', 'last_build_at'
+            'created_at', 'updated_at', 'last_build_at', 'last_pulled_at'
         ]
         read_only_fields = [
             'id', 'git_commit', 'status', 'status_message', 'source_update_graph_pending', 'owner',
             'branches', 'build_configs', 'collaborators',
             'package_count', 'build_count',
-            'created_at', 'updated_at', 'last_build_at'
+            'created_at', 'updated_at', 'last_build_at', 'last_pulled_at'
         ]
         extra_kwargs = {
             'git_ssh_key': {'write_only': True},
