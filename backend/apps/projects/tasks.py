@@ -384,6 +384,29 @@ def refresh_all_distribution_availability_task():
         refresh_distribution_availability_task.delay(project_id)
 
 
+@shared_task
+def refresh_stale_distribution_availability_task():
+    """Refresh the projects where stale distribution availability keeps packages waiting."""
+    from django.core.cache import cache
+    from backend.apps.packages.distribution_conversion import snapshot_stale
+    from backend.apps.packages.models import Package
+
+    blocking = (Package.objects
+                .filter(build_status='not_required', dependents__package__build_status__in=(
+                    'waiting_for_deps', 'dep_build_pending', 'missing_packages'))
+                .exclude(distribution_selection={})
+                .select_related('project').prefetch_related('dependents').distinct())
+    stale = set()
+    for package in blocking:
+        if package.project_id not in stale and snapshot_stale(package):
+            stale.add(package.project_id)
+    for project_id in stale:
+        # A refresh that keeps failing leaves the project stale; do not repeat it on every run.
+        if cache.add(f'distribution-stale-refresh:{project_id}', True, timeout=900):
+            refresh_distribution_availability_task.delay(project_id)
+    return sorted(stale)
+
+
 
 @shared_task(bind=True, max_retries=3)
 def clone_project_task(self, project_id: int, sync: bool = False, resume_stuck: bool = False):

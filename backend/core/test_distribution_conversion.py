@@ -791,7 +791,7 @@ class DistributionConversionTests(TestCase):
             distribution_checked_at=timezone.now() - timedelta(hours=7),
         )
         blocker = get_dependency_blockers(self.consumer)[0]['candidates'][0]
-        self.assertEqual(blocker['reason'], 'Distribution availability is stale; refresh required')
+        self.assertEqual(blocker['reason'], 'Distribution availability is stale; it is refreshed automatically')
 
     def test_waiting_blocker_explains_fresh_distribution_version_conflict(self):
         from backend.apps.packages.serializers import get_dependency_blockers

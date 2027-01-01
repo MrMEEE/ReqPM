@@ -1,7 +1,7 @@
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from backend.apps.packages.distribution import DistributionQueryError
@@ -26,6 +26,30 @@ class DistributionAvailabilityTests(TestCase):
         minutes = sorted(hour * 60 + minute for hour in schedule.hour for minute in schedule.minute)
         gaps = [later - earlier for earlier, later in zip(minutes, minutes[1:] + [minutes[0] + 1440])]
         self.assertLess(max(gaps), 6 * 60)
+
+    @override_settings(CACHES={'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}})
+    @patch('backend.apps.projects.tasks.refresh_distribution_availability_task.delay')
+    def test_stale_availability_that_keeps_a_package_waiting_is_refreshed(self, refresh):
+        from django.core.cache import cache
+        from backend.apps.projects.tasks import refresh_stale_distribution_availability_task
+
+        cache.clear()
+        # Selected but never checked, so its availability is stale.
+        self.package.build_status = 'not_required'
+        self.package.distribution_selection = {'provider': PROVIDER}
+        self.package.save(update_fields=['build_status', 'distribution_selection'])
+        consumer = Package.objects.create(project=self.project, name='msal', build_status='completed')
+        PackageDependency.objects.create(package=consumer, depends_on=self.package)
+
+        refresh_stale_distribution_availability_task.run()
+        refresh.assert_not_called()
+
+        consumer.build_status = 'waiting_for_deps'
+        consumer.save(update_fields=['build_status'])
+        refresh_stale_distribution_availability_task.run()
+        # A refresh that did not help is not queued again right away.
+        refresh_stale_distribution_availability_task.run()
+        refresh.assert_called_once_with(self.project.pk)
 
     @patch('backend.apps.projects.tasks.send_project_update')
     @patch('backend.apps.packages.distribution.query_distribution')

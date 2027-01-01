@@ -15,7 +15,7 @@ def _distribution_blocker_reason(package):
     if package.distribution_error:
         return 'Distribution availability check failed; refresh required'
     if snapshot_stale(package):
-        return 'Distribution availability is stale; refresh required'
+        return 'Distribution availability is stale; it is refreshed automatically'
     selected = package.distribution_selection.get('provider', {})
     provider = next(
         (item for item in package.distribution_providers if _same_provider(item, selected)),
