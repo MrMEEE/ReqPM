@@ -412,6 +412,10 @@ templates:
     label: My application
     description: Shown in the release form
     spec: myapp.spec              # the release's "Spec path" overrides this
+    render:
+      myapp.spec.in: myapp.spec
+      myapp.service.in: myapp.service
+    values: {service_user: myapp}  # repository-owned template defaults
     requires_network: true        # shown as a hint in the release form
     parameters:
       component_ref: {label: Component git ref, help: Blank means latest, default: ''}
@@ -422,6 +426,17 @@ templates:
       script: reqpm/test.sh
       web: {port: 8443, health_path: /ping, username: admin}
 ```
+
+The optional `render` mapping creates files from templates during source
+preparation, before the resource archive and SRPM are created. Destinations must
+be new files inside the repository. Templates use literal `@REQPM_NAME@`,
+`@REQPM_VERSION@`, `@REQPM_PYTHON_VERSION@`, `@REQPM_GIT_URL@`,
+`@REQPM_WITH_UI@`, `@REQPM_CHANGELOG_DATE@`, `@REQPM_VALUE_<NAME>@` (from
+`values`) and `@REQPM_PARAM_<NAME>@` (selected parameters). Unknown placeholders
+fail the build; template code is never executed. Parameters may declare a
+`pattern` regular expression, checked against their complete selected value.
+Rendered specs still preserve saved manual/AI fixes on normal builds; use
+**Fresh spec build** to adopt changed template structure or macros.
 
 The prepare script runs in a mock chroot with network access before the SRPM is
 built, for example to vendor dependencies. It gets `REQPM_OUTPUT`,

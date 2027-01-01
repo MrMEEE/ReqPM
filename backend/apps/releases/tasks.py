@@ -409,6 +409,8 @@ def prepare_release_sources(release, reseed: bool = False, changelog_note: str |
                     'REQPM_GIT_URL': release.git_url,
                     'REQPM_WITH_UI': '1' if release.enable_network else '0',
                     'REQPM_CHANGELOG_DATE': datetime.now().strftime('%a %b %d %Y'),
+                    **{f'REQPM_VALUE_{name.upper()}': str(value)
+                       for name, value in template['values'].items()},
                     **{f'REQPM_PARAM_{name.upper()}': value
                        for name, value in snapshot['parameters'].items()},
                 })

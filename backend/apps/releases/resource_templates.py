@@ -8,6 +8,9 @@ The repository describes its templates in ``reqpm.yaml``::
         label: My application
         description: Shown in the release form
         spec: myapp.spec              # release "Spec path" overrides this
+        render:                       # populated before source archiving
+          myapp.spec.in: myapp.spec
+          myapp.service.in: myapp.service
         requires_network: true        # shown as a hint in the release form
         parameters:
           component_ref: {label: Component git ref, help: Blank means latest, default: ''}
@@ -164,18 +167,43 @@ def _template(checkout: Path, key: str, data: dict) -> dict:
         'parameters': [],
         'prepare': None,
         'test': None,
+        'render': {},
+        'values': _mapping(data.get('values'), f'{where} values'),
     }
+    if not all(isinstance(name, str) and PARAMETER_RE.fullmatch(name)
+               and isinstance(value, (str, int, float, bool))
+               for name, value in template['values'].items()):
+        raise TemplateError(f'{where}: values must map valid parameter names to scalar values.')
+    for source, target in _mapping(data.get('render'), f'{where} render').items():
+        _repo_file(checkout, source, f'{where} render source')
+        if not isinstance(target, str) or not target or Path(target).is_absolute() or '..' in Path(target).parts:
+            raise TemplateError(f'{where}: render destinations must be relative repository paths.')
+        destination = (checkout / target).resolve()
+        if checkout.resolve() not in destination.parents or destination.exists():
+            raise TemplateError(f'{where}: render destination "{target}" must be a new repository file.')
+        if target in template['render'].values():
+            raise TemplateError(f'{where}: duplicate render destination "{target}".')
+        template['render'][source] = target
     if data.get('spec'):
-        template['spec'] = _repo_file(checkout, data['spec'], f'{where} spec')
+        template['spec'] = (
+            data['spec'] if data['spec'] in template['render'].values()
+            else _repo_file(checkout, data['spec'], f'{where} spec')
+        )
     for name, options in _mapping(data.get('parameters'), f'{where} parameters').items():
         if not isinstance(name, str) or not PARAMETER_RE.match(name):
             raise TemplateError(f'{where}: invalid parameter name "{name}" (use a-z, 0-9 and _).')
         options = _mapping(options, f'{where} parameter {name}')
+        pattern = str(options.get('pattern') or '')
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise TemplateError(f'{where} parameter {name}: invalid validation pattern.') from exc
         template['parameters'].append({
             'name': name,
             'label': str(options.get('label') or name),
             'help': str(options.get('help') or ''),
             'default': str(options.get('default') or ''),
+            'pattern': pattern,
         })
     prepare = _mapping(data.get('prepare'), f'{where} prepare')
     if prepare:
@@ -233,8 +261,34 @@ def snapshot(checkout: Path, template: dict, values: dict) -> dict:
         'prepare': None,
         'test': None,
     }
+    for parameter in template['parameters']:
+        if parameter['pattern'] and not re.fullmatch(
+                parameter['pattern'], result['parameters'][parameter['name']]):
+            raise TemplateError(f'Invalid value for template parameter "{parameter["name"]}".')
     for step in ('prepare', 'test'):
         if template[step] is not None:
             script = template[step]['script']
             result[step] = {**template[step], 'script': (checkout / script).read_text() if script else ''}
     return result
+
+
+def render_resources(checkout: Path, template: dict, context: dict[str, str]) -> None:
+    """Expand explicit @REQPM_...@ placeholders without interpreting template code."""
+    placeholder = re.compile(r'@REQPM_[A-Z0-9_]+@')
+    rendered = {}
+    for source, target in template['render'].items():
+        text = (checkout / source).read_text()
+
+        def replace(match):
+            name = match.group()[1:-1]
+            if name not in context:
+                raise TemplateError(f'{source}: undefined template value "{name}".')
+            return str(context[name])
+
+        rendered[target] = placeholder.sub(replace, text)
+        if '@REQPM_' in rendered[target]:
+            raise TemplateError(f'{source}: unresolved or malformed template placeholder.')
+    for target, text in rendered.items():
+        destination = checkout / target
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(text)

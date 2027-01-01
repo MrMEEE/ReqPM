@@ -14,7 +14,7 @@ from rest_framework.test import APIClient
 
 from backend.apps.packages.models import Package, SpecFileRevision
 from backend.apps.projects.models import Project
-from backend.apps.releases import spec_templates, tasks
+from backend.apps.releases import resource_templates, spec_templates, tasks
 from backend.apps.releases.models import Release, ReleaseBuild, rpm_version_from_ref
 from backend.apps.releases.resource_templates import TemplateError
 
@@ -212,7 +212,7 @@ class PrepareReleaseSourcesTests(ReleaseTestBase):
                 '    parameters:\n'
                 "      component_ref: {label: Component ref, default: main}\n"
                 '    prepare: {script: reqpm/prepare.sh, packages: [git-core]}\n'
-                '    test: {script: reqpm/test.sh, port: 8443, health_path: /ping, username: root}\n'
+                '    test: {script: reqpm/test.sh, web: {port: 8443, health_path: /ping, username: root}}\n'
             )
         _git(repo, 'init', '-q', '-b', 'main')
         _git(repo, 'add', '.')
@@ -244,6 +244,64 @@ class PrepareReleaseSourcesTests(ReleaseTestBase):
         release = self.make_release(spec_repo_url=str(self._resources_repo()), spec_template='other')
         with self.assertRaisesRegex(TemplateError, 'not defined'):
             tasks.prepare_release_sources(release)
+
+    def test_renders_resources_before_archiving_and_preserves_spec_fixes(self):
+        repo = self._resources_repo(manifest=False)
+        (repo / 'demo.spec').unlink()
+        (repo / 'demo.spec.in').write_text(
+            'Name: @REQPM_NAME@\nVersion: @REQPM_VERSION@\nRelease: 1\n'
+            '%global pyversion @REQPM_PYTHON_VERSION@\nRequires: podman\n'
+            '# ReqPM:project-requires-begin\n# ReqPM:project-requires-end\n'
+            '%description\nx\n%install\nmake install\n')
+        (repo / 'demo.service.in').write_text('User=@REQPM_VALUE_ACCOUNT@\nRef=@REQPM_PARAM_REF@\n')
+        (repo / 'reqpm.yaml').write_text(
+            'templates:\n  demo:\n    spec: demo.spec\n'
+            '    render: {demo.spec.in: demo.spec, demo.service.in: demo.service}\n'
+            '    values: {account: demo}\n'
+            '    parameters:\n      ref: {default: main, pattern: "[a-z0-9]+"}\n')
+        _git(repo, 'add', '-A')
+        _git(repo, 'commit', '-qm', 'templates')
+        self._add_dep_packages()
+        release = self.make_release(spec_repo_url=str(repo), template_parameters={'ref': 'v2'})
+        revision, _ = tasks.prepare_release_sources(release)
+        self.assertIn('Requires: podman', revision.content)
+        self.assertIn('Requires:       python3dist(django-ansible-base)', revision.content)
+        self.assertIn('%global pyversion 1.0.0', revision.content)
+        self.assertNotIn('@REQPM_', revision.content)
+        sources = self.tmp / 'build' / 'sources' / 'demoapp'
+        self.assertEqual((sources / 'demo.service').read_text(), 'User=demo\nRef=v2\n')
+        self.assertFalse((sources / 'demo.service.in').exists())
+        with tarfile.open(sources / 'release-resources.tar.gz') as archive:
+            self.assertEqual(archive.extractfile('release-resources/demo.service').read(),
+                             b'User=demo\nRef=v2\n')
+        SpecFileRevision.objects.create(
+            package=release.package, content=revision.content.replace('make install', 'make install FIXED=1'))
+        latest, _ = tasks.prepare_release_sources(release)
+        self.assertIn('make install FIXED=1', latest.content)
+
+    def test_invalid_resource_placeholders_and_parameter_values_fail(self):
+        repo = self.tmp / 'render'
+        repo.mkdir()
+        (repo / 'spec.in').write_text('Version: @REQPM_MISSING@\n')
+        (repo / 'reqpm.yaml').write_text(
+            'templates:\n  demo:\n    spec: demo.spec\n'
+            '    render: {spec.in: demo.spec}\n'
+            '    parameters:\n      ref: {default: main, pattern: "[a-z]+"}\n')
+        template = resource_templates.load_templates(repo)['demo']
+        with self.assertRaisesRegex(TemplateError, 'undefined template value'):
+            resource_templates.render_resources(repo, template, {})
+        self.assertFalse((repo / 'demo.spec').exists())
+        with self.assertRaisesRegex(TemplateError, 'Invalid value'):
+            resource_templates.snapshot(repo, template, {'ref': 'main;bad'})
+        (repo / 'spec.in').write_text('Version: @REQPM_version@\n')
+        with self.assertRaisesRegex(TemplateError, 'malformed'):
+            resource_templates.render_resources(repo, template, {})
+        for destination in ('../outside.spec', '/outside.spec', 'spec.in'):
+            with self.subTest(destination=destination):
+                (repo / 'reqpm.yaml').write_text(
+                    f'templates:\n  demo:\n    render: {{spec.in: {destination}}}\n')
+                with self.assertRaises(TemplateError):
+                    resource_templates.load_templates(repo)
 
     def test_update_dependencies_keeps_the_rest_of_the_saved_spec(self):
         repo = self._resources_repo(manifest=False, spec=(
