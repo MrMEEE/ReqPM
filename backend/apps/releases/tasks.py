@@ -700,6 +700,26 @@ def on_release_package_built(package_id: int, rpm_paths: list[str], srpm_path: s
     _log(release, 'info', message)
 
 
+def refresh_release_repositories(package) -> None:
+    """Add a newly built project package to the release repositories that lack it."""
+    from backend.apps.releases.models import Release, ReleaseBuild
+
+    name = spec_templates.python_dist_name(package.python_name or package.name)
+    releases = Release.objects.select_related('project', 'package').filter(project_id=package.project_id)
+    for release in releases:
+        build = release.latest_build
+        if build is None or build.status != ReleaseBuild.Status.COMPLETED:
+            continue
+        unmet = {spec_templates.python_dist_name(match.group(1))
+                 for req in build.unmet_requires if (match := _PYDIST_RE.match(req))}
+        if name not in unmet:
+            continue
+        assemble_release_repo(release, build)
+        _log(release, 'info', f"Added {package.name} to the release repository: "
+                              f"{repository_status_message(build)}")
+        _notify(release)
+
+
 # ---------------------------------------------------------------------------
 # Repository assembly
 # ---------------------------------------------------------------------------
@@ -801,40 +821,50 @@ def assemble_release_repo(release, build) -> Path:
     from backend.apps.repositories.models import Repository
 
     repo_dir = release_repo_dir(release, build.version, build.rhel_version)
-    if repo_dir.exists():
-        shutil.rmtree(repo_dir)
-    (repo_dir / 'Packages').mkdir(parents=True)
+    # Assembled beside the repository and then swapped in: a repository in use
+    # stays complete, and a failed assembly leaves the previous one in place.
+    staging = repo_dir.with_name(f'.{repo_dir.name}.new')
+    previous = repo_dir.with_name(f'.{repo_dir.name}.old')
+    shutil.rmtree(staging, ignore_errors=True)
+    (staging / 'Packages').mkdir(parents=True)
 
     release_rpms: list[Path] = []
     for path in build.rpm_files:
         src = Path(path)
         if src.exists():
-            dest = repo_dir / 'Packages' / src.name
+            dest = staging / 'Packages' / src.name
             _link_or_copy(src, dest)
             release_rpms.append(dest)
     if not release_rpms:
         raise ReleaseError("The release build produced no RPMs")
     if build.srpm_file and Path(build.srpm_file).exists():
-        (repo_dir / 'SRPMS').mkdir(exist_ok=True)
-        _link_or_copy(Path(build.srpm_file), repo_dir / 'SRPMS' / Path(build.srpm_file).name)
+        (staging / 'SRPMS').mkdir(exist_ok=True)
+        _link_or_copy(Path(build.srpm_file), staging / 'SRPMS' / Path(build.srpm_file).name)
 
     dep_rpms = []
     for src in collect_project_rpms(release.project_id, build.rhel_version):
-        dest = repo_dir / 'Packages' / src.name
+        dest = staging / 'Packages' / src.name
         if not dest.exists():
             _link_or_copy(src, dest)
             dep_rpms.append(dest)
 
-    result = subprocess.run(['createrepo_c', str(repo_dir)], capture_output=True, text=True, timeout=600)
+    result = subprocess.run(['createrepo_c', str(staging)], capture_output=True, text=True, timeout=600)
     if result.returncode != 0:
         raise ReleaseError(f"createrepo_c failed: {result.stderr.strip()[-1000:]}")
-
-    build.repo_path = str(repo_dir)
-    build.repo_package_count = len(release_rpms) + len(dep_rpms)
-    build.unmet_requires = find_unmet_python_requires(
+    unmet = find_unmet_python_requires(
         release_rpms, release_rpms + dep_rpms,
         frozenset(spec_templates.project_python_names(release, 'not_required')),
     )
+
+    shutil.rmtree(previous, ignore_errors=True)
+    if repo_dir.exists():
+        repo_dir.rename(previous)
+    staging.rename(repo_dir)
+    shutil.rmtree(previous, ignore_errors=True)
+
+    build.repo_path = str(repo_dir)
+    build.repo_package_count = len(release_rpms) + len(dep_rpms)
+    build.unmet_requires = unmet
     build.save(update_fields=['repo_path', 'repo_package_count', 'unmet_requires'])
 
     from backend.apps.packages.artifact_paths import release_repository_root

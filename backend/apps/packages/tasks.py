@@ -1751,6 +1751,11 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                     logger.warning(f"Could not update project local repo after build of {package.name}: {e}")
                     log_package(package_id, 'error', f"Could not update project local repo: {e}")
                     raise
+                try:
+                    from backend.apps.releases.tasks import refresh_release_repositories
+                    refresh_release_repositories(package)
+                except Exception as e:
+                    logger.exception(f"Could not refresh release repositories after build of {package.name}: {e}")
 
             log_project(project.id, 'info', f"Build completed for {package.name}")
             log_package(package_id, 'info', f"Build completed successfully")

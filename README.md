@@ -370,7 +370,8 @@ repository containing the release RPMs **plus every completed package of that pr
    `BUILD_DIR/releases/<id>/repo/<version>/el<N>/` (with a `latest` symlink),
    indexed with `createrepo_c` and registered as repository `release-<name>` on
    the project. Python requirements of the release that nothing in the
-   repository provides are listed on the release page.
+   repository provides are listed on the release page; when the dependency
+   project later builds one of them, it is added to the repository.
 
 **New version** bumps the version/ref and rebuilds while keeping the current
 spec, including fixes; only `Version`, `Release` and the changelog change.

@@ -402,6 +402,51 @@ class AssembleRepoTests(ReleaseTestBase):
         self.assertEqual(release.status, Release.Status.BUILDING)
         self.assertEqual(release.status_message, 'Building')
 
+    def _completed_build(self, release):
+        rpm = self._fake_rpm(self.tmp / 'rpms', 'demoapp-1.0.0-1.el9.noarch.rpm')
+        return ReleaseBuild.objects.create(
+            release=release, version='1.0.0', rhel_version='9',
+            status=ReleaseBuild.Status.COMPLETED, rpm_files=[str(rpm)],
+        )
+
+    @patch('backend.apps.releases.tasks.subprocess.run')
+    def test_built_requirement_is_added_to_the_release_repository_lacking_it(self, run):
+        run.return_value = subprocess.CompletedProcess([], 0, '', '')
+        release = self.make_release(status=Release.Status.COMPLETED)
+        build = self._completed_build(release)
+        with patch('backend.apps.releases.tasks.find_unmet_python_requires', return_value=['python3dist(six)']):
+            tasks.assemble_release_repo(release, build)
+        local = self.tmp / 'build' / 'projects' / str(self.project.id) / 'el9'
+        self._fake_rpm(local, 'python3-six-1.0-1.el9.noarch.rpm')
+        added = Path(build.repo_path) / 'Packages' / 'python3-six-1.0-1.el9.noarch.rpm'
+
+        # The repository stays a snapshot for packages it is not waiting for.
+        tasks.refresh_release_repositories(
+            Package.objects.create(project=self.project, name='attrs', version='23.1', build_status='completed'))
+        self.assertFalse(added.exists())
+
+        with patch('backend.apps.releases.tasks.find_unmet_python_requires', return_value=[]):
+            tasks.refresh_release_repositories(
+                Package.objects.create(project=self.project, name='Six', version='1.0', build_status='completed'))
+        build.refresh_from_db()
+        release.refresh_from_db()
+        self.assertTrue(added.is_file())
+        self.assertEqual(build.unmet_requires, [])
+        self.assertEqual(release.status_message, 'Repository ready with 2 package(s)')
+
+    @patch('backend.apps.releases.tasks.find_unmet_python_requires', return_value=[])
+    @patch('backend.apps.releases.tasks.subprocess.run')
+    def test_failed_reassembly_keeps_the_existing_repository(self, run, _unmet):
+        run.return_value = subprocess.CompletedProcess([], 0, '', '')
+        release = self.make_release(status=Release.Status.COMPLETED)
+        build = self._completed_build(release)
+        tasks.assemble_release_repo(release, build)
+
+        run.return_value = subprocess.CompletedProcess([], 1, '', 'boom')
+        with self.assertRaisesRegex(tasks.ReleaseError, 'boom'):
+            tasks.assemble_release_repo(release, build)
+        self.assertTrue((Path(build.repo_path) / 'Packages' / 'demoapp-1.0.0-1.el9.noarch.rpm').is_file())
+
 
 class ReleaseStatusSyncTests(ReleaseTestBase):
     def test_package_failure_marks_release_failed(self):
