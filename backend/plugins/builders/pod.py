@@ -329,6 +329,49 @@ def build_rpm_in_pod(build_args, memory_limit, memory_request, package_id=None, 
         result_path.unlink(missing_ok=True)
 
 
+def run_prepare_in_pod(prepare_args, memory_limit, memory_request, package_id=None, cpu_limit='1',
+                       timeout=3600, disk_limit='20Gi'):
+    """Run one ``MockBuilder.run_prepare`` call in a dedicated pod; returns ``(success, log)``."""
+    name = f'reqpm-build-prepare-{package_id or 0}-{secrets.token_hex(3)}'
+    request_path = Path(prepare_args['output_dir']).parent / f'.{name}.request.json'
+    result_path = request_path.with_name(f'.{name}.result.json')
+    core = None
+    try:
+        namespace, core = _clients()
+        if package_id is not None:
+            delete_build_pods(package_id)
+        request_path.write_text(json.dumps(
+            {**prepare_args, 'action': 'prepare', 'result_path': str(result_path)},
+        ))
+        worker = core.read_namespaced_pod(os.environ['POD_NAME'], namespace)
+        manifest = pod_manifest(name, worker, request_path, package_id, memory_limit, memory_request,
+                                cpu_limit, timeout, disk_limit)
+        core.create_namespaced_pod(namespace, manifest)
+        logger.info('Started prepare pod %s', name)
+
+        pod = _wait_for_pod(core, namespace, name)
+        if result_path.exists():
+            result = json.loads(result_path.read_text())
+            return result['success'], result['log']
+        reason, _ = _failure_reason(pod, manifest['spec']['containers'][0]['resources']['limits']['memory'],
+                                    timeout)
+        output = ''
+        if pod is not None:
+            try:
+                output = core.read_namespaced_pod_log(name, namespace, tail_lines=2000)
+            except Exception as exc:
+                logger.warning('Could not read log of prepare pod %s: %s', name, exc)
+        return False, f'{output}\n{reason}'.strip()
+    except Exception as exc:
+        logger.exception('Prepare pod %s failed', name)
+        return False, f'Prepare pod error: {exc}'
+    finally:
+        if core is not None:
+            _delete_pod(core, namespace, name)
+        request_path.unlink(missing_ok=True)
+        result_path.unlink(missing_ok=True)
+
+
 def _follow_logs(output_dir, stop):
     """Copy Mock's logs to stdout so ``oc logs -f`` shows the build."""
     offsets = {}
@@ -360,11 +403,19 @@ def main(request_path):
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     build_args = json.loads(Path(request_path).read_text())
     result_path = Path(build_args.pop('result_path'))
+    builder = MockBuilder(SimpleNamespace(REQPM={'AUTO_UPDATE_GPG_KEYS': False}))
+    if build_args.pop('action', None) == 'prepare':
+        success, log = builder.run_prepare(**build_args)
+        partial = result_path.with_suffix('.tmp')
+        partial.write_text(json.dumps({'success': success, 'log': log}))
+        partial.replace(result_path)
+        print(log)
+        return 0 if success else 1
+
     # Logs from a previous build of this package must not be replayed.
     for log_name in ('root.log', 'build.log'):
         (Path(build_args['output_dir']) / log_name).unlink(missing_ok=True)
 
-    builder = MockBuilder(SimpleNamespace(REQPM={'AUTO_UPDATE_GPG_KEYS': False}))
     # The pod's activeDeadlineSeconds enforces the configured build timeout.
     builder.build_timeout = None
     stop = threading.Event()

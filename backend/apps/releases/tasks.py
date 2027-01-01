@@ -4,6 +4,7 @@ assemble a DNF repository with the release RPMs plus all project packages.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -19,14 +20,14 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from backend.apps.releases import spec_templates
+from backend.apps.releases import resource_templates, spec_templates
 from backend.core.git_auth import git_auth_env
 from .vm_tests import start_release_test, stop_release_test  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
 GIT_TIMEOUT = 900
-RECEPTOR_GIT_URL = 'https://github.com/ansible/receptor.git'
+PREPARE_FILE = '.reqpm-prepare.json'
 _SPEC_TAG_RE = r'^({tag}:\s*)(.*)$'
 _DEBUG_RPM_RE = re.compile(r'-(debuginfo|debugsource)-')
 
@@ -304,70 +305,38 @@ def _update_mirror(url: str, mirror: Path, credential=None) -> None:
             _git(['clone', '--mirror', url, str(mirror)], auth=auth)
 
 
-def prepare_receptor_source(release, temporary_dir: Path):
-    """Resolve and vendor Receptor before entering the network-isolated build."""
-    mirror = _release_root(release) / 'receptor.git'
-    _update_mirror(RECEPTOR_GIT_URL, mirror)
-    ref = release.receptor_ref.strip()
-    if not ref:
-        tags = _git(['tag', '--list', 'v[0-9]*'], cwd=mirror).splitlines()
-        stable = [(tuple(map(int, match.groups())), tag) for tag in tags
-                  if (match := re.fullmatch(r'v(\d+)\.(\d+)\.(\d+)', tag))]
-        if not stable:
-            raise ReleaseError('No stable Receptor tags found.')
-        ref = max(stable)[1]
-    try:
-        commit = _git(['rev-parse', '--verify', '--end-of-options', f'{ref}^{{commit}}'], cwd=mirror).strip()
-    except ReleaseError as exc:
-        raise ReleaseError(f"Receptor git ref '{ref}' was not found.") from exc
-    version = ref[1:] if re.fullmatch(r'v\d+\.\d+\.\d+', ref) else f'0^git{commit[:12]}'
-    gomod = _git(['show', f'{commit}:go.mod'], cwd=mirror)
-    match = re.search(r'(?m)^go\s+(\d+\.\d+(?:\.\d+)?)\s*$', gomod)
-    if not match:
-        raise ReleaseError('Receptor go.mod does not specify a supported Go version.')
-    go_version = match.group(1)
-    checkout = temporary_dir / 'receptor-src'
-    _git(['clone', '--shared', '--no-checkout', str(mirror), str(checkout)])
-    _git(['checkout', '--detach', commit], cwd=checkout)
-    _log(release, 'info', f'Vendoring Receptor {ref} ({commit[:12]}); this needs host network access.')
-    try:
-        result = subprocess.run(
-            ['go', 'mod', 'vendor'], cwd=checkout,
-            env=dict(os.environ, GOTOOLCHAIN='local'),
-            capture_output=True, text=True, timeout=GIT_TIMEOUT,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ReleaseError(f'Unable to vendor Receptor Go modules: {exc}') from exc
-    if result.returncode:
-        raise ReleaseError(f"Unable to vendor Receptor Go modules: {(result.stderr or result.stdout).strip()[-2000:]}")
-    archive = temporary_dir / 'receptor-src.tar.gz'
-    with tarfile.open(archive, 'w:gz') as tar:
-        tar.add(checkout, arcname='receptor-src',
-                filter=lambda entry: None if entry.name == 'receptor-src/.git' else entry)
-    return ref, commit, version, go_version, archive
-
-
-def _checkout_spec_repo(release, dest: Path) -> Path:
-    """Clone release resources and return the spec file path."""
+def _clone_resources(release, dest: Path) -> None:
     ref = release.spec_repo_ref
     with git_auth_env(release.spec_repo_credential, release.spec_repo_url) as auth:
         try:
             args = ['clone', '--depth', '1']
             if ref:
                 args += ['--branch', ref]
-            _git(args + [release.spec_repo_url, str(dest)], auth=auth)
+            _git(args + ['--', release.spec_repo_url, str(dest)], auth=auth)
         except ReleaseError:
             if not ref:
                 raise
             # ref may be a commit sha, which --branch does not accept
             shutil.rmtree(dest, ignore_errors=True)
-            _git(['clone', release.spec_repo_url, str(dest)], auth=auth)
+            _git(['clone', '--', release.spec_repo_url, str(dest)], auth=auth)
             _git(['checkout', ref], cwd=dest)
 
-    if release.spec_path:
-        spec = (dest / release.spec_path).resolve()
+
+def list_resource_templates(release) -> list[dict]:
+    """Templates offered by the release resources repository of ``release`` (may be unsaved)."""
+    with tempfile.TemporaryDirectory(prefix='reqpm-templates-') as tmp:
+        checkout = Path(tmp) / 'resources'
+        _clone_resources(release, checkout)
+        return list(resource_templates.load_templates(checkout).values())
+
+
+def _find_spec(release, dest: Path, template_spec: str = '') -> Path:
+    """Spec file path of a resources checkout."""
+    spec_path = release.spec_path or template_spec
+    if spec_path:
+        spec = (dest / spec_path).resolve()
         if dest.resolve() not in spec.parents or not spec.is_file():
-            raise ReleaseError(f"Spec file '{release.spec_path}' not found in release resources")
+            raise ReleaseError(f"Spec file '{spec_path}' not found in release resources")
         return spec
     named = list(dest.rglob(f'{release.name}.spec'))
     specs = named or sorted(p for p in dest.rglob('*.spec') if '.git' not in p.parts)
@@ -376,6 +345,7 @@ def _checkout_spec_repo(release, dest: Path) -> Path:
     if dest.resolve() not in specs[0].resolve().parents:
         raise ReleaseError('The release resources spec must stay inside its repository.')
     return specs[0]
+
 
 
 def _archive_release_resources(checkout: Path, destination: Path) -> None:
@@ -419,14 +389,18 @@ def prepare_release_sources(release, reseed: bool = False, changelog_note: str |
 
     latest = SpecFileRevision.objects.filter(package=package).order_by('-created_at').first()
     extra_files: list[Path] = []
+    snapshot = None
     with tempfile.TemporaryDirectory(prefix='reqpm-release-') as tmp:
         tmp_path = Path(tmp)
-        receptor = None
-        if not release.spec_repo_url and release.spec_template == spec_templates.TEMPLATE_AWX:
-            receptor = prepare_receptor_source(release, tmp_path)
         if release.spec_repo_url:
             resources_dir = tmp_path / 'resources'
-            spec_file = _checkout_spec_repo(release, resources_dir)
+            _clone_resources(release, resources_dir)
+            templates = resource_templates.load_templates(resources_dir)
+            key = '' if release.spec_template == release.TEMPLATE_PYTHON else release.spec_template
+            template = resource_templates.select_template(templates, key)
+            if template:
+                snapshot = resource_templates.snapshot(resources_dir, template, release.template_parameters)
+            spec_file = _find_spec(release, resources_dir, template['spec'] if template else '')
             resources_archive = tmp_path / 'release-resources.tar.gz'
             _archive_release_resources(resources_dir, resources_archive)
             extra_files = [p for p in spec_file.parent.iterdir()
@@ -437,10 +411,7 @@ def prepare_release_sources(release, reseed: bool = False, changelog_note: str |
             seed_spec = spec_file.read_text()
             resource_commit = _git(['rev-parse', 'HEAD'], cwd=resources_dir).strip()
             seed_message = f"Release resources from {release.spec_repo_url} ({resource_commit})"
-            _log(release, 'info', seed_message)
-            if (release.spec_template == spec_templates.TEMPLATE_AWX
-                    and '# ReqPM:receptor-integration' in seed_spec):
-                receptor = prepare_receptor_source(release, tmp_path)
+            _log(release, 'info', seed_message + (f", template {template['label']}" if template else ''))
         else:
             checkout = tmp_path / 'checkout'
             checkout.mkdir()
@@ -451,19 +422,15 @@ def prepare_release_sources(release, reseed: bool = False, changelog_note: str |
                     (checkout / meta).write_text(content)
                 except ReleaseError:
                     pass
-            license_str = _detect_license(checkout)
-            if release.spec_template == spec_templates.TEMPLATE_AWX:
-                seed_spec = spec_templates.generate_awx_spec(release, license_str, version, py_version)
-                seed_message = 'Generated release spec (AWX template)'
-            else:
-                seed_spec = generate_release_spec(release, license_str, version, py_version)
-                seed_message = 'Generated release spec'
+            seed_spec = generate_release_spec(release, _detect_license(checkout), version, py_version)
+            seed_message = 'Generated release spec'
+        if build is not None:
+            build.template = snapshot
+            build.save(update_fields=['template'])
 
         if latest is None or reseed:
             content = set_spec_version(seed_spec, version, python_version=py_version)
             content = spec_templates.apply_managed_blocks(content, release)
-            if receptor:
-                content = spec_templates.apply_receptor_spec(content, receptor[2], receptor[3])
             if latest is None or latest.content != content:
                 latest = SpecFileRevision.objects.create(
                     package=package, content=content, commit_message=seed_message,
@@ -471,8 +438,6 @@ def prepare_release_sources(release, reseed: bool = False, changelog_note: str |
         else:
             content = set_spec_version(latest.content, version, changelog_note, python_version=py_version)
             content = spec_templates.apply_managed_blocks(content, release)
-            if receptor:
-                content = spec_templates.apply_receptor_spec(content, receptor[2], receptor[3])
             if content != latest.content:
                 latest = SpecFileRevision.objects.create(
                     package=package, content=content,
@@ -490,15 +455,18 @@ def prepare_release_sources(release, reseed: bool = False, changelog_note: str |
         prefix = f"{spec_name}-{version}"
         tarball = sources_dir / f"{prefix}.tar.gz"
         _git(['archive', '--format=tar.gz', f'--prefix={prefix}/', '-o', str(tarball), commit], cwd=mirror)
-        generated = spec_templates.write_extra_sources(release, sources_dir)
-        if receptor:
-            shutil.copy2(receptor[4], sources_dir / 'receptor-src.tar.gz')
-            if build is not None:
-                build.receptor_ref, build.receptor_commit, build.receptor_version = receptor[:3]
-                build.save(update_fields=['receptor_ref', 'receptor_commit', 'receptor_version'])
         for extra in extra_files:
             shutil.copy2(extra, sources_dir / extra.name)
-        extra_files = [*generated, *extra_files]
+        if snapshot and snapshot['prepare']:
+            # Run by the build task, which has Mock.
+            (sources_dir / PREPARE_FILE).write_text(json.dumps({
+                **snapshot['prepare'],
+                'environment': {
+                    'REQPM_VERSION': version,
+                    **{f'REQPM_PARAM_{name.upper()}': value
+                       for name, value in snapshot['parameters'].items()},
+                },
+            }))
 
     package.version = version
     package.status = package.Status.READY
@@ -507,6 +475,77 @@ def prepare_release_sources(release, reseed: bool = False, changelog_note: str |
     _log(release, 'info', f"Prepared {tarball.name} from commit {commit[:12]}"
          + (f" with {len(extra_files)} extra source file(s)" if extra_files else ''))
     return latest, commit
+
+
+def run_release_prepare(package, spec_revision, sources_dir: Path, builder, target: str):
+    """
+    Run the template's prepare script, if one is pending for these sources.
+
+    Returns the spec revision to build, updated with the script's macros.
+    """
+    from backend.apps.packages.models import SpecFileRevision
+    from backend.apps.packages.tasks import log_package
+
+    prepare_file = sources_dir / PREPARE_FILE
+    if not prepare_file.is_file():
+        return spec_revision
+    prepare = json.loads(prepare_file.read_text())
+    output = sources_dir / '.reqpm-output'
+    shutil.rmtree(output, ignore_errors=True)
+    log_package(package.id, 'info', 'Running the release template prepare script (with network access)')
+    archive = sources_dir / 'release-resources.tar.gz'
+    success, log = builder.prepare(
+        script=prepare['script'], target=target, packages=prepare['packages'],
+        environment=prepare['environment'],
+        resources_archive=str(archive) if archive.is_file() else None,
+        output_dir=str(output), package_id=package.id,
+    )
+    if log:
+        log_package(package.id, 'info' if success else 'error', log[-20000:])
+    if not success:
+        shutil.rmtree(output, ignore_errors=True)
+        raise ReleaseError(f"Prepare script failed: {(log.splitlines() or ['no output'])[-1][-500:]}")
+
+    macros, details = {}, {}
+    for path in sorted(output.iterdir()):
+        if path.is_symlink() or not path.is_file() or path.name.startswith('.'):
+            raise ReleaseError(f'Prepare output "{path.name}" must be a regular, visible file.')
+        if path.name == 'reqpm-macros':
+            for line in path.read_text().splitlines():
+                if line.strip():
+                    name, _, value = line.strip().partition(' ')
+                    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) or not value.strip():
+                        raise ReleaseError(f'Invalid reqpm-macros line: {line}')
+                    macros[name] = value.strip()
+        elif path.name == 'reqpm-info':
+            for line in path.read_text().splitlines():
+                label, separator, value = line.partition(':')
+                if separator and label.strip():
+                    details[label.strip()] = value.strip()
+        elif path.suffix == '.spec' or (sources_dir / path.name).exists():
+            raise ReleaseError(f'Prepare output "{path.name}" would overwrite an existing source.')
+        else:
+            path.replace(sources_dir / path.name)
+    shutil.rmtree(output)
+
+    if macros:
+        try:
+            content = spec_templates.apply_macros(spec_revision.content, macros)
+        except ValueError as exc:
+            raise ReleaseError(str(exc)) from exc
+        if content != spec_revision.content:
+            spec_revision = SpecFileRevision.objects.create(
+                package=package, content=content,
+                commit_message='Update macros from the template prepare script',
+            )
+    release = getattr(package, 'owning_release', None)
+    build = release.latest_build if release else None
+    if build:
+        build.details = details
+        build.spec_revision = spec_revision
+        build.save(update_fields=['details', 'spec_revision'])
+    prepare_file.unlink()
+    return spec_revision
 
 
 # ---------------------------------------------------------------------------

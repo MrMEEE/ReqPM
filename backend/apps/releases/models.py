@@ -55,17 +55,16 @@ class Release(models.Model):
     )
     version = models.CharField(max_length=100, help_text=_('RPM Version of the release'))
 
-    class SpecTemplate(models.TextChoices):
-        PYTHON = 'python', _('Generic Python application')
-        AWX = 'awx', _('AWX (awx-core, awx-ui, services and config)')
+    TEMPLATE_PYTHON = 'python'
 
     spec_template = models.CharField(
-        max_length=20, choices=SpecTemplate.choices, default=SpecTemplate.PYTHON,
-        help_text=_('Built-in spec template used when no spec repository is configured'),
+        max_length=100, blank=True, default='',
+        help_text=_('Template of the release resources (reqpm.yaml), or "python" for the '
+                    'generic Python application'),
     )
-    receptor_ref = models.CharField(
-        max_length=255, blank=True,
-        help_text=_('Receptor tag, branch or commit; empty selects the latest stable tag'),
+    template_parameters = models.JSONField(
+        default=dict, blank=True,
+        help_text=_('Values for the parameters of the selected template'),
     )
 
     spec_repo_url = models.CharField(
@@ -135,9 +134,12 @@ class ReleaseBuild(models.Model):
     version = models.CharField(max_length=100)
     git_ref = models.CharField(max_length=255, blank=True)
     git_commit = models.CharField(max_length=64, blank=True)
-    receptor_ref = models.CharField(max_length=255, blank=True)
-    receptor_commit = models.CharField(max_length=64, blank=True)
-    receptor_version = models.CharField(max_length=100, blank=True)
+    details = models.JSONField(
+        default=dict, blank=True, help_text=_('Extra information reported by the template'),
+    )
+    template = models.JSONField(
+        null=True, blank=True, help_text=_('Release resources template used by this build'),
+    )
     spec_revision = models.ForeignKey(
         'packages.SpecFileRevision', on_delete=models.SET_NULL, null=True, blank=True,
         related_name='release_builds',

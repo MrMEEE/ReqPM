@@ -7,11 +7,7 @@ import { useToast } from '../contexts/ToastContext';
 import { ReleaseStatusBadge } from '../components/ReleaseStatusBadge';
 import { apiErrorMessage } from '../lib/apiError';
 import CredentialSelect from '../components/CredentialSelect';
-
-const SPEC_TEMPLATES = [
-  { value: 'python', label: 'Generic Python application' },
-  { value: 'awx', label: 'AWX (awx-core, awx-ui, services, config)' },
-];
+import TemplateFields from '../components/TemplateFields';
 
 const EMPTY_FORM = {
   name: '',
@@ -19,8 +15,8 @@ const EMPTY_FORM = {
   git_url: '',
   git_ref: '',
   version: '',
-  spec_template: 'python',
-  receptor_ref: '',
+  spec_template: '',
+  template_parameters: {},
   spec_repo_url: '',
   spec_repo_ref: '',
   spec_path: '',
@@ -67,7 +63,12 @@ function CreateReleaseForm({ onClose }) {
   });
 
   const set = (key) => (e) =>
-    setForm((prev) => ({ ...prev, [key]: e.target.type === 'checkbox' ? e.target.checked : e.target.value }));
+    setForm((prev) => ({
+      ...prev,
+      [key]: e.target.type === 'checkbox' ? e.target.checked : e.target.value,
+      // Templates belong to the resources repository
+      ...(key === 'spec_repo_url' || key === 'spec_repo_ref' ? { spec_template: '', template_parameters: {} } : {}),
+    }));
 
   const submit = (e) => {
     e.preventDefault();
@@ -80,6 +81,10 @@ function CreateReleaseForm({ onClose }) {
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <Field label="Name" hint="RPM name, e.g. awx">
           <input className={inputClass} value={form.name} onChange={set('name')} required placeholder="awx" />
+        </Field>
+        <Field label="Description" hint="Shown in the release list; the name is used when empty">
+          <input className={inputClass} value={form.description} onChange={set('description')}
+            placeholder="TAAP development build" />
         </Field>
         <Field label="Dependency project" hint="Packages from this project satisfy BuildRequires/Requires">
           <select className={inputClass} value={form.project} onChange={set('project')} required>
@@ -108,21 +113,7 @@ function CreateReleaseForm({ onClose }) {
         <Field label="Version" hint="RPM version; derived from the git ref when empty">
           <input className={inputClass} value={form.version} onChange={set('version')} placeholder="24.6.1" />
         </Field>
-        <Field label="Spec template" hint="Used to generate the spec when no release resources repository is set">
-          <select className={inputClass} value={form.spec_template} onChange={set('spec_template')}>
-            {SPEC_TEMPLATES.map((t) => (
-              <option key={t.value} value={t.value}>
-                {t.label}
-              </option>
-            ))}
-          </select>
-        </Field>
-        {form.spec_template === 'awx' && !form.spec_repo_url && (
-          <Field label="Receptor git ref" hint="Optional tag, branch or commit; empty selects the latest stable tag">
-            <input className={inputClass} value={form.receptor_ref} onChange={set('receptor_ref')} placeholder="Latest stable" />
-          </Field>
-        )}
-        <Field label="Release resources" hint="Optional Git repository with the spec, logos, configs and build helpers. A spec is generated when empty.">
+        <Field label="Release resources" hint="Optional Git repository with the spec, templates, logos, configs and build helpers. A spec is generated when empty.">
           <input className={inputClass} value={form.spec_repo_url} onChange={set('spec_repo_url')}
             placeholder="https://github.com/your-org/TAAP.git" />
         </Field>
@@ -131,20 +122,16 @@ function CreateReleaseForm({ onClose }) {
         <Field label="Release resources ref" hint="Tag, branch or commit">
           <input className={inputClass} value={form.spec_repo_ref} onChange={set('spec_repo_ref')} placeholder="main" />
         </Field>
-        <Field label="Spec path" hint="Path of the .spec inside release resources; blank auto-detects">
+        <Field label="Spec path" hint="Path of the .spec inside release resources; blank uses the template's spec or auto-detects">
           <input className={inputClass} value={form.spec_path} onChange={set('spec_path')} placeholder="awx.spec" />
         </Field>
+        <TemplateFields source={form} value={form.spec_template} parameters={form.template_parameters}
+          inputClass={inputClass} onChange={(changes) => setForm((prev) => ({ ...prev, ...changes }))} />
       </div>
-      <Field label="Description">
-        <textarea className={inputClass} rows={3} value={form.description} onChange={set('description')} />
-      </Field>
       <div className="flex flex-wrap gap-6">
         <label className="flex items-center gap-2 text-sm text-gray-300">
           <input type="checkbox" checked={form.enable_network} onChange={set('enable_network')} />
           Allow network access during the build
-          {form.spec_template === 'awx' && !form.enable_network && (
-            <span className="text-xs text-yellow-400">(required to build the AWX web UI)</span>
-          )}
         </label>
         <label className="flex items-center gap-2 text-sm text-gray-300">
           <input type="checkbox" checked={form.public_repo} onChange={set('public_repo')} />
@@ -243,9 +230,10 @@ export default function Releases() {
                 <tr key={release.id} className="hover:bg-gray-700/40">
                   <td className="px-4 py-3">
                     <Link to={`/releases/${release.id}`} className="text-indigo-300 hover:text-indigo-200 font-medium">
-                      {release.name}
+                      {release.description || release.name}
                     </Link>
                     <div className="text-xs text-gray-500 flex items-center gap-1 truncate max-w-md">
+                      {release.description && <span className="font-mono">{release.name} ·</span>}
                       <GitBranch className="h-3 w-3" /> {release.git_url}
                     </div>
                   </td>

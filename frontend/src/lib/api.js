@@ -233,6 +233,7 @@ export const releasesAPI = {
     ? api.post(`/releases/${id}/spec_packages/`, changes)
     : api.get(`/releases/${id}/spec_packages/`),
   list: (params) => api.get('/releases/', { params }),
+  templates: (data) => api.post('/releases/templates/', data),
   get: (id) => api.get(`/releases/${id}/`),
   create: (data) => api.post('/releases/', data),
   update: (id, data) => api.patch(`/releases/${id}/`, data),

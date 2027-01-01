@@ -3,6 +3,7 @@
 import base64
 import re
 import secrets
+import shlex
 import time
 from pathlib import Path
 
@@ -70,10 +71,10 @@ def _wait_pod(test, core, namespace):
 
 
 def provision_and_test(test, root):
-    if test.build.rhel_version != '10':
-        raise vm_tests.VMTestError(
-            'Kubernetes release tests currently support only EL10; the test container uses UBI 10.'
-        )
+    test_env = vm_tests.required_config(test)
+    # The default image is ReqPM's; a template's own image brings its repositories.
+    image = test_env['container']['image']
+    web = test_env['web']
     namespace, core, routes = _clients()
     repo = Path(test.build.repo_path).resolve()
     expected = release_repository_root(test.release_id).resolve()
@@ -103,12 +104,12 @@ def provision_and_test(test, root):
             'automountServiceAccountToken': False,
             'restartPolicy': 'Never',
             'containers': [{
-                'name': 'test', 'image': settings.REQPM['RELEASE_TEST_CONTAINER_IMAGE'],
+                'name': 'test', 'image': image or settings.REQPM['RELEASE_TEST_CONTAINER_IMAGE'],
                 'command': ['/sbin/init'],
                 'securityContext': {'privileged': True, 'runAsUser': 0},
-                'ports': [{'containerPort': 8043, 'name': 'https'}],
+                'ports': [{'containerPort': web['port'], 'name': 'https'}] if web else [],
                 'resources': {'requests': {'cpu': '500m', 'memory': '1Gi'},
-                              'limits': {'memory': '8Gi'}},
+                              'limits': {'memory': f"{test_env['container']['memory_gb']}Gi"}},
                 'volumeMounts': [
                     {'name': 'results', 'mountPath': str(results), 'readOnly': True},
                 ],
@@ -125,7 +126,7 @@ def provision_and_test(test, root):
     ], stdin=password + '\n')
     vm_tests.set_stage(test, ReleaseTest.Status.INSTALLING, 'Installing release RPMs in test container')
     repo_config = Path(__file__).resolve().parents[3] / 'deploy' / 'openshift' / 'runtime' / 'repos.repo'
-    contents = repo_config.read_bytes() + (
+    contents = (b'' if image else repo_config.read_bytes()) + (
         f'\n[reqpm-test]\nname=ReqPM release test\nbaseurl=file://{repo}\n'
         'enabled=1\ngpgcheck=0\npriority=1\n'.encode()
     )
@@ -137,28 +138,33 @@ def provision_and_test(test, root):
     _exec(test, core, namespace, ['dnf', '-y', 'install', *packages], timeout=1800)
     _exec(test, core, namespace, ['dnf', 'check'], timeout=180)
     vm_tests.set_stage(test, ReleaseTest.Status.CHECKING, 'Installation passed; checking application services')
-    if test.release.spec_template != 'awx':
-        ReleaseTest.objects.filter(pk=test.pk, active=True).exclude(status='stopping').update(
-            status=ReleaseTest.Status.READY,
-            status_message='Installation passed (application services not tested for this template).',
+    commands = ['systemctl unmask systemd-logind; systemctl start systemd-logind']
+    if test_env['script']:
+        encoded_setup = base64.b64encode(test_env['script'].encode()).decode('ascii')
+        commands.append(
+            f"printf %s '{encoded_setup}' | base64 -d > /root/reqpm-test.sh; "
+            'REQPM_CONTAINER_TEST=1 bash /root/reqpm-test.sh'
         )
+    if web:
+        url = f"https://127.0.0.1:{web['port']}{web['health_path']}"
+        commands.append(f'curl --fail --silent --show-error --insecure {shlex.quote(url)}')
+    _exec(test, core, namespace, ['/bin/bash', '-ec', '; '.join(commands)], timeout=2400)
+    if not web:
+        vm_tests.check_cancelled(test)
+        ReleaseTest.objects.filter(pk=test.pk, active=True).exclude(status='stopping').update(
+            status=ReleaseTest.Status.READY, status_message=vm_tests.passed_message(test, test_env),
+        )
+        vm_tests.append_log(test, 'Test passed; container stays running until Stop Test')
         return
 
-    setup = Path(__file__).with_name('awx_test_setup.sh').read_bytes()
-    encoded_setup = base64.b64encode(setup).decode('ascii')
-    _exec(test, core, namespace, [
-        '/bin/bash', '-ec',
-        'systemctl unmask systemd-logind; systemctl start systemd-logind; '
-        f"printf %s '{encoded_setup}' | base64 -d > /root/reqpm-awx-setup.sh; "
-        'REQPM_CONTAINER_TEST=1 bash /root/reqpm-awx-setup.sh',
-    ], timeout=2400)
+    port = web['port']
     domain = settings.REQPM['RELEASE_TEST_ROUTE_DOMAIN']
     if not domain:
         raise vm_tests.VMTestError('RELEASE_TEST_ROUTE_DOMAIN must be configured.')
     vm_tests.check_cancelled(test)
     core.create_namespaced_service(namespace, {
         'metadata': {'name': test.resource_name, 'labels': labels},
-        'spec': {'selector': labels, 'ports': [{'name': 'https', 'port': 8043, 'targetPort': 8043}]},
+        'spec': {'selector': labels, 'ports': [{'name': 'https', 'port': port, 'targetPort': port}]},
     })
     routes.create_namespaced_custom_object('route.openshift.io', 'v1', namespace, 'routes', {
         'apiVersion': 'route.openshift.io/v1', 'kind': 'Route',
@@ -171,7 +177,7 @@ def provision_and_test(test, root):
     vm_tests.check_cancelled(test)
     ReleaseTest.objects.filter(pk=test.pk, active=True).exclude(status='stopping').update(
         status=ReleaseTest.Status.READY, web_port=443,
-        status_message='AWX services and HTTPS health check passed. Ready for manual testing.',
+        status_message=vm_tests.passed_message(test, test_env),
     )
     vm_tests.append_log(test, 'Test passed; container stays running until Stop Test')
 

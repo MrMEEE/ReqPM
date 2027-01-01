@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import selectors
+import shlex
 import shutil
 import socket
 import subprocess
@@ -21,6 +22,7 @@ from django.conf import settings
 from django.utils import timezone as django_timezone
 
 from .models import ReleaseTest
+from .resource_templates import test_config
 
 logger = logging.getLogger(__name__)
 LOG_LIMIT = 512 * 1024
@@ -177,26 +179,28 @@ def ensure_image(test):
     cache.mkdir(mode=0o755, parents=True, exist_ok=True)
     if cache.is_symlink() or cache.stat().st_uid != os.getuid() or cache.stat().st_mode & 0o022:
         raise VMTestError('Unsafe image cache ownership or permissions.')
-    digest = settings.REQPM['RELEASE_TEST_IMAGE_SHA256']
+    vm = (test_config(test.build) or {}).get('vm') or {}
+    url = vm.get('image_url') or settings.REQPM['RELEASE_TEST_IMAGE_URL']
+    digest = vm.get('image_sha256') or settings.REQPM['RELEASE_TEST_IMAGE_SHA256']
     if len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
-        raise VMTestError('Configure a valid SHA256 for the CentOS Stream 10 cloud image.')
+        raise VMTestError('Configure a valid SHA256 for the test cloud image.')
     image = cache / f'{digest}.qcow2'
     if not image.exists():
         partial = cache / f'{digest}.partial'
         run(test, ['curl', '--fail', '--silent', '--show-error', '--location', '--max-time', '600', '--output', str(partial),
-                   settings.REQPM['RELEASE_TEST_IMAGE_URL']], timeout=630)
+                   url], timeout=630)
         with partial.open('rb') as handle:
             actual = hashlib.file_digest(handle, 'sha256').hexdigest()
         if actual != digest:
             partial.unlink()
-            raise VMTestError('CentOS image checksum mismatch; refusing to start it.')
+            raise VMTestError('Cloud image checksum mismatch; refusing to start it.')
         partial.rename(image)
         image.chmod(0o644)
     else:
         with image.open('rb') as handle:
             if hashlib.file_digest(handle, 'sha256').hexdigest() != digest:
-                raise VMTestError('Cached CentOS image checksum mismatch.')
-    append_log(test, 'Official CentOS Stream 10 image SHA256 verified')
+                raise VMTestError('Cached cloud image checksum mismatch.')
+    append_log(test, 'Cloud image SHA256 verified')
     return image
 
 
@@ -218,7 +222,25 @@ def choose_subnet(test):
     raise VMTestError('No free test subnet found.')
 
 
+def required_config(test):
+    config = test_config(test.build)
+    if not config:
+        raise VMTestError('The release template defines no test for this EL version.')
+    return config
+
+
+def passed_message(test, config):
+    label = test.build.template['label']
+    if config['web']:
+        return f'{label} services and HTTPS health check passed. Ready for manual testing.'
+    if config['script']:
+        return f'{label} test script passed. Ready for manual testing.'
+    return f'{label} installation test passed.'
+
+
 def provision(test, root):
+    config = required_config(test)
+    release, hardware = config['rhel_version'], config['vm']
     image = ensure_image(test)
     private = root / 'private'
     private.mkdir(mode=0o700, exist_ok=True)
@@ -236,7 +258,7 @@ def provision(test, root):
                '-volid', 'cidata', '-joliet', '-rock',
                str(private / 'user-data'), str(private / 'meta-data')])
     run(test, ['qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b', str(image),
-               str(root / 'guest.qcow2'), '30G'])
+               str(root / 'guest.qcow2'), f"{hardware['disk_gb']}G"])
     subnet = choose_subnet(test)
     gateway, address = str(subnet[1]), str(subnet[100])
     mac = '52:54:' + ':'.join(test.token.hex[i:i + 2] for i in (0, 2, 4, 6))
@@ -258,7 +280,7 @@ def provision(test, root):
     run(test, [
         'virt-install', '--connect', settings.REQPM['RELEASE_TEST_LIBVIRT_URI'],
         '--name', test.resource_name, '--uuid', str(test.token),
-        '--memory', '4096', '--vcpus', '2', '--cpu', 'host-model',
+        '--memory', str(hardware['memory_gb'] * 1024), '--vcpus', str(hardware['cpus']), '--cpu', 'host-model',
         '--import', '--osinfo', 'detect=on,require=off',
         '--disk', f'path={root / "guest.qcow2"},format=qcow2',
         '--disk', f'path={root / "seed.iso"},device=cdrom',
@@ -270,9 +292,9 @@ def provision(test, root):
     while time.monotonic() < deadline:
         check_cancelled(test)
         try:
-            guest(test, 'test -f /etc/centos-release && grep "CentOS Stream release 10" /etc/centos-release',
+            guest(test, f'. /etc/os-release && test "${{VERSION_ID%%.*}}" = {shlex.quote(release)}',
                   timeout=15, log_output=False)
-            append_log(test, f'CentOS Stream 10 ready at {address}')
+            append_log(test, f'EL{release} guest ready at {address}')
             return
         except TestCancelled:
             raise
@@ -284,6 +306,7 @@ def provision(test, root):
 def install_and_check(test, root):
     from backend.apps.packages.artifact_paths import release_repository_root
 
+    config = required_config(test)
     repo = Path(test.build.repo_path).resolve()
     expected = release_repository_root(test.release_id).resolve()
     if expected not in repo.parents or not (repo / 'repodata' / 'repomd.xml').is_file():
@@ -306,30 +329,29 @@ def install_and_check(test, root):
     guest(test, 'dnf -y install ' + ' '.join(packages), timeout=1200)
     guest(test, 'dnf check', timeout=120)
     set_stage(test, ReleaseTest.Status.CHECKING, 'Installation passed; checking application services')
-    if test.release.spec_template != 'awx':
-        append_log(test, 'Installation-only test passed. Automatic service setup is currently AWX-only.')
-        ReleaseTest.objects.filter(pk=test.pk).exclude(status='stopping').update(
-            status=ReleaseTest.Status.READY,
-            status_message='Installation passed (application services not tested for this template).',
-        )
-        return
     password = test_root(test) / 'private' / 'admin-password'
     password.write_text('admin')
     password.chmod(0o600)
     copy_to_guest(test, password, '/root/reqpm-admin-password')
-    copy_to_guest(test, Path(__file__).with_name('awx_test_setup.sh'), '/root/reqpm-awx-setup.sh')
-    guest(test, 'chmod 600 /root/reqpm-admin-password; bash /root/reqpm-awx-setup.sh', timeout=1800)
-    guest(test, 'curl --fail --silent --show-error --insecure https://127.0.0.1:8043/api/v2/ping/', timeout=30)
-    start_tunnel(test)
+    guest(test, 'chmod 600 /root/reqpm-admin-password')
+    if config['script']:
+        script = test_root(test) / 'private' / 'test.sh'
+        script.write_text(config['script'])
+        copy_to_guest(test, script, '/root/reqpm-test.sh')
+        guest(test, 'bash /root/reqpm-test.sh', timeout=1800)
+    web = config['web']
+    if web:
+        url = f"https://127.0.0.1:{web['port']}{web['health_path']}"
+        guest(test, f'curl --fail --silent --show-error --insecure {shlex.quote(url)}', timeout=30)
+        start_tunnel(test, web['port'], web['health_path'])
     check_cancelled(test)
     ReleaseTest.objects.filter(pk=test.pk).exclude(status='stopping').update(
-        status=ReleaseTest.Status.READY,
-        status_message='AWX services and HTTPS health check passed. Ready for manual testing.',
+        status=ReleaseTest.Status.READY, status_message=passed_message(test, config),
     )
     append_log(test, 'Test passed; VM stays running until Stop Test')
 
 
-def start_tunnel(test):
+def start_tunnel(test, app_port, health_path):
     port = settings.REQPM['RELEASE_TEST_WEB_PORT']
     bind = settings.REQPM['RELEASE_TEST_WEB_BIND']
     with socket.socket() as sock:
@@ -340,7 +362,7 @@ def start_tunnel(test):
     run(test, [
         'systemd-run', '--user', f'--unit={test.resource_name}-web', '--collect',
         '--property=Restart=on-failure', '--', *ssh_args(test),
-        '-o', 'ExitOnForwardFailure=yes', '-N', '-L', f'{bind}:{port}:127.0.0.1:8043',
+        '-o', 'ExitOnForwardFailure=yes', '-N', '-L', f'{bind}:{port}:127.0.0.1:{app_port}',
         f'root@{test.guest_ip}',
     ])
     deadline = time.monotonic() + 30
@@ -348,7 +370,7 @@ def start_tunnel(test):
         check_cancelled(test)
         try:
             run(test, ['curl', '--fail', '--silent', '--show-error', '--insecure',
-                       '--max-time', '5', f'https://127.0.0.1:{port}/api/v2/ping/'],
+                       '--max-time', '5', f'https://127.0.0.1:{port}{health_path}'],
                 timeout=10, log_output=False)
             ReleaseTest.objects.filter(pk=test.pk).update(web_port=port)
             append_log(test, f'Host HTTPS forwarding ready on port {port}')

@@ -8,8 +8,10 @@ from django.conf import settings
 from rest_framework import serializers
 
 from backend.apps.core.credentials import check_attachment
+from backend.apps.core.models import Credential
 from backend.apps.packages.models import Package
 from backend.apps.releases.models import ACTIVE_BUILD_STATUSES, Release, ReleaseBuild, ReleaseTest, RELEASE_NAME_RE, rpm_version_from_ref
+from backend.apps.releases.resource_templates import PARAMETER_RE, test_config
 
 
 class ReleaseTestSerializer(serializers.ModelSerializer):
@@ -44,7 +46,10 @@ class ReleaseTestSerializer(serializers.ModelSerializer):
         return f'https://{host}:{obj.web_port}/'
 
     def get_login_username(self, obj):
-        return 'admin' if obj.web_port and obj.status == ReleaseTest.Status.READY else None
+        if not obj.web_port or obj.status != ReleaseTest.Status.READY:
+            return None
+        web = (test_config(obj.build) or {}).get('web') or {}
+        return web.get('username', 'admin')
 
     def get_login_password(self, obj):
         if not self.get_login_username(obj):
@@ -56,11 +61,13 @@ class ReleaseTestSerializer(serializers.ModelSerializer):
 
 class ReleaseBuildSerializer(serializers.ModelSerializer):
     rpm_names = serializers.SerializerMethodField()
+    template_label = serializers.SerializerMethodField()
+    has_test = serializers.SerializerMethodField()
 
     class Meta:
         model = ReleaseBuild
         fields = [
-            'id', 'version', 'git_ref', 'git_commit', 'receptor_ref', 'receptor_commit', 'receptor_version',
+            'id', 'version', 'git_ref', 'git_commit', 'template_label', 'details', 'has_test',
             'spec_revision', 'rhel_version',
             'status', 'status_message', 'rpm_names', 'srpm_file', 'repo_path',
             'repo_package_count', 'unmet_requires', 'started_at', 'finished_at', 'created_at',
@@ -69,6 +76,34 @@ class ReleaseBuildSerializer(serializers.ModelSerializer):
 
     def get_rpm_names(self, obj):
         return [p.rsplit('/', 1)[-1] for p in obj.rpm_files or []]
+
+    def get_template_label(self, obj):
+        return (obj.template or {}).get('label', '')
+
+    def get_has_test(self, obj):
+        return test_config(obj) is not None
+
+
+class ResourceTemplatesSerializer(serializers.Serializer):
+    """The resources repository whose templates should be listed."""
+    spec_repo_url = serializers.CharField(max_length=500)
+    spec_repo_ref = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
+    spec_repo_credential = serializers.PrimaryKeyRelatedField(
+        queryset=Credential.objects.all(), required=False, allow_null=True, default=None,
+    )
+    release = serializers.IntegerField(required=False, allow_null=True, default=None)
+
+    def validate(self, attrs):
+        user = self.context['request'].user
+        previous = self.context['releases'].filter(pk=attrs['release']).first() if attrs['release'] else None
+        problem = check_attachment(
+            user, attrs['spec_repo_credential'], attrs['spec_repo_url'],
+            previous.spec_repo_credential if previous else None,
+            previous.spec_repo_url if previous else '',
+        )
+        if problem:
+            raise serializers.ValidationError({'spec_repo_credential': problem})
+        return attrs
 
 
 class ReleaseSerializer(serializers.ModelSerializer):
@@ -82,7 +117,8 @@ class ReleaseSerializer(serializers.ModelSerializer):
         model = Release
         fields = [
             'id', 'name', 'description', 'project', 'project_name', 'owner_username',
-            'git_url', 'git_ref', 'version', 'spec_template', 'receptor_ref', 'spec_repo_url', 'spec_repo_ref', 'spec_path',
+            'git_url', 'git_ref', 'version', 'spec_template', 'template_parameters',
+            'spec_repo_url', 'spec_repo_ref', 'spec_path',
             'git_credential', 'spec_repo_credential',
             'enable_network', 'public_repo', 'package', 'package_build_status',
             'status', 'status_message', 'latest_build', 'latest_test', 'created_at', 'updated_at',
@@ -106,13 +142,12 @@ class ReleaseSerializer(serializers.ModelSerializer):
             )
         return value
 
-    def validate_receptor_ref(self, value):
-        value = value.strip()
-        if self.instance and value != self.instance.receptor_ref:
-            if (self.instance.status in (Release.Status.PREPARING, Release.Status.BUILDING)
-                    or (self.instance.package and self.instance.package.build_status in ACTIVE_BUILD_STATUSES)):
-                raise serializers.ValidationError('Wait for the current build to finish.')
-        return value
+    def validate_template_parameters(self, value):
+        if not isinstance(value, dict) or not all(
+                PARAMETER_RE.match(key) and isinstance(item, str) and len(item) <= 255
+                and not any(c in item for c in '\r\n\0') for key, item in value.items()):
+            raise serializers.ValidationError('Use a mapping of parameter names to short single-line values.')
+        return {key: item.strip() for key, item in value.items()}
 
     def validate_project(self, project):
         user = self.context['request'].user
@@ -123,7 +158,7 @@ class ReleaseSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         instance = self.instance
-        resource_fields = ('spec_repo_url', 'spec_repo_ref', 'spec_path')
+        resource_fields = ('spec_repo_url', 'spec_repo_ref', 'spec_path', 'spec_template', 'template_parameters')
         if instance and any(key in attrs and attrs[key] != getattr(instance, key)
                             for key in resource_fields):
             if (instance.status in (Release.Status.PREPARING, Release.Status.BUILDING)
@@ -131,6 +166,14 @@ class ReleaseSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(
                     {'spec_repo_url': 'Wait for the current build to finish before changing release resources.'}
                 )
+        template = attrs.get('spec_template', instance.spec_template if instance else '')
+        if not attrs.get('spec_repo_url', instance.spec_repo_url if instance else ''):
+            if template not in ('', Release.TEMPLATE_PYTHON):
+                if 'spec_template' in attrs:
+                    raise serializers.ValidationError(
+                        {'spec_template': 'Templates come from the release resources repository.'}
+                    )
+            attrs['spec_template'] = Release.TEMPLATE_PYTHON
         for url_field, credential_field in (('git_url', 'git_credential'),
                                             ('spec_repo_url', 'spec_repo_credential')):
             previous_url = getattr(instance, url_field) if instance else ''

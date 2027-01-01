@@ -351,34 +351,10 @@ repository containing the release RPMs **plus every completed package of that pr
    `%{SOURCEN}` during `%prep`. Symlinks and special files are rejected.
    **Fresh spec build** loads the repository spec; ordinary builds retain the
    current saved spec and its manual/AI fixes while refreshing resource files.
-   Without one, ReqPM generates the spec from the selected **spec template**:
-   - *Generic Python application*: a pyproject-based spec with the application
-     package and a `python3-<name>` subpackage.
-   - *AWX*: modelled on [awx-rpm](https://github.com/MrMEEE/awx-rpm-v2). It contains
-     `<name>` (systemd units for web/uwsgi, daphne, dispatcher, callback receiver,
-     wsrelay, heartbeat, cache-clear and receptor, plus `awx.target`, the nginx, uwsgi,
-     receptor and `/etc/tower/settings.py` configs, and the `awx` user), `awx-core`
-     (the Python code and `awx-manage`) and `awx-ui` (the ansible-ui frontend built
-     with npm and collected static files), plus a native `receptor` binary package.
-     The UI needs network access, so
-     `with_ui` follows *Allow network access*.
-
-   The AWX template contains managed blocks (`# ReqPM:project-requires-begin/end`
-   and `# ReqPM:project-buildrequires-begin/end`) that are refreshed before every
-   build with a `python3dist()` requirement for each completed package of the
-   dependency project. The rest of the spec, including fixes, is kept.
-   The Receptor ref can be set on the release; leave it blank to select the latest
-   stable `vX.Y.Z` tag. The resolved ref, version and commit appear in build history.
-   Source preparation fetches Receptor and vendors its Go modules on the host, so
-   it needs host network access and a Go toolchain meeting the upstream `go.mod`
-   requirement. The mock build uses the vendored modules with Go networking disabled;
-   its configured repositories must provide a sufficiently recent `golang` package.
-   Existing compatible generated AWX specs are upgraded without discarding fixes;
-   custom resource specs are not modified automatically unless they explicitly
-   retain `# ReqPM:receptor-integration` with the AWX template selected. That marker
-   opts into Receptor source vendoring and version-macro updates, including in
-   a resource repository. If an existing spec
-   cannot be upgraded safely, preparation fails with an explanation.
+   Without one, ReqPM generates a generic pyproject-based spec with the
+   application package and a `python3-<name>` subpackage. Anything more specific
+   to an application belongs in its resource repository, as a
+   [release template](#release-templates).
 3. **Build** clones the source, creates `<name>-<version>.tar.gz` and builds it in
    mock against the project's local repository. Network access inside mock is off
    unless *Allow network access* is enabled on the release.
@@ -405,49 +381,96 @@ Install from the repository with the downloadable `.repo` file, or point dnf at
 `/api/releases/<id>/repo/latest/el<N>/`. That endpoint requires authentication unless
 *Serve the repository without authentication* is enabled for the release.
 
-### Testing a release in a VM
+### Release templates
 
-For a completed EL10 build, **Test** provisions a fresh CentOS Stream 10 guest,
-copies the repository into it, installs the release RPMs and runs `dnf check`.
-Progress and failures remain in the release's test log. AWX tests additionally
-configure PostgreSQL/Valkey, initialize AWX and check sustained application
-services and HTTPS health. They register the hybrid node in the default and
-control-plane instance groups and initialize the default execution environments.
-They also create a `Test` organization with an `AWX-EE` default using
-`quay.io/ansible/awx-ee:latest` and an always-pull policy; if `AWX-EE` is
-already owned elsewhere, its name is `Test AWX-EE`. The guest uses Podman's
-`pasta` network backend and subordinate UID/GID mappings for rootless execution
-environments. The service account (`taap` for TAAP builds, `awx` for AWX) has a
-lingering systemd user session for Podman, and its dispatcher and Receptor
-services wait for that session.
-Other templates currently receive installation checks
-only, not application-service validation.
-AWX checks also fetch the HTML's JavaScript, stylesheets and the login logo and validate their
-content types, so an HTML shell with inaccessible UI assets cannot pass.
-Application RPMs are identified by their installed files rather than hardcoded
-package names, so branded resource specs such as `taap-core`/`taap-ui` work too.
+A release resources repository describes how its application is built and tested
+in `reqpm.yaml`. Enter the repository on the release and its templates appear in
+the **Template** field, with their parameters. A single template is selected
+automatically. ReqPM itself only ships the generic Python template.
 
-After AWX passes, the panel shows its web-interface link and the test superuser
-credentials: username `admin`, password `admin`. These deliberately weak credentials
-are only for disposable test VMs, never production. The HTTPS certificate is self-signed.
-The link is LAN-accessible through the ReqPM host, on port 18043 by default;
-allow that port through the host firewall only on trusted networks. Test instances
-are disposable, not production deployments.
+```yaml
+templates:
+  myapp:
+    label: My application
+    description: Shown in the release form
+    spec: myapp.spec              # the release's "Spec path" overrides this
+    requires_network: true        # shown as a hint in the release form
+    parameters:
+      component_ref: {label: Component git ref, help: Blank means latest, default: ''}
+    prepare:                      # optional
+      script: reqpm/prepare.sh
+      packages: [git-core]
+    test:                         # optional, see "Testing a release"
+      script: reqpm/test.sh
+      web: {port: 8443, health_path: /ping, username: admin}
+```
 
-**Stop Test** cancels startup or removes the running/failed guest, its dedicated
-network, web tunnel, disk and credentials. Logs are retained. Only one test may
-be active across all releases; stop it before starting another. Building or
-deleting its release is blocked until cleanup succeeds.
+The prepare script runs in a mock chroot with network access before the SRPM is
+built, for example to vendor dependencies. It gets `REQPM_OUTPUT`,
+`REQPM_RESOURCES` (a copy of the repository), `REQPM_VERSION` and
+`REQPM_PARAM_<NAME>`. Files written to `$REQPM_OUTPUT` become extra RPM sources,
+except `reqpm-macros` (`name value` lines, each updating `%global name` in the
+spec) and `reqpm-info` (`Label: value` lines shown in the build history).
 
-The default Celery tasks worker needs access to system libvirt, `virsh`,
-`virt-install`, `qemu-img`, `genisoimage`, OpenSSH, `curl` and a working systemd
-user manager. Guests use 2 vCPUs, 4 GiB RAM and a 30 GiB sparse disk. The first
-test downloads a SHA256-verified CentOS cloud image; subsequent tests reuse it.
-Configure `RELEASE_TEST_VM_DIR` (worker-owned, not group/world-writable),
+Specs may contain `# ReqPM:project-requires-begin` / `-end` and
+`# ReqPM:project-buildrequires-begin` / `-end` blocks. Before every build they are
+filled with a `python3dist()` requirement for each completed package of the
+dependency project; the rest of the spec, including fixes, is kept.
+
+[MrMEEE/TAAP](https://github.com/MrMEEE/TAAP) is a complete AWX-based example.
+
+### Testing a release
+
+Testing is available when the template of the latest completed build has a `test`
+section for its EL version; otherwise the **Test** button is hidden. The section is
+saved with each build, so rebuild after changing it. All settings are optional:
+
+```yaml
+    test:
+      rhel_version: '10'          # default 10
+      script: reqpm/test.sh       # without it only installation is checked
+      web:                        # for applications with an HTTPS interface
+        port: 8443
+        health_path: /ping
+        username: admin
+      vm:                         # libvirt tests
+        cpus: 2
+        memory_gb: 4
+        disk_gb: 30
+        image_url: https://...    # cloud-init qcow2 image, with its image_sha256
+        image_sha256: ...
+      container:                  # OpenShift tests
+        image: ...                # systemd init image with repositories configured
+        memory_gb: 8
+```
+
+**Test** starts a fresh VM (or a pod on OpenShift), installs the release RPMs,
+runs `dnf check`, then the test script as root (with `REQPM_CONTAINER_TEST=1` in
+a container) and, with `web`, checks the HTTPS health path. The test password is
+in `/root/reqpm-admin-password`. Images left out are ReqPM's EL10 defaults;
+another `rhel_version` must name both images. Progress and failures remain in the
+release's test log.
+
+For web applications the panel then shows a link and the login credentials. VM
+tests use the deliberately weak password `admin`, so they are only suitable for
+disposable test instances on trusted networks; OpenShift tests generate a random
+one. The HTTPS certificate is self-signed. VM tests are reached through the ReqPM
+host, on port 18043 by default.
+
+**Stop Test** cancels startup or removes the running or failed test machine with
+its network, tunnel, disk and credentials. Logs are retained. Only one test may
+be active across all releases. Building or deleting its release is blocked until
+cleanup succeeds.
+
+For VM tests, the default Celery tasks worker needs access to system libvirt,
+`virsh`, `virt-install`, `qemu-img`, `genisoimage`, OpenSSH, `curl` and a working
+systemd user manager. Downloaded images are SHA256-verified and reused.
+`RELEASE_TEST_VM_DIR` (worker-owned, not group/world-writable),
 `RELEASE_TEST_LIBVIRT_URI`, `RELEASE_TEST_IMAGE_URL` and
-`RELEASE_TEST_IMAGE_SHA256` as needed. Set `RELEASE_TEST_WEB_HOST` to the host's
-LAN hostname/IP if users access ReqPM through localhost or a reverse proxy;
-`RELEASE_TEST_WEB_BIND` and `RELEASE_TEST_WEB_PORT` control tunnel exposure.
+`RELEASE_TEST_IMAGE_SHA256` configure the instance defaults. Set
+`RELEASE_TEST_WEB_HOST` to the host's LAN hostname/IP if users access ReqPM
+through localhost or a reverse proxy; `RELEASE_TEST_WEB_BIND` and
+`RELEASE_TEST_WEB_PORT` control tunnel exposure.
 
 ## Project Structure
 

@@ -1,11 +1,11 @@
-import os
+import json
 import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -16,6 +16,7 @@ from backend.apps.packages.models import Package, SpecFileRevision
 from backend.apps.projects.models import Project
 from backend.apps.releases import spec_templates, tasks
 from backend.apps.releases.models import Release, ReleaseBuild, rpm_version_from_ref
+from backend.apps.releases.resource_templates import TemplateError
 
 PYPROJECT = """[project]
 name = "demoapp"
@@ -175,182 +176,116 @@ class PrepareReleaseSourcesTests(ReleaseTestBase):
         with self.assertRaisesRegex(tasks.ReleaseError, 'Unsupported release resource'):
             tasks._archive_release_resources(resources, self.tmp / 'resources.tar.gz')
 
-    @patch('backend.apps.releases.tasks.prepare_receptor_source')
-    def test_release_resources_can_opt_into_managed_receptor(self, prepare_receptor):
-        archive = self.tmp / 'receptor-src.tar.gz'
-        archive.write_bytes(b'vendored receptor')
-        prepare_receptor.return_value = ('v1.6.10', 'a' * 40, '1.6.10', '1.25.0', archive)
-        release = self.make_release(spec_template='awx')
-        spec = spec_templates.generate_awx_spec(release, 'Apache-2.0', '1.0.0', '1.0.0')
-        spec = spec_templates.apply_receptor_spec(spec, '1.6.9', '1.25.0')
-        resources = self.tmp / 'resources'
-        resources.mkdir()
-        (resources / 'demoapp.spec').write_text(spec)
-        _git(resources, 'init', '-q', '-b', 'main')
-        _git(resources, 'add', '.')
-        _git(resources, 'commit', '-qm', 'resources')
-        release.spec_repo_url = str(resources)
-        release.save()
-        revision, _ = tasks.prepare_release_sources(release)
-        prepare_receptor.assert_called_once()
-        self.assertIn('%global receptor_version 1.6.10', revision.content)
-        self.assertEqual((self.tmp / 'build' / 'sources' / 'demoapp' /
-                          'receptor-src.tar.gz').read_bytes(), b'vendored receptor')
-
     def _add_dep_packages(self):
         Package.objects.create(project=self.project, name='Django_Ansible.Base', version='1.0',
                                build_status='completed')
         Package.objects.create(project=self.project, name='uwsgi', version='2.0', build_status='completed')
         Package.objects.create(project=self.project, name='broken', version='1.0', build_status='failed')
 
-    @patch('backend.apps.releases.tasks.prepare_receptor_source')
-    def test_awx_template(self, prepare_receptor):
-        archive = self.tmp / 'receptor-src.tar.gz'
-        archive.write_bytes(b'archive')
-        prepare_receptor.return_value = ('v1.6.10', 'a' * 40, '1.6.10', '1.25.0', archive)
+    def _resources_repo(self, manifest=True, spec=None):
+        repo = self.tmp / 'resources-repo'
+        (repo / 'reqpm').mkdir(parents=True)
+        (repo / 'demo.spec').write_text(spec or (
+            '%global component_version 1\n'
+            'Name: demoapp\nVersion: 0.1\nRelease: 1\n'
+            '# ReqPM:project-requires-begin\n# ReqPM:project-requires-end\n'
+            '%description\nx\n'
+        ))
+        (repo / 'reqpm' / 'prepare.sh').write_text('echo prepare\n')
+        (repo / 'reqpm' / 'test.sh').write_text('echo test\n')
+        if manifest:
+            (repo / 'reqpm.yaml').write_text(
+                'templates:\n'
+                '  demo:\n'
+                '    label: Demo app\n'
+                '    spec: demo.spec\n'
+                '    parameters:\n'
+                "      component_ref: {label: Component ref, default: main}\n"
+                '    prepare: {script: reqpm/prepare.sh, packages: [git-core]}\n'
+                '    test: {script: reqpm/test.sh, port: 8443, health_path: /ping, username: root}\n'
+            )
+        _git(repo, 'init', '-q', '-b', 'main')
+        _git(repo, 'add', '.')
+        _git(repo, 'commit', '-qm', 'resources')
+        return repo
+
+    def test_resource_template_is_loaded_and_queues_prepare(self):
         self._add_dep_packages()
-        release = self.make_release(spec_template=Release.SpecTemplate.AWX, enable_network=True)
+        release = self.make_release(spec_repo_url=str(self._resources_repo()))
         build = ReleaseBuild.objects.create(release=release, version=release.version)
         revision, _ = tasks.prepare_release_sources(release, build=build)
+        self.assertIn('Requires:       python3dist(django-ansible-base)\n', revision.content)
+        self.assertNotIn('python3dist(broken)', revision.content)
         build.refresh_from_db()
-        self.assertEqual((build.receptor_ref, build.receptor_commit, build.receptor_version),
-                         ('v1.6.10', 'a' * 40, '1.6.10'))
-        spec = revision.content
-        sources = self.tmp / 'build' / 'sources' / 'demoapp'
+        self.assertEqual(build.template['label'], 'Demo app')
+        self.assertEqual(build.template['test']['script'], 'echo test\n')
+        prepare = json.loads((self.tmp / 'build' / 'sources' / 'demoapp' / tasks.PREPARE_FILE).read_text())
+        self.assertEqual(prepare['script'], 'echo prepare\n')
+        self.assertEqual(prepare['environment'],
+                         {'REQPM_VERSION': '1.0.0', 'REQPM_PARAM_COMPONENT_REF': 'main'})
 
-        self.assertIn('%package -n awx-core', spec)
-        self.assertIn('%package -n awx-ui', spec)
-        self.assertIn('%package -n receptor', spec)
-        self.assertIn('%global receptor_version 1.6.10', spec)
-        self.assertIn('%global with_ui 1\n', spec)
-        self.assertIn('Requires:       python3dist(django-ansible-base)\n', spec)
-        self.assertIn('Requires:       python3dist(logutils)\n', spec)
-        self.assertIn('BuildRequires:  python3dist(logutils)\n', spec)
-        self.assertIn('rm -f awx/devonly.py\n', spec)
-        self.assertIn('%dir %attr(0751,awx,awx) %{awx_home}\n', spec)
-        self.assertIn('BuildRequires:  python3dist(uwsgi)\n', spec)
-        self.assertNotIn('python3dist(broken)', spec)
-        self.assertNotIn('python3dist(demoapp)', spec)
-        for name in spec_templates.awx_extra_sources():
-            self.assertTrue((sources / name).is_file(), name)
-            self.assertRegex(spec, rf'(?m)^Source\d+:\s+{name}$')
-        self.assertTrue((sources / 'demoapp-1.0.0.tar.gz').is_file())
-        self.assertTrue((sources / 'receptor-src.tar.gz').is_file())
-
-        # Fixes are kept; managed blocks and with_ui follow the project and release settings.
-        SpecFileRevision.objects.create(package=release.package, content=spec.replace(
-            '%autosetup', '# fixed\n%autosetup').replace(
-                '%attr(0751,awx,awx) %{awx_home}\n',
-                '%attr(0750,awx,awx) %{awx_home}\n'), commit_message='fix')
-        Package.objects.create(project=self.project, name='daphne', version='4', build_status='completed')
-        release.enable_network = False
+        release.template_parameters = {'component_ref': 'v2'}
         release.save()
-        refreshed, _ = tasks.prepare_release_sources(release)
-        self.assertIn('# fixed', refreshed.content)
-        self.assertIn('%dir %attr(0751,awx,awx) %{awx_home}\n', refreshed.content)
-        self.assertIn('%dir %attr(0750,awx,awx) %{awx_home}/projects\n', refreshed.content)
-        self.assertIn('%global with_ui 0\n', refreshed.content)
-        self.assertIn('Requires:       python3dist(daphne)\n', refreshed.content)
-        self.assertEqual(refreshed.content.count('%package -n receptor'), 1)
-        self.assertIn('Requires:       python3dist(logutils)\n', refreshed.content)
-        receptor = (sources / 'awx-receptor.conf').read_text()
-        self.assertIn('- tcp-listener:\n    bindaddr: 127.0.0.1\n    port: 27199\n', receptor)
-        self.assertIn("open('/etc/tower/SECRET_KEY'", (sources / 'awx-settings.py').read_text())
+        tasks.prepare_release_sources(release)
+        prepare = json.loads((self.tmp / 'build' / 'sources' / 'demoapp' / tasks.PREPARE_FILE).read_text())
+        self.assertEqual(prepare['environment']['REQPM_PARAM_COMPONENT_REF'], 'v2')
 
-    def test_awx_spec_parses(self):
-        if not shutil.which('rpmspec'):
-            self.skipTest('rpmspec not available')
-        release = self.make_release(spec_template=Release.SpecTemplate.AWX)
-        spec = spec_templates.apply_receptor_spec(
-            spec_templates.generate_awx_spec(release, 'Apache-2.0', '1.0.0', '1.0.0'),
-            '1.6.10', '1.25.0',
-        )
-        spec_file = self.tmp / 'awx.spec'
-        defines = []
-        for macro in ('pyproject_buildrequires', 'pyproject_wheel', 'pyproject_install', 'pyproject_save_files',
-                      'py3_shebang_fix', 'systemd_post', 'systemd_preun', 'systemd_postun_with_restart',
-                      'pyproject_files', '_unitdir', 'python3_sitelib', 'python3'):
-            defines += ['--define', f'{macro} /bin/true']
-        for with_ui in ('0', '1'):
-            spec_file.write_text(re.sub(r'(?m)^%global with_ui \d', f'%global with_ui {with_ui}', spec))
-            result = subprocess.run(['rpmspec', '-q', *defines, '--qf', '%{NAME}\\n', str(spec_file)],
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            expected = {'demoapp', 'awx-core', 'receptor'} | ({'awx-ui'} if with_ui == '1' else set())
-            self.assertEqual(set(result.stdout.split()), expected)
-            expanded = subprocess.run(['rpmspec', '-P', *defines, str(spec_file)],
-                                      capture_output=True, text=True)
-            self.assertEqual(expanded.returncode, 0, expanded.stderr)
-            self.assertIn('demoapp-1.0.0', expanded.stdout)
-            self.assertNotIn('demoapp-1.6.10', expanded.stdout)
-            self.assertIn('receptor-src/receptor', expanded.stdout)
-            versions = subprocess.run(
-                ['rpmspec', '-q', *defines, '--qf', '%{NAME} %{VERSION}\\n', str(spec_file)],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(versions.returncode, 0, versions.stderr)
-            self.assertIn('demoapp 1.0.0', versions.stdout.splitlines())
-            self.assertIn('receptor 1.6.10', versions.stdout.splitlines())
+    def test_unknown_resource_template_fails(self):
+        release = self.make_release(spec_repo_url=str(self._resources_repo()), spec_template='other')
+        with self.assertRaisesRegex(TemplateError, 'not defined'):
+            tasks.prepare_release_sources(release)
 
-    def test_receptor_spec_rejects_unrecognized_layout(self):
-        with self.assertRaisesRegex(ValueError, 'Cannot safely integrate Receptor'):
-            spec_templates.apply_receptor_spec('Name: custom\n', '1.6.10', '1.25.0')
+    def test_resources_without_manifest_only_use_the_spec(self):
+        release = self.make_release(spec_repo_url=str(self._resources_repo(manifest=False)))
+        build = ReleaseBuild.objects.create(release=release, version=release.version)
+        tasks.prepare_release_sources(release, build=build)
+        self.assertIsNone(build.template)
+        self.assertFalse((self.tmp / 'build' / 'sources' / 'demoapp' / tasks.PREPARE_FILE).exists())
 
-    def test_receptor_source_resolves_stable_tag_and_explicit_ref(self):
-        (self.source / 'go.mod').write_text('module example.com/receptor\n\ngo 1.25.0\n')
-        _git(self.source, 'add', 'go.mod')
-        _git(self.source, 'commit', '-q', '-m', 'go module')
-        _git(self.source, 'tag', 'v1.6.9')
-        _git(self.source, 'tag', 'v1.6.10')
-        _git(self.source, 'tag', 'v2.0.0-rc1')
-        release = self.make_release()
-        original_run = subprocess.run
+    def _run_prepare(self, outputs, success=True):
+        release = self.make_release(spec_repo_url=str(self._resources_repo()))
+        build = ReleaseBuild.objects.create(release=release, version=release.version)
+        revision, _ = tasks.prepare_release_sources(release, build=build)
 
-        def run(args, **kwargs):
-            if args[:3] == ['go', 'mod', 'vendor']:
-                (Path(kwargs['cwd']) / 'vendor').mkdir()
-                (Path(kwargs['cwd']) / 'vendor' / 'modules.txt').write_text('vendored')
-                return subprocess.CompletedProcess(args, 0, '', '')
-            return original_run(args, **kwargs)
+        def prepare(output_dir, **kwargs):
+            if success:
+                Path(output_dir).mkdir()
+                for name, content in outputs.items():
+                    (Path(output_dir) / name).write_text(content)
+            return success, 'script log\nboom'
 
-        with patch('backend.apps.releases.tasks.RECEPTOR_GIT_URL', str(self.source)), \
-                patch('backend.apps.releases.tasks.subprocess.run', side_effect=run):
-            ref, commit, version, go_version, archive = tasks.prepare_receptor_source(release, self.tmp)
-            self.assertEqual((ref, version, go_version), ('v1.6.10', '1.6.10', '1.25.0'))
-            with tarfile.open(archive) as tar:
-                self.assertIn('receptor-src/vendor/modules.txt', tar.getnames())
-                self.assertNotIn('receptor-src/.git', tar.getnames())
-            shutil.rmtree(self.tmp / 'receptor-src')
-            release.receptor_ref = 'main'
-            ref, branch_commit, version, _, _ = tasks.prepare_receptor_source(release, self.tmp)
-            self.assertEqual((ref, branch_commit, version), ('main', commit, f'0^git{commit[:12]}'))
-            release.receptor_ref = 'missing'
-            with self.assertRaisesRegex(tasks.ReleaseError, 'was not found'):
-                tasks.prepare_receptor_source(release, self.tmp)
+        builder = MagicMock()
+        builder.prepare.side_effect = prepare
+        sources = self.tmp / 'build' / 'sources' / 'demoapp'
+        return release.package, revision, sources, builder
 
-    def test_real_receptor_vendor_and_offline_compile(self):
-        if os.environ.get('REQPM_TEST_RECEPTOR_NETWORK') != '1':
-            self.skipTest('Set REQPM_TEST_RECEPTOR_NETWORK=1 for the upstream integration test')
-        release = self.make_release()
-        ref, commit, version, _, archive = tasks.prepare_receptor_source(release, self.tmp)
-        extracted = self.tmp / 'extracted'
-        extracted.mkdir()
-        with tarfile.open(archive) as tar:
-            tar.extractall(extracted, filter='data')
-        checkout = extracted / 'receptor-src'
-        binary = self.tmp / 'receptor'
-        result = subprocess.run(
-            ['go', 'build', '-mod=vendor', '-buildvcs=false',
-             '-ldflags', f'-X github.com/ansible/receptor/internal/version.Version={version}',
-             '-o', str(binary), './cmd/receptor-cl'],
-            cwd=checkout, capture_output=True, text=True, timeout=900,
-            env=dict(os.environ, GOTOOLCHAIN='local', GOPROXY='off', CGO_ENABLED='0'),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(archive.is_file())
-        self.assertTrue(binary.is_file())
-        self.assertTrue(ref)
-        self.assertEqual(len(commit), 40)
+    def test_prepare_outputs_become_sources_macros_and_details(self):
+        package, revision, sources, builder = self._run_prepare({
+            'vendored.tar.gz': 'data', 'reqpm-macros': 'component_version 2.5\n',
+            'reqpm-info': 'Component: 2.5 (v2.5)\n',
+        })
+        updated = tasks.run_release_prepare(package, revision, sources, builder, 'centos-stream-10-x86_64')
+        self.assertIn('%global component_version 2.5\n', updated.content)
+        self.assertEqual((sources / 'vendored.tar.gz').read_text(), 'data')
+        self.assertFalse((sources / 'reqpm-macros').exists())
+        self.assertFalse((sources / tasks.PREPARE_FILE).exists())
+        build = package.owning_release.latest_build
+        self.assertEqual(build.details, {'Component': '2.5 (v2.5)'})
+        self.assertEqual(build.spec_revision, updated)
+        # Prepared sources are not prepared again.
+        tasks.run_release_prepare(package, updated, sources, builder, 'centos-stream-10-x86_64')
+        builder.prepare.assert_called_once()
+
+    def test_prepare_failure_is_reported_and_retried(self):
+        package, revision, sources, builder = self._run_prepare({}, success=False)
+        with self.assertRaisesRegex(tasks.ReleaseError, 'boom'):
+            tasks.run_release_prepare(package, revision, sources, builder, 'centos-stream-10-x86_64')
+        self.assertTrue((sources / tasks.PREPARE_FILE).exists())
+
+    def test_prepare_cannot_replace_release_sources(self):
+        package, revision, sources, builder = self._run_prepare({'demoapp-1.0.0.tar.gz': 'evil'})
+        with self.assertRaisesRegex(tasks.ReleaseError, 'overwrite'):
+            tasks.run_release_prepare(package, revision, sources, builder, 'centos-stream-10-x86_64')
 
 
 class ReleaseExclusionTests(ReleaseTestBase):
@@ -506,18 +441,40 @@ class ReleaseApiTests(ReleaseTestBase):
         data = client.get('/api/releases/').data
         self.assertEqual(data.get('results', data), [])
 
-    def test_receptor_ref_can_be_configured_but_not_during_build(self):
-        release = self.make_release(spec_template=Release.SpecTemplate.AWX)
-        url = f'/api/releases/{release.id}/'
-        response = self.client.patch(url, {'receptor_ref': ' v1.6.9 '}, format='json')
+    def test_templates_are_listed_from_the_resources_repository(self):
+        repo = self.tmp / 'listed'
+        repo.mkdir()
+        (repo / 'app.spec').write_text('Name: app\n')
+        (repo / 'reqpm.yaml').write_text('templates:\n  app: {label: My app, spec: app.spec}\n')
+        _git(repo, 'init', '-q', '-b', 'main')
+        _git(repo, 'add', '.')
+        _git(repo, 'commit', '-qm', 'resources')
+        response = self.client.post('/api/releases/templates/', {'spec_repo_url': str(repo)}, format='json')
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data['receptor_ref'], 'v1.6.9')
+        self.assertEqual([(t['key'], t['label'], t['has_test']) for t in response.data['templates']],
+                         [('app', 'My app', False)])
+        (repo / 'reqpm.yaml').write_text('templates:\n  app: {spec: ../outside.spec}\n')
+        _git(repo, 'commit', '-qam', 'broken')
+        response = self.client.post('/api/releases/templates/', {'spec_repo_url': str(repo)}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('not a file', response.data['detail'])
+
+    def test_template_settings_can_be_configured_but_not_during_build(self):
+        release = self.make_release(spec_repo_url=str(self.source))
+        url = f'/api/releases/{release.id}/'
+        response = self.client.patch(url, {'spec_template': 'demo',
+                                           'template_parameters': {'component_ref': ' v2 '}}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['template_parameters'], {'component_ref': 'v2'})
         release.status = Release.Status.BUILDING
         release.save(update_fields=['status'])
-        response = self.client.patch(url, {'receptor_ref': 'main'}, format='json')
+        response = self.client.patch(url, {'template_parameters': {}}, format='json')
         self.assertEqual(response.status_code, 400)
-        release.refresh_from_db()
-        self.assertEqual(release.receptor_ref, 'v1.6.9')
+
+    def test_resource_templates_need_a_resources_repository(self):
+        release = self.make_release()
+        response = self.client.patch(f'/api/releases/{release.id}/', {'spec_template': 'demo'}, format='json')
+        self.assertEqual(response.status_code, 400)
 
     def test_release_resources_can_be_saved_but_not_changed_during_build(self):
         release = self.make_release()

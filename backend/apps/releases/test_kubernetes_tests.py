@@ -13,14 +13,17 @@ class KubernetesReleaseTests(ReleaseTestBase):
     def setUp(self):
         super().setUp()
         self.release = self.make_release()
-        self.release.spec_template = 'awx'
-        self.release.save()
         repo = self.tmp / 'results' / 'releases' / str(self.release.pk) / 'repo' / '1' / 'el10'
         (repo / 'repodata').mkdir(parents=True)
         (repo / 'repodata' / 'repomd.xml').write_text('<repomd/>')
         self.build = ReleaseBuild.objects.create(
             release=self.release, version='1', status='completed',
             rhel_version='10', repo_path=str(repo), rpm_files=['/tmp/release.rpm'],
+            template={'label': 'Demo', 'test': {
+                'rhel_version': '10', 'script': 'echo setup',
+                'web': {'port': 8443, 'health_path': '/ping', 'username': 'root'},
+                'vm': {}, 'container': {'image': '', 'memory_gb': 6},
+            }},
         )
         self.test = ReleaseTest.objects.create(release=self.release, build=self.build)
         override = override_settings(REQPM={
@@ -34,7 +37,7 @@ class KubernetesReleaseTests(ReleaseTestBase):
         override.enable()
         self.addCleanup(override.disable)
 
-    def test_test_container_installs_rpms_and_exposes_checked_awx(self):
+    def test_test_container_installs_rpms_and_runs_template_test(self):
         core, routes = MagicMock(), MagicMock()
         root = vm_tests.test_root(self.test)
         root.mkdir(parents=True)
@@ -54,6 +57,10 @@ class KubernetesReleaseTests(ReleaseTestBase):
         self.assertEqual(route['spec']['tls']['termination'], 'passthrough')
         data = ReleaseTestSerializer(self.test).data
         self.assertEqual(data['web_url'], f'https://{self.test.resource_name}.apps.example.test/')
+        self.assertEqual(data['login_username'], 'root')
+        self.assertEqual(pod['spec']['containers'][0]['ports'][0]['containerPort'], 8443)
+        self.assertEqual(pod['spec']['containers'][0]['resources']['limits']['memory'], '6Gi')
+        self.assertTrue(any('https://127.0.0.1:8443/ping' in str(call.args) for call in execute.call_args_list))
         self.assertNotEqual(data['login_password'], 'admin')
         self.assertTrue(any(call.kwargs.get('stdin') == data['login_password'] + '\n'
                             for call in execute.call_args_list))
@@ -70,11 +77,11 @@ class KubernetesReleaseTests(ReleaseTestBase):
         routes.delete_namespaced_custom_object.assert_not_called()
         core.delete_namespaced_pod.assert_not_called()
 
-    def test_test_container_rejects_other_release_versions(self):
+    def test_test_container_rejects_versions_the_template_does_not_test(self):
         self.build.rhel_version = '9'
         self.build.save(update_fields=['rhel_version'])
         with patch.object(kubernetes_tests, '_clients') as clients:
-            with self.assertRaisesRegex(vm_tests.VMTestError, 'only EL10'):
+            with self.assertRaisesRegex(vm_tests.VMTestError, 'no test for this EL version'):
                 kubernetes_tests.provision_and_test(self.test, vm_tests.test_root(self.test))
         clients.assert_not_called()
 

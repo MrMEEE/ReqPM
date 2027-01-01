@@ -18,8 +18,10 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from backend.apps.releases.models import Release, ReleaseTest
+from backend.apps.releases.resource_templates import TemplateError, test_config
 from backend.apps.releases.serializers import (
     NewVersionSerializer, ReleaseBuildSerializer, ReleaseSerializer, ReleaseTestSerializer,
+    ResourceTemplatesSerializer,
 )
 from backend.apps.releases import tasks as release_tasks
 from backend.reqpm.celery import app as celery_app
@@ -148,6 +150,32 @@ class ReleaseViewSet(viewsets.ModelViewSet):
         return Response(ReleaseSerializer(release, context={'request': request}).data,
                         status=status.HTTP_202_ACCEPTED)
 
+    @action(detail=False, methods=['post'])
+    def templates(self, request):
+        """
+        POST /api/releases/templates/  body: {"spec_repo_url", "spec_repo_ref", "spec_repo_credential", "release"}
+
+        Templates defined in the reqpm.yaml of a release resources repository.
+        """
+        serializer = ResourceTemplatesSerializer(
+            data=request.data, context={'request': request, 'releases': self.get_queryset()},
+        )
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        release = Release(
+            spec_repo_url=data['spec_repo_url'], spec_repo_ref=data['spec_repo_ref'],
+            spec_repo_credential=data['spec_repo_credential'],
+        )
+        try:
+            templates = release_tasks.list_resource_templates(release)
+        except (release_tasks.ReleaseError, TemplateError, OSError, ValueError) as exc:
+            raise ValidationError({'detail': str(exc)}) from exc
+        return Response({'templates': [
+            {key: value for key, value in template.items() if key not in ('prepare', 'test')}
+            | {'has_test': bool(template['test'])}
+            for template in templates
+        ]})
+
     @action(detail=True, methods=['get'])
     def builds(self, request, pk=None):
         release = self.get_object()
@@ -166,9 +194,11 @@ class ReleaseViewSet(viewsets.ModelViewSet):
                 if self._is_busy(release):
                     return Response({'detail': 'Wait for the build to finish.'}, status=409)
                 build = release.builds.filter(status='completed').first()
-                if not build or str(build.rhel_version) != '10':
-                    return Response({'detail': 'A completed EL10 build is required for CentOS Stream 10 testing.'},
-                                    status=400)
+                if not build:
+                    return Response({'detail': 'A completed build is required for testing.'}, status=400)
+                if not test_config(build):
+                    return Response({'detail': f'The template of the latest completed build defines no test '
+                                               f'for EL{build.rhel_version}.'}, status=400)
                 if not build.repo_path or not build.rpm_files:
                     return Response({'detail': 'The completed build has no repository or RPMs.'}, status=400)
                 current = ReleaseTest.objects.create(release=release, build=build)

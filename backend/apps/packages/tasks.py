@@ -1188,6 +1188,24 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                     logger.error(f"Source fetch exception for {package.name}: {fetch_exc}")
                     return
             
+            # Release templates may need to fetch or vendor sources with network access.
+            if package.is_release:
+                from backend.apps.releases.tasks import run_release_prepare
+                try:
+                    spec_revision = run_release_prepare(
+                        package, spec_revision, sources_dir, builder,
+                        mock_target(rhel_version, project.enable_epel),
+                    )
+                except Exception as prep_exc:
+                    logger.warning("Release prepare failed for %s", package.name, exc_info=True)
+                    package.build_status = 'failed'
+                    package.build_completed_at = timezone.now()
+                    package.build_error_message = str(prep_exc)
+                    package.save()
+                    send_package_update(package_id)
+                    log_package(package_id, 'error', package.build_error_message)
+                    return
+
             # Copy all source files to build directory (excluding .spec files).
             # Then ensure SourceN filenames expected by the spec are present as aliases.
             # This avoids failures where fetched source filenames (often normalized by PyPI)
@@ -1199,7 +1217,8 @@ def build_single_package_task(self, package_id: int, slot_wait: bool = False, au
                 def _copy_sources_and_create_aliases() -> tuple[list[Path], list[str]]:
                     copied = []
                     for source_file in sources_dir.glob('*'):
-                        if source_file.is_file() and source_file.suffix != '.spec':
+                        if source_file.is_file() and source_file.suffix != '.spec' \
+                                and not source_file.name.startswith('.reqpm'):
                             if is_source_archive(source_file.name) and not valid_source_archive(source_file):
                                 log_package(package_id, 'warning', f"Invalid source archive: {source_file.name}")
                                 logger.warning("Skipping invalid source archive: %s", source_file)

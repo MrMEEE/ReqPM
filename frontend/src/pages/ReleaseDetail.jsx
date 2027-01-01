@@ -11,6 +11,7 @@ import { apiErrorMessage } from '../lib/apiError';
 import ReleaseSpecPackages from '../components/ReleaseSpecPackages';
 import ReleaseTestPanel from '../components/ReleaseTestPanel';
 import CredentialSelect from '../components/CredentialSelect';
+import TemplateFields from '../components/TemplateFields';
 
 const ACTIVE = ['preparing', 'building'];
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000/api';
@@ -28,25 +29,60 @@ function InfoRow({ label, children }) {
   );
 }
 
-function ReceptorSettings({ release, busy, onSaved }) {
-  const [ref, setRef] = useState(release.receptor_ref || '');
+function DescriptionSettings({ release, onSaved }) {
+  const [description, setDescription] = useState(release.description || '');
   const toast = useToast();
   const mutation = useMutation({
-    mutationFn: () => releasesAPI.update(release.id, { receptor_ref: ref.trim() }),
-    onSuccess: () => { toast.success('Receptor ref saved for the next build'); onSaved(); },
+    mutationFn: () => releasesAPI.update(release.id, { description: description.trim() }),
+    onSuccess: () => { toast.success('Description saved'); onSaved(); },
     onError: (err) => toast.error(apiErrorMessage(err)),
   });
   return (
     <form onSubmit={(event) => { event.preventDefault(); mutation.mutate(); }} className="space-y-1">
-      <label htmlFor="receptor-ref" className="text-xs uppercase text-gray-500">Receptor ref</label>
+      <label htmlFor="release-description" className="text-xs uppercase text-gray-500">Description</label>
       <div className="flex gap-2">
-        <input id="receptor-ref" value={ref} onChange={(event) => setRef(event.target.value)}
-          placeholder="Latest stable" disabled={busy || mutation.isPending}
-          className="min-w-0 bg-gray-900 border border-gray-600 rounded px-2 py-1 text-sm text-gray-200" />
-        <button type="submit" disabled={busy || mutation.isPending || ref.trim() === (release.receptor_ref || '')}
+        <input id="release-description" value={description}
+          onChange={(event) => setDescription(event.target.value)}
+          placeholder="Shown in the release list" disabled={mutation.isPending}
+          className="min-w-0 flex-1 bg-gray-900 border border-gray-600 rounded px-2 py-1 text-sm text-gray-200" />
+        <button type="submit" disabled={mutation.isPending || description.trim() === (release.description || '')}
           className="bg-gray-700 rounded px-2 py-1 text-sm text-gray-200 disabled:opacity-40">Save</button>
       </div>
-      <p className="text-xs text-gray-500">Tag, branch or commit; blank selects the latest stable release.</p>
+    </form>
+  );
+}
+
+function TemplateSettings({ release, busy, onSaved }) {
+  const [form, setForm] = useState({
+    spec_template: release.spec_template,
+    template_parameters: release.template_parameters || {},
+  });
+  const [dirty, setDirty] = useState(false);
+  const toast = useToast();
+  const mutation = useMutation({
+    mutationFn: () => releasesAPI.update(release.id, form),
+    onSuccess: () => {
+      toast.success('Template saved; use "Fresh spec build" after changing the template');
+      onSaved();
+    },
+    onError: (err) => toast.error(apiErrorMessage(err)),
+  });
+  return (
+    <form onSubmit={(event) => { event.preventDefault(); mutation.mutate(); }} className="space-y-2">
+      <TemplateFields value={form.spec_template} parameters={form.template_parameters}
+        disabled={busy || mutation.isPending}
+        inputClass="block w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-sm text-gray-200"
+        source={{
+          spec_repo_url: release.spec_repo_url,
+          spec_repo_ref: release.spec_repo_ref,
+          spec_repo_credential: release.spec_repo_credential,
+          release: release.id,
+        }}
+        onChange={(changes) => { setForm(changes); setDirty(true); }} />
+      <button type="submit" disabled={busy || mutation.isPending || !dirty}
+        className="bg-gray-700 rounded px-2 py-1 text-sm text-gray-200 disabled:opacity-40">
+        Save template
+      </button>
     </form>
   );
 }
@@ -158,15 +194,6 @@ export default function ReleaseDetail() {
     onError: (err) => toast.error(apiErrorMessage(err)),
   });
 
-  const templateMutation = useMutation({
-    mutationFn: (specTemplate) => releasesAPI.update(id, { spec_template: specTemplate }),
-    onSuccess: () => {
-      toast.success('Spec template changed; use "Fresh spec build" to regenerate the spec');
-      refresh();
-    },
-    onError: (err) => toast.error(apiErrorMessage(err)),
-  });
-
   const deleteMutation = useMutation({
     mutationFn: () => releasesAPI.delete(id),
     onSuccess: () => {
@@ -220,7 +247,7 @@ export default function ReleaseDetail() {
           </Link>
           <h1 className="text-2xl font-bold text-white flex items-center gap-3 mt-1">
             <Rocket className="h-7 w-7" />
-            {release.name} <span className="text-gray-400 font-normal">{release.version}</span>
+            {release.description || release.name} <span className="text-gray-400 font-normal">{release.version}</span>
             <ReleaseStatusBadge status={release.status} />
           </h1>
           {release.status_message && <p className="text-sm text-gray-400 mt-1">{release.status_message}</p>}
@@ -233,16 +260,18 @@ export default function ReleaseDetail() {
           >
             <Play className="h-4 w-4" /> Build
           </button>
-          <button
-            onClick={() => testMutation.mutate(testActive)}
-            disabled={testMutation.isPending || release.latest_test?.status === 'stopping'
-              || (!testActive && (busy || !lastCompleted || lastCompleted.rhel_version !== '10'))}
-            title="Start a CentOS Stream 10 VM, install the release and check AWX services"
-            className="flex items-center gap-2 px-3 py-2 rounded-lg bg-teal-700 text-white hover:bg-teal-600 disabled:opacity-50"
-          >
-            {testActive ? <Trash2 className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-            {testActive ? 'Stop Test' : 'Test'}
-          </button>
+          {(testActive || lastCompleted?.has_test) && (
+            <button
+              onClick={() => testMutation.mutate(testActive)}
+              disabled={testMutation.isPending || release.latest_test?.status === 'stopping'
+                || (!testActive && busy)}
+              title="Start a test machine, install the release and run the template's test"
+              className="flex items-center gap-2 px-3 py-2 rounded-lg bg-teal-700 text-white hover:bg-teal-600 disabled:opacity-50"
+            >
+              {testActive ? <Trash2 className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+              {testActive ? 'Stop Test' : 'Test'}
+            </button>
+          )}
           <button
             onClick={() => {
               if (window.confirm('Discard the current spec (including fixes) and start from a fresh spec?')) {
@@ -325,6 +354,8 @@ export default function ReleaseDetail() {
         <div className="bg-gray-800 rounded-lg p-5 border border-gray-700 lg:col-span-1">
           <h2 className="text-lg font-semibold text-white mb-4">Configuration</h2>
           <dl className="space-y-3">
+            <DescriptionSettings key={release.description} release={release} onSaved={refresh} />
+            <InfoRow label="Name">{release.name}</InfoRow>
             <InfoRow label="Dependency project">
               <Link to={`/projects/${release.project}`} className="text-indigo-300 hover:text-indigo-200">
                 {release.project_name}
@@ -345,26 +376,13 @@ export default function ReleaseDetail() {
               key={JSON.stringify([release.spec_repo_url, release.spec_repo_ref, release.spec_path,
                 release.spec_repo_credential, release.git_credential])}
               release={release} busy={busy} onSaved={refresh} />
-            {!release.spec_repo_url && (
-              <InfoRow label="Spec template">
-                <select
-                  className="bg-gray-900 border border-gray-600 rounded px-2 py-1 text-sm text-gray-200"
-                  value={release.spec_template}
-                  disabled={templateMutation.isPending}
-                  onChange={(e) => templateMutation.mutate(e.target.value)}
-                >
-                  <option value="python">Generic Python application</option>
-                  <option value="awx">AWX (awx-core, awx-ui, services, config)</option>
-                </select>
-              </InfoRow>
-            )}
-            {release.spec_template === 'awx' && (
-              <ReceptorSettings key={release.receptor_ref} release={release} busy={busy} onSaved={refresh} />
-            )}
+            <TemplateSettings
+              key={JSON.stringify([release.spec_repo_url, release.spec_repo_ref, release.spec_repo_credential,
+                release.spec_template, release.template_parameters])}
+              release={release} busy={busy} onSaved={refresh} />
             <InfoRow label="Network during build">{release.enable_network ? 'Enabled' : 'Disabled'}</InfoRow>
             <InfoRow label="Repository access">{release.public_repo ? 'Public' : 'Authenticated'}</InfoRow>
             <InfoRow label="Package build status">{release.package_build_status?.replace(/_/g, ' ')}</InfoRow>
-            {release.description && <InfoRow label="Description">{release.description}</InfoRow>}
           </dl>
         </div>
 
@@ -476,9 +494,10 @@ export default function ReleaseDetail() {
                   <td className="px-4 py-2 text-gray-400 font-mono text-xs">
                     {build.git_ref}
                     {build.git_commit && ` (${build.git_commit.slice(0, 10)})`}
-                    {build.receptor_commit && (
-                      <div>Receptor {build.receptor_version}: {build.receptor_ref} ({build.receptor_commit.slice(0, 10)})</div>
-                    )}
+                    {build.template_label && <div>{build.template_label}</div>}
+                    {Object.entries(build.details || {}).map(([label, value]) => (
+                      <div key={label}>{label} {value}</div>
+                    ))}
                   </td>
                   <td className="px-4 py-2 text-gray-300">EL{build.rhel_version}</td>
                   <td className="px-4 py-2">

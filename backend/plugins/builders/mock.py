@@ -15,6 +15,7 @@ Based on patterns from https://github.com/MrMEEE/awx-rpm-v2
 import os
 import fcntl
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -626,6 +627,76 @@ class MockBuilder(BaseBuilder):
                 continue
         
         return None
+
+    def prepare(self, package_id: Optional[int] = None, **args) -> tuple[bool, str]:
+        """``run_prepare`` on this host, or in a build pod with the Kubernetes executor."""
+        if self.executor == 'kubernetes':
+            from .pod import run_prepare_in_pod
+            return run_prepare_in_pod(
+                args,
+                memory_limit=self.pod_memory_limit,
+                memory_request=self.pod_memory_request,
+                package_id=package_id,
+                cpu_limit=self.pod_cpu_limit,
+                disk_limit=self.pod_disk_limit,
+            )
+        return self.run_prepare(**args)
+
+    def run_prepare(
+        self,
+        script: str,
+        target: str,
+        packages: List[str],
+        environment: Dict[str, str],
+        resources_archive: Optional[str],
+        output_dir: str,
+        timeout: int = 1800,
+    ) -> tuple[bool, str]:
+        """
+        Run a release template's prepare script in a mock chroot with network.
+
+        ``output_dir`` must not exist; it receives the script's output files.
+        Returns ``(success, log)``.
+        """
+        self._ensure_gpg_keys_updated()
+        root = ['-r', target, '--uniqueext', f'prepare-{os.getpid()}-{int(time.time())}']
+        work = '/builddir/reqpm'
+        log = []
+
+        def mock(*args) -> None:
+            code, stdout, stderr = self._run_mock_command([*root, *args], timeout=timeout)
+            # Mock's own progress is on stderr; the script's output on stdout.
+            log.append(stdout if code == 0 else f'{stdout}\n{stderr}')
+            if code != 0:
+                raise RuntimeError(f'mock {args[0]} failed with code {code}')
+
+        exports = ''.join(f'export {name}={shlex.quote(value)}\n' for name, value in {
+            **environment, 'REQPM_OUTPUT': f'{work}/output', 'REQPM_RESOURCES': f'{work}/release-resources',
+        }.items())
+        with tempfile.TemporaryDirectory(prefix='reqpm-prepare-') as tmp:
+            (Path(tmp) / 'prepare.sh').write_text(script)
+            (Path(tmp) / 'run.sh').write_text(
+                f'set -e\n{exports}cd {work}\n'
+                'if [ -f release-resources.tar.gz ]; then tar -xzf release-resources.tar.gz; fi\n'
+                # Mock can die with SIGPIPE (losing the log) while relaying long-running output.
+                'status=0\nbash prepare.sh > prepare.log 2>&1 || status=$?\ncat prepare.log\nexit $status\n'
+            )
+            try:
+                mock('--init')
+                if packages:
+                    mock('--install', *packages)
+                mock('--chroot', f'mkdir -p {work}/output')
+                for name in ('prepare.sh', 'run.sh'):
+                    mock('--copyin', str(Path(tmp) / name), f'{work}/{name}')
+                if resources_archive:
+                    mock('--copyin', resources_archive, f'{work}/release-resources.tar.gz')
+                mock('--enable-network', '--chroot', f'bash {work}/run.sh')
+                mock('--copyout', f'{work}/output', output_dir)
+                return True, '\n'.join(log).strip()
+            except RuntimeError as exc:
+                return False, '\n'.join([*log, str(exc)]).strip()
+            finally:
+                self._run_mock_command([*root, '--clean'], timeout=600)
 
     def build_srpm(
         self,
