@@ -6,6 +6,7 @@ import { releasesAPI, projectsAPI } from '../lib/api';
 import { useToast } from '../contexts/ToastContext';
 import { ReleaseStatusBadge } from '../components/ReleaseStatusBadge';
 import { apiErrorMessage } from '../lib/apiError';
+import CredentialSelect from '../components/CredentialSelect';
 
 const SPEC_TEMPLATES = [
   { value: 'python', label: 'Generic Python application' },
@@ -23,6 +24,8 @@ const EMPTY_FORM = {
   spec_repo_url: '',
   spec_repo_ref: '',
   spec_path: '',
+  git_credential: null,
+  spec_repo_credential: null,
   description: '',
   enable_network: false,
   public_repo: false,
@@ -97,6 +100,8 @@ function CreateReleaseForm({ onClose }) {
             placeholder="https://github.com/ansible/awx.git"
           />
         </Field>
+        <CredentialSelect label="Source credential" value={form.git_credential}
+          onChange={(value) => setForm((prev) => ({ ...prev, git_credential: value }))} />
         <Field label="Git ref" hint="Tag, branch or commit; defaults to the version">
           <input className={inputClass} value={form.git_ref} onChange={set('git_ref')} placeholder="24.6.1" />
         </Field>
@@ -121,6 +126,8 @@ function CreateReleaseForm({ onClose }) {
           <input className={inputClass} value={form.spec_repo_url} onChange={set('spec_repo_url')}
             placeholder="https://github.com/your-org/TAAP.git" />
         </Field>
+        <CredentialSelect label="Release resources credential" value={form.spec_repo_credential}
+          onChange={(value) => setForm((prev) => ({ ...prev, spec_repo_credential: value }))} />
         <Field label="Release resources ref" hint="Tag, branch or commit">
           <input className={inputClass} value={form.spec_repo_ref} onChange={set('spec_repo_ref')} placeholder="main" />
         </Field>

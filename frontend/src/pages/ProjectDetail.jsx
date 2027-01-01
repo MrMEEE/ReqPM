@@ -6,6 +6,7 @@ import { projectsAPI, buildsAPI, packagesAPI } from '../lib/api';
 import { MockStatus } from '../components/SystemHealthBanner';
 import ConfirmDialog from '../components/ConfirmDialog';
 import VersionDropdown from '../components/VersionDropdown';
+import CredentialSelect from '../components/CredentialSelect';
 import LivePackageBuildLog from '../components/LivePackageBuildLog';
 import DependencyBlockers from '../components/DependencyBlockers';
 import DependencyCycles from '../components/DependencyCycles';
@@ -2028,7 +2029,9 @@ function EditRequirementsModal({ project, onClose, onSuccess }) {
     setFetchingFiles(true);
     setError('');
     try {
-      const response = await projectsAPI.fetchRequirementsFiles(project.git_url, project.branch);
+      const response = await projectsAPI.fetchRequirementsFiles(
+        project.git_url, project.branch, project.git_credential,
+      );
       const files = response.data.requirements_files || [];
       setAvailableFiles(files);
       
@@ -2146,6 +2149,7 @@ function EditConfigModal({ project, onClose, onSuccess }) {
     rhel_version: project.rhel_version || '9',
     enable_epel: project.enable_epel || false,
     build_repositories: project.build_repositories || '',
+    git_credential: project.git_credential,
   });
   const [error, setError] = useState('');
 
@@ -2158,7 +2162,9 @@ function EditConfigModal({ project, onClose, onSuccess }) {
       onSuccess();
     },
     onError: (err) => {
-      setError(err.response?.data?.build_repositories?.join(' ') || err.response?.data?.detail || 'Failed to update configuration');
+      setError(err.response?.data?.build_repositories?.join(' ')
+        || err.response?.data?.git_credential?.join(' ')
+        || err.response?.data?.detail || 'Failed to update configuration');
     },
   });
 
@@ -2229,6 +2235,9 @@ function EditConfigModal({ project, onClose, onSuccess }) {
               Select RHEL version to build packages for
             </p>
           </div>
+
+          <CredentialSelect label="Git credential" value={formData.git_credential}
+            onChange={(git_credential) => setFormData((old) => ({ ...old, git_credential }))} />
 
           <label className="flex items-start gap-2 text-sm text-gray-300">
             <input

@@ -2,10 +2,12 @@
 Serializers for Projects app
 """
 from rest_framework import serializers
+from backend.apps.core.credentials import check_attachment
 from backend.apps.projects.models import (
     Project, ProjectBranch, ProjectBuildConfig, ProjectCollaborator
 )
 from backend.apps.users.serializers import UserSerializer
+from backend.core.git_auth import is_remote_git_url
 
 
 class ProjectBranchSerializer(serializers.ModelSerializer):
@@ -95,7 +97,7 @@ class ProjectDetailSerializer(serializers.ModelSerializer):
             'git_commit', 'requirements_files', 'build_version', 'python_version',
             'rhel_version',
             'status', 'status_message', 'owner',
-            'git_ssh_key', 'git_api_token',
+            'git_ssh_key', 'git_api_token', 'git_credential',
             'spec_repo_url', 'spec_repo_ssh_key', 'spec_repo_api_token',
             'parallel_builds', 'build_repositories', 'enable_epel',
             'branches', 'build_configs', 'collaborators',
@@ -158,7 +160,7 @@ class ProjectCreateSerializer(serializers.ModelSerializer):
         fields = [
             'name', 'description', 'git_url', 'branch', 'tag',
             'requirements_files', 'build_version', 'rhel_version', 'rhel_versions', 'python_version',
-            'git_ssh_key', 'git_api_token'
+            'git_ssh_key', 'git_api_token', 'git_credential'
         ]
         extra_kwargs = {
             'git_ssh_key': {'write_only': True, 'required': False},
@@ -169,6 +171,19 @@ class ProjectCreateSerializer(serializers.ModelSerializer):
             'python_version': {'required': False, 'default': 'default'}
         }
     
+    def validate_git_url(self, value):
+        if not is_remote_git_url(value):
+            raise serializers.ValidationError(
+                'Enter an https:// or SSH (git@host:org/repo.git) repository URL.')
+        return value
+
+    def validate(self, attrs):
+        problem = check_attachment(
+            self.context['request'].user, attrs.get('git_credential'), attrs.get('git_url', ''))
+        if problem:
+            raise serializers.ValidationError({'git_credential': problem})
+        return attrs
+
     def create(self, validated_data):
         """Create project and trigger initial sync"""
         raw_rhel_versions = validated_data.pop('rhel_versions', None)
@@ -244,7 +259,7 @@ class ProjectUpdateSerializer(serializers.ModelSerializer):
             'name', 'description', 'branch', 'tag',
             'requirements_files', 'build_version', 'python_version', 'rhel_version', 'rhel_versions',
             'parallel_builds', 'build_repositories', 'enable_epel',
-            'git_ssh_key', 'git_api_token',
+            'git_ssh_key', 'git_api_token', 'git_credential',
             'spec_repo_url', 'spec_repo_ssh_key', 'spec_repo_api_token'
         ]
         extra_kwargs = {
@@ -253,6 +268,15 @@ class ProjectUpdateSerializer(serializers.ModelSerializer):
             'spec_repo_ssh_key': {'write_only': True, 'required': False},
             'spec_repo_api_token': {'write_only': True, 'required': False}
         }
+
+    def validate_git_credential(self, credential):
+        problem = check_attachment(
+            self.context['request'].user, credential, self.instance.git_url,
+            self.instance.git_credential, self.instance.git_url,
+        )
+        if problem:
+            raise serializers.ValidationError(problem)
+        return credential
 
     def validate_build_repositories(self, value):
         from backend.plugins.builders.repositories import parse_external_repositories
@@ -282,11 +306,13 @@ class ProjectUpdateSerializer(serializers.ModelSerializer):
         tag_changed = 'git_tag' in validated_data and validated_data['git_tag'] != instance.git_tag
         requirements_changed = 'requirements_files' in validated_data and validated_data['requirements_files'] != instance.requirements_files
         python_version_changed = 'python_version' in validated_data and validated_data['python_version'] != instance.python_version
+        credential_changed = ('git_credential' in validated_data
+                              and validated_data['git_credential'] != instance.git_credential)
         
         project = super().update(instance, validated_data)
         
-        # Trigger sync if branch or tag changed
-        if branch_changed or tag_changed:
+        # Trigger sync if the git ref or the credential changed
+        if branch_changed or tag_changed or credential_changed:
             from backend.apps.projects.tasks import clone_project_task
             clone_project_task.delay(project.id)
         # Trigger re-analysis if requirements files changed

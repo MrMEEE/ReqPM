@@ -74,6 +74,12 @@ class Release(models.Model):
         help_text=_('Optional git repository containing the spec, logos, configs and other build resources'),
     )
     spec_repo_ref = models.CharField(max_length=255, blank=True)
+    git_credential = models.ForeignKey(
+        'core.Credential', on_delete=models.SET_NULL, null=True, blank=True, related_name='releases',
+    )
+    spec_repo_credential = models.ForeignKey(
+        'core.Credential', on_delete=models.SET_NULL, null=True, blank=True, related_name='resource_releases',
+    )
     spec_path = models.CharField(
         max_length=500, blank=True,
         help_text=_('Path of the spec inside the spec repository (defaults to the first *.spec)'),

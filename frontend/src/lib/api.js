@@ -112,8 +112,8 @@ export const projectsAPI = {
   checkUpdates: (id) => api.post(`/projects/${id}/check_updates/`),
   branches: (id) => api.get(`/projects/${id}/branches/`),
   collaborators: (id, data) => api.post(`/projects/${id}/collaborators/`, data),
-  fetchBranches: (repository_url) => api.post('/projects/fetch_branches/', { repository_url }),
-  fetchRequirementsFiles: (repository_url, branch) => api.post('/projects/fetch_requirements_files/', { repository_url, branch }),
+  fetchBranches: (repository_url, credential) => api.post('/projects/fetch_branches/', { repository_url, credential }),
+  fetchRequirementsFiles: (repository_url, branch, credential) => api.post('/projects/fetch_requirements_files/', { repository_url, branch, credential }),
   logs: (id, since) => api.get(`/projects/${id}/logs/`, { params: since ? { since } : {} }),
   packages: (id, page = 1, pageSize = 10) => api.get(`/projects/${id}/packages/`, { params: { page, page_size: pageSize } }),
   dependencyCycles: (id) => api.get(`/projects/${id}/dependency-cycles/`),
@@ -220,6 +220,12 @@ export const repositoriesAPI = {
   updateMetadata: (id) => api.post(`/repositories/${id}/update_metadata/`),
   sign: (id, data) => api.post(`/repositories/${id}/sign/`, data),
   repoFile: (id) => api.get(`/repositories/${id}/repo_file/`),
+};
+
+export const credentialsAPI = {
+  list: () => api.get('/credentials/'),
+  create: (data) => api.post('/credentials/', data),
+  delete: (id) => api.delete(`/credentials/${id}/`),
 };
 
 export const releasesAPI = {

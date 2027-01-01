@@ -1,6 +1,7 @@
 """
 System settings model
 """
+from django.conf import settings
 from django.db import models
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.core.cache import cache
@@ -210,3 +211,29 @@ class AIKnowledgeEntry(models.Model):
 
     def __str__(self):
         return f'{self.package_name or "?"}: {self.description[:60]}'
+
+
+class Credential(models.Model):
+    """A user's SSH key or API token for Git access. The secret is encrypted."""
+
+    class Type(models.TextChoices):
+        SSH = 'ssh', 'SSH key'
+        TOKEN = 'token', 'API token'
+
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='credentials')
+    name = models.CharField(max_length=100)
+    type = models.CharField(max_length=10, choices=Type.choices)
+    secret = models.TextField()
+    public_key = models.TextField(blank=True)
+    username = models.CharField(max_length=255, blank=True)
+    host = models.CharField(max_length=255, blank=True, help_text='The only host an API token is sent to')
+    known_hosts = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'credentials'
+        ordering = ['name']
+        constraints = [models.UniqueConstraint(fields=['owner', 'name'], name='unique_credential_name')]
+
+    def __str__(self):
+        return self.name

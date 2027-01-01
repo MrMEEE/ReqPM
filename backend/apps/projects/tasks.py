@@ -299,8 +299,7 @@ def clone_project_task(self, project_id: int, sync: bool = False):
             url=project.git_url,
             branch=project.git_branch,
             tag=project.git_tag,
-            ssh_key=project.git_ssh_key,
-            api_token=project.git_api_token
+            credential=project.access_credential()
         )
         
         if not success:

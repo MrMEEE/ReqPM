@@ -13,6 +13,8 @@ from django.db import models, transaction
 
 logger = logging.getLogger(__name__)
 
+from backend.apps.core.models import Credential
+from backend.core.git_auth import url_problem
 from backend.apps.projects.models import (
     Project, ProjectBranch, ProjectBuildConfig, ProjectCollaborator
 )
@@ -827,13 +829,31 @@ class ProjectViewSet(viewsets.ModelViewSet):
             'include_transitive': include_transitive
         })
     
+    @staticmethod
+    def _own_credential(request, url):
+        """The request's optional credential and why it cannot be used, if so."""
+        value = request.data.get('credential')
+        if not value:
+            return None, ''
+        credential = None
+        if str(value).isdigit():
+            # Your own, or one already attached to this repository in a project you work on.
+            credential = Credential.objects.filter(
+                models.Q(owner=request.user)
+                | models.Q(projects__git_url=url, projects__collaborators__user=request.user),
+                pk=value,
+            ).first()
+        if credential is None:
+            return None, 'Unknown credential.'
+        return credential, url_problem(credential.type, credential.host, url)
+    
     @action(detail=False, methods=['post'])
     def fetch_branches(self, request):
         """
         Fetch branches from a Git repository URL
         
         POST /api/projects/fetch_branches/
-        Body: { "repository_url": "https://github.com/user/repo.git" }
+        Body: { "repository_url": "https://github.com/user/repo.git", "credential": 1 }
         """
         from django.conf import settings
         from backend.core.git_manager import GitManager
@@ -844,12 +864,15 @@ class ProjectViewSet(viewsets.ModelViewSet):
                 {'detail': 'repository_url is required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
+        credential, problem = self._own_credential(request, repository_url)
+        if problem:
+            return Response({'detail': problem}, status=status.HTTP_400_BAD_REQUEST)
         
         # Initialize GitManager
         git_manager = GitManager(settings.REQPM['GIT_CACHE_DIR'])
         
         # Fetch branches
-        branches = git_manager.get_remote_branches(repository_url)
+        branches = git_manager.get_remote_branches(repository_url, credential=credential)
         
         if not branches:
             return Response(
@@ -889,8 +912,13 @@ class ProjectViewSet(viewsets.ModelViewSet):
         # Initialize GitManager
         git_manager = GitManager(settings.REQPM['GIT_CACHE_DIR'])
         
+        credential, problem = self._own_credential(request, repository_url)
+        if problem:
+            return Response({'detail': problem}, status=status.HTTP_400_BAD_REQUEST)
+        
         try:
-            requirements_files = git_manager.discover_requirements_files(repository_url, branch)
+            requirements_files = git_manager.discover_requirements_files(
+                repository_url, branch, credential=credential)
         except GitCommandError:
             logger.exception('Requirements discovery failed for repository')
             return Response(

@@ -10,6 +10,7 @@ import { ReleaseStatusBadge } from '../components/ReleaseStatusBadge';
 import { apiErrorMessage } from '../lib/apiError';
 import ReleaseSpecPackages from '../components/ReleaseSpecPackages';
 import ReleaseTestPanel from '../components/ReleaseTestPanel';
+import CredentialSelect from '../components/CredentialSelect';
 
 const ACTIVE = ['preparing', 'building'];
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000/api';
@@ -55,11 +56,13 @@ function ReleaseResourcesSettings({ release, busy, onSaved }) {
     spec_repo_url: release.spec_repo_url || '',
     spec_repo_ref: release.spec_repo_ref || '',
     spec_path: release.spec_path || '',
+    spec_repo_credential: release.spec_repo_credential,
+    git_credential: release.git_credential,
   });
   const toast = useToast();
   const mutation = useMutation({
-    mutationFn: () => releasesAPI.update(release.id,
-      Object.fromEntries(Object.entries(form).map(([key, value]) => [key, value.trim()]))),
+    mutationFn: () => releasesAPI.update(release.id, Object.fromEntries(Object.entries(form)
+      .map(([key, value]) => [key, typeof value === 'string' ? value.trim() : value]))),
     onSuccess: () => {
       toast.success('Release resources saved; use Fresh spec build to load the repository spec');
       onSaved();
@@ -83,12 +86,19 @@ function ReleaseResourcesSettings({ release, busy, onSaved }) {
             className="block w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-sm text-gray-200" />
         </label>
       ))}
+      {[['spec_repo_credential', 'Resources credential'], ['git_credential', 'Source credential']]
+        .map(([name, label]) => (
+          <CredentialSelect key={name} label={label} value={form[name]} disabled={busy || mutation.isPending}
+            className="block w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-sm text-gray-200"
+            onChange={(value) => setForm((old) => ({ ...old, [name]: value }))} />
+        ))}
       <p className="text-xs text-gray-500">
         Spec, logos, configs and build helpers. Commit resources before building.
         Fresh spec build replaces the current spec; normal builds preserve its fixes.
       </p>
       <button type="submit" disabled={busy || mutation.isPending
-        || Object.entries(form).every(([key, value]) => value.trim() === (release[key] || ''))}
+        || Object.entries(form).every(([key, value]) => (
+          (typeof value === 'string' ? value.trim() : value ?? '') === (release[key] ?? '')))}
         className="bg-gray-700 rounded px-2 py-1 text-sm text-gray-200 disabled:opacity-40">
         Save resources
       </button>
@@ -332,7 +342,8 @@ export default function ReleaseDetail() {
                 : 'Generated'}
             </InfoRow>
             <ReleaseResourcesSettings
-              key={JSON.stringify([release.spec_repo_url, release.spec_repo_ref, release.spec_path])}
+              key={JSON.stringify([release.spec_repo_url, release.spec_repo_ref, release.spec_path,
+                release.spec_repo_credential, release.git_credential])}
               release={release} busy={busy} onSaved={refresh} />
             {!release.spec_repo_url && (
               <InfoRow label="Spec template">

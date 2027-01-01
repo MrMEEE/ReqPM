@@ -6,6 +6,8 @@ from django.conf import settings
 from django.utils.translation import gettext_lazy as _
 import json
 
+from backend.core.git_auth import encrypt, is_ssh_url
+
 
 class Project(models.Model):
     """
@@ -24,7 +26,11 @@ class Project(models.Model):
     description = models.TextField(blank=True)
     
     # Git repository information
-    git_url = models.URLField(max_length=500)
+    # Not a URLField: SSH remotes such as git@host:org/repo.git are allowed.
+    git_url = models.CharField(max_length=500)
+    git_credential = models.ForeignKey(
+        'core.Credential', on_delete=models.SET_NULL, null=True, blank=True, related_name='projects',
+    )
     git_branch = models.CharField(max_length=100, default='main')
     git_tag = models.CharField(max_length=100, blank=True)
     git_commit = models.CharField(max_length=40, blank=True)
@@ -120,6 +126,15 @@ class Project(models.Model):
     def git_ref(self):
         """Get the git reference to checkout (tag, branch, or commit)"""
         return self.git_tag or self.git_branch or 'main'
+
+    def access_credential(self):
+        """The selected credential, or the SSH key stored on the project itself."""
+        if self.git_credential_id:
+            return self.git_credential
+        if self.git_ssh_key and is_ssh_url(self.git_url):
+            from backend.apps.core.models import Credential
+            return Credential(type='ssh', name='project key', secret=encrypt(self.git_ssh_key.strip() + '\n'))
+        return None
 
 
 class ProjectBranch(models.Model):

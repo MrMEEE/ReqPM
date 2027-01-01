@@ -20,6 +20,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from backend.apps.releases import spec_templates
+from backend.core.git_auth import git_auth_env
 from .vm_tests import start_release_test, stop_release_test  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -38,8 +39,9 @@ def _release_root(release) -> Path:
     return Path(settings.REQPM['BUILD_DIR']) / 'releases' / str(release.id)
 
 
-def _git(args: list[str], cwd: Path | None = None, timeout: int = GIT_TIMEOUT) -> str:
-    env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+def _git(args: list[str], cwd: Path | None = None, timeout: int = GIT_TIMEOUT,
+         auth: dict | None = None) -> str:
+    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', **(auth or {})}
     prefix = []
     if cwd and (Path(cwd) / 'HEAD').is_file() and not (Path(cwd) / '.git').exists():
         # Bare mirror: be explicit so safe.bareRepository=explicit setups still work.
@@ -290,15 +292,16 @@ def _detect_license(checkout: Path) -> str:
 # Source preparation
 # ---------------------------------------------------------------------------
 
-def _update_mirror(url: str, mirror: Path) -> None:
-    if (mirror / 'HEAD').exists():
-        _git(['remote', 'set-url', 'origin', url], cwd=mirror)
-        _git(['remote', 'update', '--prune'], cwd=mirror)
-    else:
-        mirror.parent.mkdir(parents=True, exist_ok=True)
-        if mirror.exists():
-            shutil.rmtree(mirror)
-        _git(['clone', '--mirror', url, str(mirror)])
+def _update_mirror(url: str, mirror: Path, credential=None) -> None:
+    with git_auth_env(credential, url) as auth:
+        if (mirror / 'HEAD').exists():
+            _git(['remote', 'set-url', 'origin', url], cwd=mirror)
+            _git(['remote', 'update', '--prune'], cwd=mirror, auth=auth)
+        else:
+            mirror.parent.mkdir(parents=True, exist_ok=True)
+            if mirror.exists():
+                shutil.rmtree(mirror)
+            _git(['clone', '--mirror', url, str(mirror)], auth=auth)
 
 
 def prepare_receptor_source(release, temporary_dir: Path):
@@ -347,18 +350,19 @@ def prepare_receptor_source(release, temporary_dir: Path):
 def _checkout_spec_repo(release, dest: Path) -> Path:
     """Clone release resources and return the spec file path."""
     ref = release.spec_repo_ref
-    try:
-        args = ['clone', '--depth', '1']
-        if ref:
-            args += ['--branch', ref]
-        _git(args + [release.spec_repo_url, str(dest)])
-    except ReleaseError:
-        if not ref:
-            raise
-        # ref may be a commit sha, which --branch does not accept
-        shutil.rmtree(dest, ignore_errors=True)
-        _git(['clone', release.spec_repo_url, str(dest)])
-        _git(['checkout', ref], cwd=dest)
+    with git_auth_env(release.spec_repo_credential, release.spec_repo_url) as auth:
+        try:
+            args = ['clone', '--depth', '1']
+            if ref:
+                args += ['--branch', ref]
+            _git(args + [release.spec_repo_url, str(dest)], auth=auth)
+        except ReleaseError:
+            if not ref:
+                raise
+            # ref may be a commit sha, which --branch does not accept
+            shutil.rmtree(dest, ignore_errors=True)
+            _git(['clone', release.spec_repo_url, str(dest)], auth=auth)
+            _git(['checkout', ref], cwd=dest)
 
     if release.spec_path:
         spec = (dest / release.spec_path).resolve()
@@ -406,7 +410,7 @@ def prepare_release_sources(release, reseed: bool = False, changelog_note: str |
     ref = release.effective_git_ref
 
     _log(release, 'info', f"Fetching {release.git_url} ({ref})...")
-    _update_mirror(release.git_url, mirror)
+    _update_mirror(release.git_url, mirror, release.git_credential)
     try:
         commit = _git(['rev-parse', '--verify', f'{ref}^{{commit}}'], cwd=mirror).strip()
     except ReleaseError as exc:

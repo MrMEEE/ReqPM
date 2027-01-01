@@ -4,6 +4,7 @@ import { projectsAPI } from '../lib/api';
 import { Plus, GitBranch, RefreshCw, Trash2 } from 'lucide-react';
 import { useState, useEffect, useRef } from 'react';
 import ConfirmDialog from '../components/ConfirmDialog';
+import CredentialSelect from '../components/CredentialSelect';
 
 export default function Projects() {
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -199,6 +200,7 @@ function CreateProjectModal({ onClose, onSuccess }) {
     requirements_files: [],
     python_version: 'default',
     rhel_versions: [],
+    git_credential: null,
   });
   const [error, setError] = useState('');
   const [branches, setBranches] = useState([]);
@@ -250,7 +252,7 @@ function CreateProjectModal({ onClose, onSuccess }) {
       debounceTimerRef.current = setTimeout(async () => {
         setFetchingBranches(true);
         try {
-          const response = await projectsAPI.fetchBranches(url);
+          const response = await projectsAPI.fetchBranches(url, formData.git_credential);
           if (!active) return;
           setBranches(response.data.branches || []);
           // Set default branch
@@ -273,7 +275,7 @@ function CreateProjectModal({ onClose, onSuccess }) {
         clearTimeout(debounceTimerRef.current);
       }
     };
-  }, [formData.git_url]);
+  }, [formData.git_url, formData.git_credential]);
   
   // Fetch requirements files when branch changes
   useEffect(() => {
@@ -297,7 +299,7 @@ function CreateProjectModal({ onClose, onSuccess }) {
       requirementsDebounceRef.current = setTimeout(async () => {
         setFetchingRequirements(true);
         try {
-          const response = await projectsAPI.fetchRequirementsFiles(git_url, branch);
+          const response = await projectsAPI.fetchRequirementsFiles(git_url, branch, formData.git_credential);
           if (!active) return;
           const files = response.data.requirements_files || [];
           setRequirementsFiles(files);
@@ -328,7 +330,7 @@ function CreateProjectModal({ onClose, onSuccess }) {
         clearTimeout(requirementsDebounceRef.current);
       }
     };
-  }, [formData.git_url, formData.branch]);
+  }, [formData.git_url, formData.branch, formData.git_credential]);
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -378,12 +380,12 @@ function CreateProjectModal({ onClose, onSuccess }) {
               Git Repository URL *
             </label>
             <input
-              type="url"
+              type="text"
               required
               className="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               value={formData.git_url}
               onChange={(e) => setFormData({ ...formData, git_url: e.target.value })}
-              placeholder="https://github.com/user/repo.git"
+              placeholder="https://github.com/user/repo.git or git@github.com:user/repo.git"
             />
             {fetchingBranches && (
               <p className="mt-1 text-xs text-blue-400">Fetching branches...</p>
@@ -392,6 +394,9 @@ function CreateProjectModal({ onClose, onSuccess }) {
               <p className="mt-1 text-xs text-yellow-400">{branchesError}</p>
             )}
           </div>
+
+          <CredentialSelect label="Git credential" value={formData.git_credential}
+            onChange={(git_credential) => setFormData((prev) => ({ ...prev, git_credential }))} />
 
           <div>
             <label className="block text-sm font-medium text-gray-300 mb-1">

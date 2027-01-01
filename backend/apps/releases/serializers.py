@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 from django.conf import settings
 from rest_framework import serializers
 
+from backend.apps.core.credentials import check_attachment
 from backend.apps.packages.models import Package
 from backend.apps.releases.models import ACTIVE_BUILD_STATUSES, Release, ReleaseBuild, ReleaseTest, RELEASE_NAME_RE, rpm_version_from_ref
 
@@ -82,6 +83,7 @@ class ReleaseSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'name', 'description', 'project', 'project_name', 'owner_username',
             'git_url', 'git_ref', 'version', 'spec_template', 'receptor_ref', 'spec_repo_url', 'spec_repo_ref', 'spec_path',
+            'git_credential', 'spec_repo_credential',
             'enable_network', 'public_repo', 'package', 'package_build_status',
             'status', 'status_message', 'latest_build', 'latest_test', 'created_at', 'updated_at',
         ]
@@ -129,6 +131,20 @@ class ReleaseSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(
                     {'spec_repo_url': 'Wait for the current build to finish before changing release resources.'}
                 )
+        for url_field, credential_field in (('git_url', 'git_credential'),
+                                            ('spec_repo_url', 'spec_repo_credential')):
+            previous_url = getattr(instance, url_field) if instance else ''
+            previous = getattr(instance, credential_field) if instance else None
+            url = attrs.get(url_field, previous_url)
+            if url_field == 'spec_repo_url' and not url:
+                attrs[credential_field] = None
+                continue
+            problem = check_attachment(
+                self.context['request'].user, attrs.get(credential_field, previous), url,
+                previous, previous_url,
+            )
+            if problem:
+                raise serializers.ValidationError({credential_field: problem})
         if attrs.get('spec_path'):
             path = Path(attrs['spec_path'])
             if path.is_absolute() or '..' in path.parts:

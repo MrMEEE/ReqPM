@@ -19,6 +19,7 @@ import Releases from './pages/Releases';
 import ReleaseDetail from './pages/ReleaseDetail';
 import Tasks from './pages/Tasks';
 import Settings from './pages/Settings';
+import Credentials from './pages/Credentials';
 import AiFixerActivity from './pages/AiFixerActivity';
 
 const queryClient = new QueryClient({
@@ -154,6 +155,17 @@ function App() {
                 <ProtectedRoute>
                   <Layout>
                     <ReleaseDetail />
+                  </Layout>
+                </ProtectedRoute>
+              }
+            />
+
+            <Route
+              path="/credentials"
+              element={
+                <ProtectedRoute>
+                  <Layout>
+                    <Credentials />
                   </Layout>
                 </ProtectedRoute>
               }

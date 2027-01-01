@@ -1,7 +1,6 @@
 """
 Git operations utilities
 """
-import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -9,6 +8,8 @@ from typing import List, Optional, Tuple
 import git
 from git.exc import GitCommandError
 import logging
+
+from backend.core.git_auth import git_auth_env, git_environment
 
 logger = logging.getLogger(__name__)
 
@@ -32,8 +33,7 @@ class GitManager:
         branch: Optional[str] = None,
         tag: Optional[str] = None,
         commit: Optional[str] = None,
-        ssh_key: Optional[str] = None,
-        api_token: Optional[str] = None
+        credential=None,
     ) -> Tuple[bool, str, Optional[str]]:
         """
         Clone or update a Git repository
@@ -43,8 +43,7 @@ class GitManager:
             branch: Branch to checkout
             tag: Tag to checkout
             commit: Commit hash to checkout
-            ssh_key: SSH private key for authentication
-            api_token: API token for authentication
+            credential: Stored Credential for private repositories
         
         Returns:
             Tuple of (success, repo_path, error_message)
@@ -54,21 +53,18 @@ class GitManager:
             repo_name = self._get_repo_name(url)
             repo_path = self.cache_dir / repo_name
             
-            # Set up authentication
-            env = self._setup_auth(ssh_key, api_token)
-            
             # Clone or update repository
-            if repo_path.exists():
-                logger.info(f"Updating repository: {url}")
-                repo = git.Repo(repo_path)
-                
-                # Fetch latest changes
-                with repo.git.custom_environment(**env):
-                    repo.remotes.origin.fetch()
-            else:
-                logger.info(f"Cloning repository: {url}")
-                with git.Git().custom_environment(**env):
-                    repo = git.Repo.clone_from(url, repo_path)
+            with git_auth_env(credential, url) as env:
+                if repo_path.exists():
+                    logger.info(f"Updating repository: {url}")
+                    repo = git.Repo(repo_path)
+                    
+                    # Fetch latest changes
+                    with repo.git.custom_environment(**env):
+                        repo.remotes.origin.fetch()
+                else:
+                    logger.info(f"Cloning repository: {url}")
+                    repo = git.Repo.clone_from(url, repo_path, env=env)
             
             # Checkout specific ref
             ref = tag or commit or branch or 'main'
@@ -121,26 +117,22 @@ class GitManager:
     def get_remote_branches(
         self,
         url: str,
-        ssh_key: Optional[str] = None,
-        api_token: Optional[str] = None
+        credential=None,
     ) -> List[str]:
         """
         Get list of branches from remote repository without cloning
         
         Args:
             url: Git repository URL
-            ssh_key: SSH private key for authentication
-            api_token: API token for authentication
+            credential: Stored Credential for private repositories
         
         Returns:
             List of branch names
         """
         try:
             # Use git ls-remote to get remote branches
-            env = self._setup_auth(ssh_key, api_token)
-            
-            # Get remote refs
-            result = git.cmd.Git().ls_remote('--heads', url, env=env)
+            with git_auth_env(credential, url) as env:
+                result = git.cmd.Git().ls_remote('--heads', url, env=git_environment(env))
             
             # Parse branch names from output
             branches = []
@@ -232,36 +224,6 @@ class GitManager:
             name = name[:-4]
         return name
     
-    def _setup_auth(
-        self,
-        ssh_key: Optional[str] = None,
-        api_token: Optional[str] = None
-    ) -> dict:
-        """
-        Set up authentication environment
-        
-        Args:
-            ssh_key: SSH private key
-            api_token: API token
-        
-        Returns:
-            Environment dictionary
-        """
-        env = os.environ.copy()
-        
-        if ssh_key:
-            # Write SSH key to temporary file
-            ssh_key_file = self.cache_dir / '.ssh_key'
-            ssh_key_file.write_text(ssh_key)
-            ssh_key_file.chmod(0o600)
-            
-            env['GIT_SSH_COMMAND'] = f'ssh -i {ssh_key_file} -o StrictHostKeyChecking=no'
-        
-        # API token would typically be embedded in the URL for HTTPS
-        # e.g., https://token@github.com/user/repo.git
-        
-        return env
-    
     def find_requirements_files(self, repo_path: str) -> List[str]:
         """
         Find all requirements files in a repository
@@ -314,16 +276,18 @@ class GitManager:
         # Sort for consistent ordering
         return sorted(requirements_files)
 
-    def discover_requirements_files(self, url: str, branch: Optional[str] = None) -> List[str]:
+    def discover_requirements_files(self, url: str, branch: Optional[str] = None,
+                                    credential=None) -> List[str]:
         """Inspect one remote branch without changing the shared project checkout."""
         with tempfile.TemporaryDirectory(prefix='reqpm-requirements-') as directory:
             options = {'depth': 1, 'single_branch': True, 'no_tags': True}
             if branch:
                 options['branch'] = branch
-            git.Repo.clone_from(
-                url, Path(directory) / 'repository',
-                env={'GIT_TERMINAL_PROMPT': '0'}, kill_after_timeout=120, **options,
-            )
+            with git_auth_env(credential, url) as env:
+                git.Repo.clone_from(
+                    url, Path(directory) / 'repository',
+                    env=env, kill_after_timeout=120, **options,
+                )
             return self.find_requirements_files(str(Path(directory) / 'repository'))
     
     def cleanup_cache(self, repo_name: Optional[str] = None):
