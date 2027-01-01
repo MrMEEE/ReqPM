@@ -16,6 +16,7 @@ import os
 import fcntl
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -39,6 +40,19 @@ def mock_target(rhel_version, enable_epel=False):
     if distro not in ('rhel', 'centos-stream'):
         raise ValueError(f'Unsupported MOCK_TARGET_DISTRO: {distro}')
     return f"{distro}{'+epel' if enable_epel else ''}-{rhel_version}-x86_64"
+
+
+def _copy_tree(source: str, target: str) -> None:
+    """Copy a tree; the copies get this process's ownership and umask."""
+    os.mkdir(target)
+    for entry in os.scandir(source):
+        path = os.path.join(target, entry.name)
+        if entry.is_symlink():
+            os.symlink(os.readlink(entry.path), path)
+        elif entry.is_dir():
+            _copy_tree(entry.path, path)
+        else:
+            shutil.copyfile(entry.path, path)
 
 
 class MockBuilder(BaseBuilder):
@@ -691,9 +705,13 @@ class MockBuilder(BaseBuilder):
                 if resources_archive:
                     mock('--copyin', resources_archive, f'{work}/release-resources.tar.gz')
                 mock('--enable-network', '--chroot', f'bash {work}/run.sh')
-                mock('--copyout', f'{work}/output', output_dir)
+                # Mock copies with the mock group instead of this process's, which
+                # cannot write to output_dir's parent on a root-squashed volume.
+                staged = str(Path(tmp) / 'output')
+                mock('--copyout', f'{work}/output', staged)
+                _copy_tree(staged, output_dir)
                 return True, '\n'.join(log).strip()
-            except RuntimeError as exc:
+            except (RuntimeError, OSError) as exc:
                 return False, '\n'.join([*log, str(exc)]).strip()
             finally:
                 self._run_mock_command([*root, '--clean'], timeout=600)

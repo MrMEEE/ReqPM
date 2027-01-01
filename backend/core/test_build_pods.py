@@ -250,3 +250,32 @@ class BuildPodTests(SimpleTestCase):
         self.assertTrue((self.root / 'RPMS').stat().st_mode & 0o020)
         written = json.loads((self.root / 'r.result.json').read_text())
         self.assertEqual(written['error_message'], 'nope')
+
+    def test_prepare_output_is_written_by_the_builder_rather_than_mock(self):
+        builder = MockBuilder(SimpleNamespace(REQPM={}))
+        output = self.root / 'sources' / '.reqpm-output'
+        output.parent.mkdir()
+        self.addCleanup(os.umask, os.umask(0o002))
+
+        def run(args, timeout=None):
+            if '--copyout' in args:
+                target = Path(args[-1])
+                # Mock's group cannot write next to the sources on the shared volume.
+                self.assertNotEqual(target.parent, output.parent)
+                target.mkdir(mode=0o755)
+                (target / 'vendor.tar.gz').write_text('data')
+                (target / 'vendor.tar.gz').chmod(0o644)
+            return 0, '', ''
+
+        with mock.patch.object(builder, '_run_mock_command', side_effect=run), \
+                mock.patch.object(builder, '_ensure_gpg_keys_updated'):
+            success, _log = builder.run_prepare(
+                script='true', target='target', packages=[], environment={},
+                resources_archive=None, output_dir=str(output),
+            )
+
+        self.assertTrue(success)
+        self.assertEqual((output / 'vendor.tar.gz').read_text(), 'data')
+        # Other pods can only remove prepare output that is group-writable.
+        self.assertTrue(output.stat().st_mode & 0o020)
+        self.assertTrue((output / 'vendor.tar.gz').stat().st_mode & 0o020)
