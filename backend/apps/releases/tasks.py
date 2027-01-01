@@ -767,8 +767,13 @@ def _rpm_query(paths: list[Path], query: str) -> set[str]:
 _PYDIST_RE = re.compile(r'^python3(?:\.\d+)?dist\(([^)]+)\)')
 
 
-def find_unmet_python_requires(release_rpms: list[Path], all_rpms: list[Path]) -> list[str]:
-    """Python requirements of the release RPMs that no RPM in the repository provides."""
+def find_unmet_python_requires(release_rpms: list[Path], all_rpms: list[Path],
+                               distribution: frozenset[str] = frozenset()) -> list[str]:
+    """
+    Python requirements of the release RPMs that no RPM in the repository provides.
+
+    ``distribution`` names the packages that distribution RPMs provide instead.
+    """
     if not release_rpms:
         return []
     try:
@@ -777,7 +782,7 @@ def find_unmet_python_requires(release_rpms: list[Path], all_rpms: list[Path]) -
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning(f"Could not check release requirements: {exc}")
         return []
-    provided = {m.group(1).lower() for p in provides if (m := _PYDIST_RE.match(p))}
+    provided = {m.group(1).lower() for p in provides if (m := _PYDIST_RE.match(p))} | distribution
     unmet = set()
     for req in requires:
         m = _PYDIST_RE.match(req)
@@ -826,7 +831,10 @@ def assemble_release_repo(release, build) -> Path:
 
     build.repo_path = str(repo_dir)
     build.repo_package_count = len(release_rpms) + len(dep_rpms)
-    build.unmet_requires = find_unmet_python_requires(release_rpms, release_rpms + dep_rpms)
+    build.unmet_requires = find_unmet_python_requires(
+        release_rpms, release_rpms + dep_rpms,
+        frozenset(spec_templates.project_python_names(release, 'not_required')),
+    )
     build.save(update_fields=['repo_path', 'repo_package_count', 'unmet_requires'])
 
     from backend.apps.packages.artifact_paths import release_repository_root

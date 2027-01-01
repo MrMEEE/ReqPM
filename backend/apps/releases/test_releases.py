@@ -182,6 +182,16 @@ class PrepareReleaseSourcesTests(ReleaseTestBase):
         Package.objects.create(project=self.project, name='uwsgi', version='2.0', build_status='completed')
         Package.objects.create(project=self.project, name='broken', version='1.0', build_status='failed')
 
+    def test_managed_requires_cover_packages_provided_by_the_distribution(self):
+        self._add_dep_packages()
+        Package.objects.create(project=self.project, name='psycopg', version='3.2', build_status='not_required',
+                               distribution_selection={'provider': {'name': 'python3-psycopg3'}})
+        spec = spec_templates.apply_managed_blocks(
+            '# ReqPM:project-requires-begin\n# ReqPM:project-requires-end\n', self.make_release())
+        self.assertIn('Requires:       python3dist(psycopg)\n', spec)
+        self.assertIn('Requires:       python3dist(uwsgi)\n', spec)
+        self.assertNotIn('python3dist(broken)', spec)
+
     def _resources_repo(self, manifest=True, spec=None):
         repo = self.tmp / 'resources-repo'
         (repo / 'reqpm').mkdir(parents=True)
@@ -318,6 +328,8 @@ class AssembleRepoTests(ReleaseTestBase):
         self._fake_rpm(dep_dir, 'python3-six-1.0-1.el8.noarch.rpm')
         Package.objects.create(project=self.project, name='six', version='1.0',
                                build_status='completed', rpm_path=str(dep_rpm))
+        Package.objects.create(project=self.project, name='psycopg', version='3.2', build_status='not_required',
+                               distribution_selection={'provider': {'name': 'python3-psycopg3'}})
 
         release = self.make_release()
         rel_rpm = self._fake_rpm(self.tmp / 'results' / 'demoapp', 'demoapp-1.0.0-1.el9.noarch.rpm')
@@ -333,9 +345,19 @@ class AssembleRepoTests(ReleaseTestBase):
         self.assertEqual(packages, ['demoapp-1.0.0-1.el9.noarch.rpm', 'python3-six-1.0-1.el9.noarch.rpm'])
         self.assertEqual(build.repo_package_count, 2)
         self.assertEqual(build.unmet_requires, ['python3dist(missing)'])
+        self.assertEqual(_unmet.call_args.args[2], {'psycopg'})
         latest = self.tmp / 'build' / 'releases' / str(release.id) / 'repo' / 'latest'
         self.assertEqual(latest.resolve(), (self.tmp / 'build' / 'releases' / str(release.id) / 'repo' / '1.0.0').resolve())
         self.assertTrue(self.project.repositories.filter(name='release-demoapp').exists())
+
+    @patch('backend.apps.releases.tasks._rpm_query')
+    def test_requirements_provided_by_the_distribution_are_not_unmet(self, query):
+        query.side_effect = [
+            ['python3dist(psycopg) >= 3', 'python3dist(six)', 'python3dist(missing)'],
+            ['python3dist(six) = 1.0'],
+        ]
+        unmet = tasks.find_unmet_python_requires([Path('demoapp.rpm')], [Path('six.rpm')], frozenset({'psycopg'}))
+        self.assertEqual(unmet, ['python3dist(missing)'])
 
     def test_collect_project_rpms_uses_project_local_repo(self):
         local = self.tmp / 'build' / 'projects' / str(self.project.id) / 'el9'

@@ -414,8 +414,9 @@ spec) and `reqpm-info` (`Label: value` lines shown in the build history).
 
 Specs may contain `# ReqPM:project-requires-begin` / `-end` and
 `# ReqPM:project-buildrequires-begin` / `-end` blocks. Before every build they are
-filled with a `python3dist()` requirement for each completed package of the
-dependency project; the rest of the spec, including fixes, is kept.
+filled with a `python3dist()` requirement for each package of the dependency
+project that is built or provided by the distribution; the rest of the spec,
+including fixes, is kept.
 
 [MrMEEE/TAAP](https://github.com/MrMEEE/TAAP) is a complete AWX-based example.
 
