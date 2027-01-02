@@ -133,6 +133,8 @@ def provision_and_test(test, root):
     encoded = base64.b64encode(contents).decode('ascii')
     _exec(test, core, namespace, [
         '/bin/bash', '-ec',
+        # Container images install packages without their translations; a host would not.
+        'rm -f /etc/rpm/macros.image-language-conf; '
         f"printf %s '{encoded}' | base64 -d > /etc/yum.repos.d/reqpm-test.repo",
     ])
     _exec(test, core, namespace, ['dnf', '-y', 'install', *packages], timeout=1800)

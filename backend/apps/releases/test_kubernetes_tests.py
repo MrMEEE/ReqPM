@@ -51,8 +51,10 @@ class KubernetesReleaseTests(ReleaseTestBase):
         pod = core.create_namespaced_pod.call_args.args[1]
         self.assertFalse(pod['spec']['automountServiceAccountToken'])
         self.assertTrue(pod['spec']['containers'][0]['securityContext']['privileged'])
-        self.assertTrue(any(call.args[3] == ['dnf', '-y', 'install', 'taap']
-                            for call in execute.call_args_list))
+        commands = [call.args[3] for call in execute.call_args_list]
+        install = commands.index(['dnf', '-y', 'install', 'taap'])
+        self.assertTrue(any('rm -f /etc/rpm/macros.image-language-conf' in str(command)
+                            for command in commands[:install]))
         route = routes.create_namespaced_custom_object.call_args.args[4]
         self.assertEqual(route['spec']['tls']['termination'], 'passthrough')
         data = ReleaseTestSerializer(self.test).data
