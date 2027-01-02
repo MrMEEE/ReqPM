@@ -160,8 +160,7 @@ def provision_and_test(test, root):
         return
 
     port = web['port']
-    domain = settings.REQPM['RELEASE_TEST_ROUTE_DOMAIN']
-    if not domain:
+    if not test.route_host:
         raise vm_tests.VMTestError('RELEASE_TEST_ROUTE_DOMAIN must be configured.')
     vm_tests.check_cancelled(test)
     core.create_namespaced_service(namespace, {
@@ -171,8 +170,8 @@ def provision_and_test(test, root):
     routes.create_namespaced_custom_object('route.openshift.io', 'v1', namespace, 'routes', {
         'apiVersion': 'route.openshift.io/v1', 'kind': 'Route',
         'metadata': {'name': test.resource_name, 'labels': labels},
-        'spec': {'host': f'{test.resource_name}.{domain}',
-                 'to': {'kind': 'Service', 'name': test.resource_name},
+        # No host: choosing one needs a permission of its own, so OpenShift assigns route_host.
+        'spec': {'to': {'kind': 'Service', 'name': test.resource_name},
                  'port': {'targetPort': 'https'},
                  'tls': {'termination': 'passthrough', 'insecureEdgeTerminationPolicy': 'Redirect'}},
     })

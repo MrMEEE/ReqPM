@@ -58,7 +58,8 @@ class KubernetesReleaseTests(ReleaseTestBase):
         route = routes.create_namespaced_custom_object.call_args.args[4]
         self.assertEqual(route['spec']['tls']['termination'], 'passthrough')
         data = ReleaseTestSerializer(self.test).data
-        self.assertEqual(data['web_url'], f'https://{self.test.resource_name}.apps.example.test/')
+        self.assertNotIn('host', route['spec'])
+        self.assertEqual(data['web_url'], f'https://{self.test.resource_name}-reqpm.apps.example.test/')
         self.assertEqual(data['login_username'], 'root')
         self.assertEqual(pod['spec']['containers'][0]['ports'][0]['containerPort'], 8443)
         self.assertEqual(pod['spec']['containers'][0]['resources']['limits']['memory'], '6Gi')

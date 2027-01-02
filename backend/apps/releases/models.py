@@ -204,3 +204,10 @@ class ReleaseTest(models.Model):
     @property
     def resource_name(self):
         return f'reqpm-test-{self.token.hex[:12]}'
+
+    @property
+    def route_host(self):
+        """The host name OpenShift gives the test's route: <route>-<namespace>.<domain>."""
+        namespace = settings.REQPM['RELEASE_TEST_NAMESPACE']
+        domain = settings.REQPM['RELEASE_TEST_ROUTE_DOMAIN']
+        return f'{self.resource_name}-{namespace}.{domain}' if namespace and domain else ''
