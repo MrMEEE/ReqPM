@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Server, Plus, Trash2 } from 'lucide-react';
 import { buildersAPI } from '../lib/api';
+import ConfirmDialog from './ConfirmDialog';
 
 export default function BuildMachines() {
   const [builders, setBuilders] = useState([]);
@@ -9,6 +10,7 @@ export default function BuildMachines() {
   const [created, setCreated] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [builderToRemove, setBuilderToRemove] = useState(null);
 
   const load = async () => {
     try {
@@ -51,7 +53,6 @@ export default function BuildMachines() {
   };
 
   const remove = (builder) => {
-    if (!window.confirm(`Remove build machine "${builder.name}"? Its token stops working.`)) return;
     run(async () => {
       await buildersAPI.delete(builder.id);
       if (created?.id === builder.id) setCreated(null);
@@ -116,7 +117,7 @@ export default function BuildMachines() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => remove(builder)}
+                      onClick={() => setBuilderToRemove(builder)}
                       disabled={busy}
                       title="Remove"
                       className="p-1 text-red-400 hover:text-red-300 align-middle disabled:opacity-50"
@@ -166,6 +167,14 @@ export default function BuildMachines() {
           </p>
         </div>
       )}
+      <ConfirmDialog
+        isOpen={!!builderToRemove}
+        onClose={() => setBuilderToRemove(null)}
+        onConfirm={() => remove(builderToRemove)}
+        title="Remove build machine"
+        message={`Remove build machine "${builderToRemove?.name}"? Its token stops working.`}
+        confirmText="Remove"
+      />
     </div>
   );
 }

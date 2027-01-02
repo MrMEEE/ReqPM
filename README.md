@@ -541,6 +541,10 @@ python manage.py test
 
 ### Code Style
 
+Use application modals (such as `ConfirmDialog`) for confirmations and input
+dialogs, never browser-native `alert`, `confirm` or `prompt` popups. Frontend
+ESLint rules enforce this for both bare and window/global calls.
+
 ```bash
 # Format code
 black .

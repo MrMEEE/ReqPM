@@ -14,6 +14,7 @@ import ReleaseSpecPackages from '../components/ReleaseSpecPackages';
 import ReleaseTestPanel from '../components/ReleaseTestPanel';
 import CredentialSelect from '../components/CredentialSelect';
 import TemplateFields from '../components/TemplateFields';
+import ConfirmDialog from '../components/ConfirmDialog';
 
 const ACTIVE = ['preparing', 'building'];
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000/api';
@@ -152,6 +153,7 @@ export default function ReleaseDetail() {
   const queryClient = useQueryClient();
   const [showNewVersion, setShowNewVersion] = useState(false);
   const [newVersion, setNewVersion] = useState({ version: '', git_ref: '' });
+  const [confirmation, setConfirmation] = useState(null);
 
   const { data: release, isLoading, error } = useQuery({
     queryKey: ['release', id],
@@ -262,6 +264,28 @@ export default function ReleaseDetail() {
   const repoUrl = lastCompleted
     ? `${API_BASE_URL}/releases/${release.id}/repo/latest/el${lastCompleted.rhel_version}/`
     : null;
+  const confirmations = {
+    updateSpec: {
+      title: 'Update spec dependencies',
+      message: 'Replace the dependency headers of the current spec with those of a fresh spec? '
+        + 'The rest of the spec, including fixes, is kept. Nothing is built.',
+      confirmText: 'Update spec',
+      variant: 'warning',
+      onConfirm: () => specMutation.mutate(false),
+    },
+    freshSpec: {
+      title: 'Replace with a fresh spec',
+      message: 'Discard the current spec (including fixes) and replace it with a fresh spec? Nothing is built.',
+      confirmText: 'Replace spec',
+      onConfirm: () => specMutation.mutate(true),
+    },
+    deleteRelease: {
+      title: 'Delete release',
+      message: `Delete release ${release.name} and its repository?`,
+      confirmText: 'Delete',
+      onConfirm: () => deleteMutation.mutate(),
+    },
+  };
 
   return (
     <div className="space-y-6">
@@ -298,12 +322,7 @@ export default function ReleaseDetail() {
             </button>
           )}
           <button
-            onClick={() => {
-              if (window.confirm('Replace the dependency headers of the current spec with those of a fresh spec? '
-                + 'The rest of the spec, including fixes, is kept. Nothing is built.')) {
-                specMutation.mutate(false);
-              }
-            }}
+            onClick={() => setConfirmation('updateSpec')}
             disabled={busy || specMutation.isPending}
             title="Take Requires, BuildRequires and the other dependency headers from a fresh spec, without building"
             className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50"
@@ -311,12 +330,7 @@ export default function ReleaseDetail() {
             <PackageCheck className="h-4 w-4" /> Update spec
           </button>
           <button
-            onClick={() => {
-              if (window.confirm('Discard the current spec (including fixes) and replace it with a fresh spec? '
-                + 'Nothing is built.')) {
-                specMutation.mutate(true);
-              }
-            }}
+            onClick={() => setConfirmation('freshSpec')}
             disabled={busy || specMutation.isPending}
             title="Regenerate the spec (or re-read it from the spec repository), without building"
             className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50"
@@ -339,15 +353,19 @@ export default function ReleaseDetail() {
             </Link>
           )}
           <button
-            onClick={() => {
-              if (window.confirm(`Delete release ${release.name} and its repository?`)) deleteMutation.mutate();
-            }}
+            onClick={() => setConfirmation('deleteRelease')}
+            aria-label={`Delete release ${release.name}`}
             disabled={busy || testActive}
             className="flex items-center gap-2 px-3 py-2 rounded-lg bg-red-700/80 text-white hover:bg-red-600 disabled:opacity-50"
           >
             <Trash2 className="h-4 w-4" />
           </button>
         </div>
+        <ConfirmDialog
+          isOpen={!!confirmation}
+          onClose={() => setConfirmation(null)}
+          {...confirmations[confirmation]}
+        />
       </div>
 
       {showNewVersion && (

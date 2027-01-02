@@ -4,17 +4,15 @@ import { useQueryClient } from '@tanstack/react-query';
 import { Unlink, X } from 'lucide-react';
 import { packagesAPI } from '../lib/api';
 import { useToast } from '../contexts/ToastContext';
+import ConfirmDialog from './ConfirmDialog';
 
 function IgnoreVersionButton({ packageId, packageName, dependency }) {
   const queryClient = useQueryClient();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
 
-  const handleClick = async (event) => {
-    event.stopPropagation();
-    if (!window.confirm(
-      `Patch ${packageName} to ignore its upstream version requirements on ${dependency} and rebuild it?`,
-    )) return;
+  const ignore = async () => {
     setBusy(true);
     try {
       const { data } = await packagesAPI.ignoreVersionRequirement(packageId, dependency);
@@ -30,16 +28,30 @@ function IgnoreVersionButton({ packageId, packageName, dependency }) {
   };
 
   return (
-    <button
-      type="button"
-      onClick={handleClick}
-      disabled={busy}
-      title={`Strip version specifiers for ${dependency} from ${packageName}'s upstream build metadata`}
-      className="ml-2 inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded bg-amber-700 hover:bg-amber-600 text-white disabled:opacity-50"
-    >
-      <Unlink className="w-3 h-3" />
-      {busy ? 'Patching…' : 'Ignore version requirement'}
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={(event) => {
+          event.stopPropagation();
+          setShowConfirm(true);
+        }}
+        disabled={busy}
+        title={`Strip version specifiers for ${dependency} from ${packageName}'s upstream build metadata`}
+        className="ml-2 inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded bg-amber-700 hover:bg-amber-600 text-white disabled:opacity-50"
+      >
+        <Unlink className="w-3 h-3" />
+        {busy ? 'Patching…' : 'Ignore version requirement'}
+      </button>
+      <ConfirmDialog
+        isOpen={showConfirm}
+        onClose={() => setShowConfirm(false)}
+        onConfirm={ignore}
+        title="Ignore version requirement"
+        message={`Patch ${packageName} to ignore its upstream version requirements on ${dependency} and rebuild it?`}
+        confirmText="Ignore and rebuild"
+        variant="warning"
+      />
+    </>
   );
 }
 
@@ -47,11 +59,11 @@ export function IgnoredVersionRequirements({ packageId, packageName, dependencie
   const queryClient = useQueryClient();
   const toast = useToast();
   const [busy, setBusy] = useState(null);
+  const [dependencyToRestore, setDependencyToRestore] = useState(null);
 
   if (!dependencies.length) return null;
 
   const restore = async (dependency) => {
-    if (!window.confirm(`Stop ignoring ${packageName}'s version requirements on ${dependency} and rebuild it?`)) return;
     setBusy(dependency);
     try {
       const { data } = await packagesAPI.restoreVersionRequirement(packageId, dependency);
@@ -75,7 +87,10 @@ export function IgnoredVersionRequirements({ packageId, packageName, dependencie
             <code>{dependency}</code>
             <button
               type="button"
-              onClick={() => restore(dependency)}
+              onClick={(event) => {
+                event.stopPropagation();
+                setDependencyToRestore(dependency);
+              }}
               disabled={busy === dependency}
               title={`Restore upstream version requirements on ${dependency}`}
               aria-label={`Restore version requirements on ${dependency}`}
@@ -86,6 +101,15 @@ export function IgnoredVersionRequirements({ packageId, packageName, dependencie
           </li>
         ))}
       </ul>
+      <ConfirmDialog
+        isOpen={!!dependencyToRestore}
+        onClose={() => setDependencyToRestore(null)}
+        onConfirm={() => restore(dependencyToRestore)}
+        title="Restore version requirement"
+        message={`Stop ignoring ${packageName}'s version requirements on ${dependencyToRestore} and rebuild it?`}
+        confirmText="Restore and rebuild"
+        variant="warning"
+      />
     </div>
   );
 }

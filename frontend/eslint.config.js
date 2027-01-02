@@ -24,6 +24,18 @@ export default defineConfig([
     },
     rules: {
       'no-unused-vars': ['error', { varsIgnorePattern: '^[A-Z_]' }],
+      'no-restricted-globals': ['error',
+        ...['alert', 'confirm', 'prompt'].map((name) => ({
+          name, message: 'Use an application modal instead of a browser-native dialog.',
+        })),
+      ],
+      'no-restricted-properties': ['error',
+        ...['window', 'globalThis', 'self'].flatMap((object) => (
+          ['alert', 'confirm', 'prompt'].map((property) => ({
+            object, property, message: 'Use an application modal instead of a browser-native dialog.',
+          }))
+        )),
+      ],
     },
   },
 ])
