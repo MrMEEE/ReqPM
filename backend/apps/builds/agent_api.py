@@ -5,6 +5,7 @@ A builder authenticates with its own token and only ever sees the builds it has
 claimed. All traffic is initiated by the builder, so it needs no open ports.
 """
 import asyncio
+import ctypes
 import hashlib
 import json
 import logging
@@ -29,6 +30,30 @@ PROTOCOL = 1
 MAX_SLOTS = 64
 CHUNK = 1024 * 1024
 _RPM_NAME = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9._+~^-]*\.rpm$')
+
+try:
+    _statx = ctypes.CDLL(None, use_errno=True).statx
+    _statx.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+except (OSError, AttributeError):
+    _statx = None
+_AT_FDCWD, _AT_STATX_FORCE_SYNC, _STATX_BASIC_STATS = -100, 0x2000, 0x7ff
+
+
+def _look_again(directory):
+    """
+    Make this host's view of ``directory`` current.
+
+    Other pods write the build files moments before a builder asks for them.
+    Over NFS a host keeps answering "no such file" for up to a minute, above
+    all for the directories the live log view polls, so ask the server instead.
+    """
+    if _statx is None:
+        return
+    directory = Path(directory)
+    result = ctypes.create_string_buffer(256)
+    # From the top down: a stale directory hides everything below it.
+    for path in (*reversed(directory.parents), directory):
+        _statx(_AT_FDCWD, os.fsencode(path), _AT_STATX_FORCE_SYNC, _STATX_BASIC_STATS, result)
 
 
 def token_hash(token):
@@ -164,6 +189,9 @@ def registry_token(request, build):
 
 def _repo_dir(build):
     path = build.request.get('local_repo_dir')
+    if path:
+        # createrepo_c replaces the metadata files.
+        _look_again(Path(path) / 'repodata')
     return Path(path) if path and Path(path).is_dir() else None
 
 
@@ -208,6 +236,7 @@ def _send_file(path):
 
 @_build_view('GET')
 def srpm(request, build):
+    _look_again(Path(build.request['srpm_path']).parent)
     return _send_file(build.request['srpm_path'])
 
 
@@ -231,6 +260,7 @@ def build_log(request, build, name):
     except ValueError:
         return _error(400, 'offset must be a number')
     path = Path(build.request['output_dir']) / name
+    _look_again(path.parent)
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT, 0o664), 'wb') as handle:
         handle.truncate(offset)
         handle.seek(offset)
@@ -244,6 +274,7 @@ def output_file(request, build, name):
     if not _RPM_NAME.match(name):
         return _error(400, 'Only RPM files are accepted')
     output_dir = Path(build.request['output_dir'])
+    _look_again(output_dir)
     partial = output_dir / f'.{name}.{build.pk}.part'
     try:
         with open(partial, 'wb') as handle:
@@ -261,6 +292,7 @@ def output_file(request, build, name):
 def _build_result(build, data):
     """Accept only known fields, with file paths inside the output directory."""
     output_dir = Path(build.request['output_dir'])
+    _look_again(output_dir)
     result = BuildResult(
         success=data.get('success') is True,
         **{name: str(data.get(name) or '') for name in (

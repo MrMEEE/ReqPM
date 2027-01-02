@@ -9,7 +9,7 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from backend.apps.builds import remote
+from backend.apps.builds import agent_api, remote
 from backend.apps.builds.agent_api import token_hash
 from backend.apps.builds.models import RemoteBuild, RemoteBuilder
 
@@ -206,6 +206,22 @@ class RemoteBuilderTests(TestCase):
         build.refresh_from_db()
         self.assertEqual(build.status, RemoteBuild.Status.FINISHED)
         self.assertEqual(build.result['rpm_paths'], [str(self.output / 'a.rpm')])
+
+    def test_build_files_written_by_other_pods_are_looked_up_again(self):
+        (self.root / 'a.src.rpm').write_bytes(b'srpm')
+        build = self.queue()
+        self.poll()
+        base = f'builds/{build.pk}/'
+
+        with patch.object(agent_api, '_look_again', wraps=agent_api._look_again) as look:
+            self.assertEqual(self.call('get', base + 'srpm/').status_code, 200)
+            self.call('get', base + 'files/')
+            self.put(base + 'logs/root.log/?offset=0', b'log')
+            self.put(base + 'output/a.rpm/', b'rpm')
+        self.assertEqual(
+            [call.args[0] for call in look.call_args_list],
+            [self.root, self.repo / 'repodata', self.output, self.output],
+        )
 
     def test_online_builders_add_capacity(self):
         from backend.apps.builds.concurrency import limiter
