@@ -168,6 +168,8 @@ class PrepareReleaseSourcesTests(ReleaseTestBase):
             self.assertEqual(resources.extractfile('release-resources/branding/logo.png').read(), b'logo')
             self.assertIn('release-resources/demoapp.spec', resources.getnames())
             self.assertFalse(any('.git' in Path(name).parts for name in resources.getnames()))
+            self.assertEqual({(member.uid, member.gid, member.uname, member.gname)
+                              for member in resources.getmembers()}, {(0, 0, '', '')})
 
     def test_release_resources_reject_symlinks(self):
         resources = self.tmp / 'resources'

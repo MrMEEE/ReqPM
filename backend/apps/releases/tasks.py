@@ -355,10 +355,16 @@ def _archive_release_resources(checkout: Path, destination: Path) -> None:
     for path in entries:
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
             raise ReleaseError(f'Unsupported release resource: {path.relative_to(checkout)}')
+    def owned_by_root(member):
+        # Builds unpack this as root, also on machines where this process's user does not exist.
+        member.uid = member.gid = 0
+        member.uname = member.gname = ''
+        return member
+
     with tarfile.open(destination, 'w:gz') as archive:
         for path in entries:
             archive.add(path, arcname=str(Path('release-resources') / path.relative_to(checkout)),
-                        recursive=False)
+                        recursive=False, filter=owned_by_root)
 
 
 def prepare_release_sources(release, reseed: bool = False, changelog_note: str | None = None, build=None,
