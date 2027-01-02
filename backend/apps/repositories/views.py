@@ -6,6 +6,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from django_filters.rest_framework import DjangoFilterBackend
+from django.db.models import Q
 from django.http import HttpResponse
 
 from backend.apps.repositories.models import (
@@ -43,11 +44,17 @@ class RepositoryViewSet(viewsets.ModelViewSet):
     
     permission_classes = [IsAuthenticated]
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
-    filterset_fields = ['project', 'rhel_version', 'status', 'is_active']
+    filterset_fields = ['project', 'rhel_version', 'status']
     search_fields = ['name', 'description']
-    ordering_fields = ['name', 'created_at', 'updated_at']
+    ordering_fields = ['name', 'created_at', 'last_updated']
     ordering = ['-created_at']
-    
+
+    @action(detail=False, methods=['get'])
+    def overview(self, request):
+        """GET /api/repositories/overview/ — the repositories ReqPM maintains, per project."""
+        from backend.apps.repositories.overview import repository_overview
+        return Response({'projects': repository_overview(request)})
+
     def get_queryset(self):
         """Get repositories for projects accessible by user"""
         user = self.request.user
@@ -56,9 +63,7 @@ class RepositoryViewSet(viewsets.ModelViewSet):
             return Repository.objects.all()
         
         return Repository.objects.filter(
-            project__owner=user
-        ) | Repository.objects.filter(
-            project__collaborators__user=user
+            Q(project__owner=user) | Q(project__collaborators__user=user)
         ).distinct()
     
     def get_serializer_class(self):
@@ -234,7 +239,5 @@ class RepositoryPackageViewSet(viewsets.ReadOnlyModelViewSet):
             return RepositoryPackage.objects.all()
         
         return RepositoryPackage.objects.filter(
-            repository__project__owner=user
-        ) | RepositoryPackage.objects.filter(
-            repository__project__collaborators__user=user
+            Q(repository__project__owner=user) | Q(repository__project__collaborators__user=user)
         ).distinct()

@@ -213,6 +213,7 @@ export const buildsAPI = {
 
 // Repositories API
 export const repositoriesAPI = {
+  overview: () => api.get('/repositories/overview/'),
   list: (params) => api.get('/repositories/', { params }),
   get: (id) => api.get(`/repositories/${id}/`),
   create: (data) => api.post('/repositories/', data),

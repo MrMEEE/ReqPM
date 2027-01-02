@@ -1,55 +1,182 @@
-import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { Database, Search, Filter, CheckCircle, XCircle, Loader, Archive } from 'lucide-react';
+import { Copy, Database, ExternalLink, Globe, Loader, Lock, Rocket, XCircle } from 'lucide-react';
 import { repositoriesAPI } from '../lib/api';
+import { useToast } from '../contexts/ToastContext';
+import { apiErrorMessage } from '../lib/apiError';
 
-const StatusBadge = ({ status }) => {
-  const statusConfig = {
-    creating: { color: 'bg-blue-100 text-blue-800', icon: Loader, label: 'Creating' },
-    active: { color: 'bg-green-100 text-green-800', icon: CheckCircle, label: 'Active' },
-    updating: { color: 'bg-yellow-100 text-yellow-800', icon: Loader, label: 'Updating' },
-    error: { color: 'bg-red-100 text-red-800', icon: XCircle, label: 'Error' },
-    archived: { color: 'bg-gray-100 text-gray-800', icon: Archive, label: 'Archived' },
-  };
+function formatSize(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const index = Math.min(Math.floor(Math.log(Math.max(bytes, 1)) / Math.log(1024)), units.length - 1);
+  return `${(bytes / 1024 ** index).toFixed(index ? 1 : 0)} ${units[index]}`;
+}
 
-  const config = statusConfig[status] || statusConfig.creating;
-  const Icon = config.icon;
-
+function Contents({ repository }) {
   return (
-    <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium ${config.color}`}>
-      <Icon className="h-3 w-3" />
-      {config.label}
+    <>
+      <td className="px-4 py-2 text-right tabular-nums">{repository.package_count}</td>
+      <td className="px-4 py-2 text-right tabular-nums">{repository.rpm_count}</td>
+      <td className="px-4 py-2 text-right tabular-nums whitespace-nowrap">{formatSize(repository.size)}</td>
+      <td className="px-4 py-2 whitespace-nowrap">{new Date(repository.updated_at).toLocaleString()}</td>
+    </>
+  );
+}
+
+function ContentsHeader() {
+  return (
+    <>
+      <th className="px-4 py-2 text-right font-medium" title="Different package names">Packages</th>
+      <th className="px-4 py-2 text-right font-medium" title="RPM files, counting every kept build">RPMs</th>
+      <th className="px-4 py-2 text-right font-medium">Size</th>
+      <th className="px-4 py-2 text-left font-medium">Updated</th>
+    </>
+  );
+}
+
+function Address({ url, onCopy }) {
+  return (
+    <span className="inline-flex items-center gap-2">
+      <a href={url} target="_blank" rel="noreferrer"
+        className="inline-flex items-center gap-1 font-mono text-xs text-indigo-300 hover:text-indigo-200 break-all">
+        {url} <ExternalLink className="h-3 w-3 shrink-0" />
+      </a>
+      <button onClick={() => onCopy(url)} title="Copy the address" className="text-gray-400 hover:text-white">
+        <Copy className="h-3.5 w-3.5" />
+      </button>
     </span>
   );
-};
+}
+
+function Section({ title, hint, children }) {
+  return (
+    <div>
+      <h3 className="text-sm font-semibold text-gray-200">{title}</h3>
+      <p className="text-xs text-gray-500 mb-2">{hint}</p>
+      {children}
+    </div>
+  );
+}
+
+function Project({ project, onCopy }) {
+  const builds = project.builds_against;
+  return (
+    <div className="bg-gray-800 rounded-lg border border-gray-700 p-5 space-y-5">
+      <h2 className="text-lg font-semibold text-white">
+        <Link to={`/projects/${project.id}`} className="hover:text-indigo-300">{project.name}</Link>
+        <span className="ml-2 text-sm font-normal text-gray-400">EL{project.rhel_version}</span>
+      </h2>
+
+      <Section title="Release repositories" hint="Installable with dnf: a release's RPMs together with the project's packages.">
+        {project.releases.length === 0 ? (
+          <p className="text-sm text-gray-400">This project has no releases.</p>
+        ) : project.releases.map((release) => (
+          <div key={release.id} className="mb-3 rounded-lg border border-gray-700 overflow-hidden">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 bg-gray-900/60">
+              <Link to={`/releases/${release.id}`}
+                className="inline-flex items-center gap-1.5 font-medium text-gray-100 hover:text-indigo-300">
+                <Rocket className="h-4 w-4" /> {release.name}
+              </Link>
+              <span className={`inline-flex items-center gap-1 text-xs ${release.public ? 'text-green-300' : 'text-yellow-300'}`}
+                title={release.public ? 'Anyone who can reach ReqPM can use it' : 'Requires a ReqPM login'}>
+                {release.public ? <Globe className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+                {release.public ? 'Public' : 'Authenticated'}
+              </span>
+              {release.latest_url && (
+                <span className="text-xs text-gray-400">
+                  Newest version: <Address url={release.latest_url} onCopy={onCopy} />
+                </span>
+              )}
+            </div>
+            {release.repositories.length === 0 ? (
+              <p className="px-4 py-3 text-sm text-gray-400">No completed build yet.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-gray-300">
+                  <thead className="text-xs uppercase text-gray-500">
+                    <tr>
+                      <th className="px-4 py-2 text-left font-medium">Version</th>
+                      <th className="px-4 py-2 text-left font-medium">For</th>
+                      <ContentsHeader />
+                      <th className="px-4 py-2 text-left font-medium">Address</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-700">
+                    {release.repositories.map((repository) => (
+                      <tr key={repository.path}>
+                        <td className="px-4 py-2 font-mono text-xs">
+                          {repository.version}
+                          {repository.latest && (
+                            <span className="ml-2 px-1.5 py-0.5 rounded bg-indigo-900/60 text-indigo-200 font-sans">newest</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2 uppercase">{repository.target}</td>
+                        <Contents repository={repository} />
+                        <td className="px-4 py-2"><Address url={repository.url} onCopy={onCopy} /></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ))}
+      </Section>
+
+      <Section title="Package repository"
+        hint="The project's built packages. Builds install their dependencies from it and release repositories are filled from it; it has no address of its own.">
+        {project.package_repositories.length === 0 ? (
+          <p className="text-sm text-gray-400">No packages have been built yet.</p>
+        ) : (
+          <div className="overflow-x-auto rounded-lg border border-gray-700">
+            <table className="w-full text-sm text-gray-300">
+              <thead className="text-xs uppercase text-gray-500">
+                <tr>
+                  <th className="px-4 py-2 text-left font-medium">For</th>
+                  <ContentsHeader />
+                  <th className="px-4 py-2 text-left font-medium">Stored in</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-700">
+                {project.package_repositories.map((repository) => (
+                  <tr key={repository.path}>
+                    <td className="px-4 py-2 uppercase">{repository.target}</td>
+                    <Contents repository={repository} />
+                    <td className="px-4 py-2 font-mono text-xs break-all">{repository.path}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Section>
+
+      <Section title="Builds against" hint="Where builds get the packages the project does not build itself.">
+        <ul className="text-sm text-gray-300 space-y-1">
+          <li>
+            Distribution: <code className="text-gray-100">{builds.target}</code>
+            {builds.epel && <span className="text-gray-400"> (with EPEL)</span>}
+          </li>
+          {builds.external.map((repository) => (
+            <li key={repository.name}>
+              {repository.name}: <Address url={repository.url} onCopy={onCopy} />
+            </li>
+          ))}
+        </ul>
+      </Section>
+    </div>
+  );
+}
 
 export default function Repositories() {
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [currentPage, setCurrentPage] = useState(1);
-
+  const toast = useToast();
   const { data, isLoading, error } = useQuery({
-    queryKey: ['repositories', currentPage, statusFilter, search],
-    queryFn: async () => {
-      const params = {
-        page: currentPage,
-        page_size: 20,
-        ordering: '-created_at',
-      };
-      
-      if (statusFilter !== 'all') {
-        params.status = statusFilter;
-      }
-      
-      if (search) {
-        params.search = search;
-      }
-
-      const response = await repositoriesAPI.list(params);
-      return response.data;
-    },
+    queryKey: ['repository-overview'],
+    queryFn: async () => (await repositoriesAPI.overview()).data,
+    refetchInterval: 60000,
   });
+  const copy = (text) => navigator.clipboard.writeText(text)
+    .then(() => toast.success('Address copied'))
+    .catch(() => toast.error('Could not copy the address'));
 
   if (error) {
     return (
@@ -57,7 +184,7 @@ export default function Repositories() {
         <div className="text-center">
           <XCircle className="h-12 w-12 text-red-400 mx-auto mb-4" />
           <h3 className="text-lg font-medium text-white mb-2">Error loading repositories</h3>
-          <p className="text-gray-400">{error.message}</p>
+          <p className="text-gray-400">{apiErrorMessage(error)}</p>
         </div>
       </div>
     );
@@ -65,163 +192,24 @@ export default function Repositories() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-white flex items-center gap-3">
-            <Database className="h-7 w-7" />
-            RPM Repositories
-          </h1>
-          <p className="text-gray-400 mt-1">Manage YUM/DNF repositories for built packages</p>
-        </div>
+      <div>
+        <h1 className="text-2xl font-bold text-white flex items-center gap-3">
+          <Database className="h-7 w-7" />
+          RPM Repositories
+        </h1>
+        <p className="text-gray-400 mt-1">
+          The repositories ReqPM maintains for each project, and those its builds use.
+        </p>
       </div>
-
-      {/* Filters */}
-      <div className="bg-gray-800 shadow rounded-lg p-4 border border-gray-700">
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {/* Search */}
-          <div className="relative">
-            <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-5 w-5 text-gray-400" />
-            <input
-              type="text"
-              placeholder="Search repositories..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="w-full pl-10 pr-4 py-2 bg-gray-900 border border-gray-600 rounded-lg text-gray-200 placeholder-gray-500 focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-            />
-          </div>
-
-          {/* Status Filter */}
-          <div className="relative">
-            <Filter className="absolute left-3 top-1/2 transform -translate-y-1/2 h-5 w-5 text-gray-400" />
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="w-full pl-10 pr-4 py-2 bg-gray-900 border border-gray-600 rounded-lg text-gray-200 focus:ring-2 focus:ring-indigo-500 focus:border-transparent appearance-none cursor-pointer"
-            >
-              <option value="all">All Status</option>
-              <option value="creating">Creating</option>
-              <option value="active">Active</option>
-              <option value="updating">Updating</option>
-              <option value="error">Error</option>
-              <option value="archived">Archived</option>
-            </select>
-          </div>
+      {isLoading ? (
+        <div className="flex items-center justify-center h-64">
+          <Loader className="h-8 w-8 text-indigo-400 animate-spin" />
         </div>
-      </div>
-
-      {/* Repositories Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {isLoading ? (
-          <div className="col-span-2 flex items-center justify-center h-64">
-            <Loader className="h-8 w-8 text-indigo-400 animate-spin" />
-          </div>
-        ) : data?.results?.length > 0 ? (
-          data.results.map((repo) => (
-            <div
-              key={repo.id}
-              className="bg-gray-800 shadow rounded-lg p-6 border border-gray-700 hover:border-gray-600 transition-colors"
-            >
-              <div className="flex items-start justify-between mb-4">
-                <div className="flex-1">
-                  <h3 className="text-lg font-semibold text-white mb-1">{repo.name}</h3>
-                  {repo.description && (
-                    <p className="text-sm text-gray-400 mb-2">{repo.description}</p>
-                  )}
-                  <div className="flex items-center gap-2 mb-3">
-                    <StatusBadge status={repo.status} />
-                    <span className="px-2 py-1 bg-gray-700 text-gray-300 text-xs rounded">
-                      RHEL {repo.rhel_version}
-                    </span>
-                    <span className="px-2 py-1 bg-gray-700 text-gray-300 text-xs rounded">
-                      {repo.architecture}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="space-y-2 mb-4">
-                {repo.baseurl && (
-                  <div>
-                    <label className="text-xs font-medium text-gray-400">Base URL</label>
-                    <p className="text-sm text-gray-300 font-mono break-all">{repo.baseurl}</p>
-                  </div>
-                )}
-                {repo.repo_url && (
-                  <div>
-                    <label className="text-xs font-medium text-gray-400">Repository URL</label>
-                    <a
-                      href={repo.repo_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-sm text-indigo-400 hover:text-indigo-300 font-mono break-all"
-                    >
-                      {repo.repo_url}
-                    </a>
-                  </div>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2 pt-4 border-t border-gray-700">
-                <Link
-                  to={`/projects/${repo.project}`}
-                  className="text-sm text-indigo-400 hover:text-indigo-300"
-                >
-                  View Project
-                </Link>
-                {repo.repo_url && (
-                  <a
-                    href={repo.repo_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-sm text-gray-400 hover:text-gray-300"
-                  >
-                    Browse Repository
-                  </a>
-                )}
-              </div>
-
-              {repo.status_message && (
-                <div className="mt-4 p-3 bg-gray-700/50 rounded border border-gray-600">
-                  <p className="text-xs text-gray-400">{repo.status_message}</p>
-                </div>
-              )}
-            </div>
-          ))
-        ) : (
-          <div className="col-span-2 text-center py-12">
-            <Database className="h-12 w-12 text-gray-600 mx-auto mb-4" />
-            <h3 className="text-lg font-medium text-gray-400 mb-2">No repositories found</h3>
-            <p className="text-gray-500">Repositories will be created after building packages</p>
-          </div>
-        )}
-      </div>
-
-      {/* Pagination */}
-      {data?.count > 20 && (
-        <div className="bg-gray-800 shadow rounded-lg p-4 border border-gray-700 flex items-center justify-between">
-          <div className="text-sm text-gray-400">
-            Showing {(currentPage - 1) * 20 + 1} to{' '}
-            {Math.min(currentPage * 20, data.count)} of {data.count} repositories
-          </div>
-          <div className="flex gap-2">
-            <button
-              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-              disabled={!data.previous}
-              className="px-4 py-2 bg-gray-700 hover:bg-gray-600 disabled:bg-gray-800 disabled:text-gray-600 text-gray-200 rounded-lg transition-colors"
-            >
-              Previous
-            </button>
-            <button
-              onClick={() => setCurrentPage((p) => p + 1)}
-              disabled={!data.next}
-              className="px-4 py-2 bg-gray-700 hover:bg-gray-600 disabled:bg-gray-800 disabled:text-gray-600 text-gray-200 rounded-lg transition-colors"
-            >
-              Next
-            </button>
-          </div>
+      ) : data.projects.length === 0 ? (
+        <div className="bg-gray-800 rounded-lg p-12 border border-gray-700 text-center text-gray-400">
+          No projects yet.
         </div>
-      )}
+      ) : data.projects.map((project) => <Project key={project.id} project={project} onCopy={copy} />)}
     </div>
   );
 }
