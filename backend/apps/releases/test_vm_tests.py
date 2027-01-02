@@ -91,7 +91,8 @@ class ReleaseVMTests(ReleaseTestBase):
         self.assertEqual(self.client.post(url, {}, format='json').status_code, 409)
         other = self.make_release(name='other-release')
         ReleaseBuild.objects.create(release=other, version='1', status='completed',
-                                    rhel_version='10', repo_path='/tmp/repo', rpm_files=['/tmp/rpm'])
+                                    rhel_version='10', repo_path='/tmp/repo', rpm_files=['/tmp/rpm'],
+                                    template=self.build.template)
         self.assertEqual(self.client.post(f'/api/releases/{other.pk}/test/', {}, format='json').status_code, 409)
         test.log = 'Installation output'
         test.save()
