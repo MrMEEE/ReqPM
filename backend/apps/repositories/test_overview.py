@@ -9,6 +9,7 @@ from rest_framework.test import APIClient
 
 from backend.apps.projects.models import Project
 from backend.apps.releases.models import Release
+from backend.apps.repositories.models import Repository
 
 
 class RepositoryOverviewTests(TestCase):
@@ -68,5 +69,19 @@ class RepositoryOverviewTests(TestCase):
         other.force_authenticate(get_user_model().objects.create_user(username='other', email='other@example.com'))
         self.assertEqual(other.get('/api/repositories/overview/').data, {'projects': []})
 
-    def test_listing_registered_repositories_works(self):
-        self.assertEqual(self.client.get('/api/repositories/?ordering=-created_at').status_code, 200)
+    def test_registered_repositories_can_be_read(self):
+        repository = Repository.objects.create(
+            project=self.project, name='release-demoapp', rhel_version='9',
+            repo_path='/srv/repo', baseurl='file:///srv/repo', package_count=3,
+        )
+        repository.packages.create(name='demoapp', version='1.0.0', release='1.el9', arch='noarch',
+                                   file_path='/srv/repo/demoapp.rpm', file_size=3, checksum='abc')
+        repository.metadata.create(metadata_type='repomd', file_path='/srv/repo/repodata/repomd.xml', checksum='def')
+
+        listed, = self.client.get('/api/repositories/?ordering=-created_at').data['results']
+        self.assertEqual((listed['name'], listed['package_count']), ('release-demoapp', 3))
+        detail = self.client.get(f'/api/repositories/{repository.id}/').data
+        self.assertEqual([item['name'] for item in detail['packages']], ['demoapp'])
+        self.assertEqual(self.client.get(f'/api/repositories/{repository.id}/packages/').status_code, 200)
+        self.assertEqual(self.client.get(f'/api/repositories/{repository.id}/metadata/').status_code, 200)
+        self.assertEqual(self.client.get('/api/repository-packages/').status_code, 200)

@@ -5,7 +5,6 @@ from rest_framework import serializers
 from backend.apps.repositories.models import (
     Repository, RepositoryPackage, RepositoryMetadata, RepositoryAccess
 )
-from backend.apps.packages.serializers import PackageBuildSerializer
 
 
 class RepositoryMetadataSerializer(serializers.ModelSerializer):
@@ -13,23 +12,18 @@ class RepositoryMetadataSerializer(serializers.ModelSerializer):
     
     class Meta:
         model = RepositoryMetadata
-        fields = [
-            'id', 'package_count', 'last_updated',
-            'revision', 'checksum', 'created_at'
-        ]
-        read_only_fields = ['id', 'created_at']
+        fields = ['id', 'metadata_type', 'file_path', 'checksum', 'generated_at']
+        read_only_fields = ['id', 'generated_at']
 
 
 class RepositoryPackageSerializer(serializers.ModelSerializer):
     """Serializer for RepositoryPackage model"""
     
-    package_build = PackageBuildSerializer(read_only=True)
-    
     class Meta:
         model = RepositoryPackage
         fields = [
-            'id', 'name', 'version', 'rpm_path',
-            'package_build', 'added_at'
+            'id', 'name', 'version', 'release', 'arch', 'file_path',
+            'file_size', 'checksum', 'checksum_type', 'added_at'
         ]
         read_only_fields = ['id', 'added_at']
 
@@ -39,37 +33,26 @@ class RepositoryAccessSerializer(serializers.ModelSerializer):
     
     class Meta:
         model = RepositoryAccess
-        fields = [
-            'id', 'access_type', 'allowed_users',
-            'allowed_groups', 'requires_auth', 'created_at'
-        ]
-        read_only_fields = ['id', 'created_at']
+        fields = ['id', 'access_level', 'allowed_users', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'created_at', 'updated_at']
 
 
 class RepositoryListSerializer(serializers.ModelSerializer):
     """Lightweight serializer for repository listings"""
     
     project_name = serializers.CharField(source='project.name', read_only=True)
-    package_count = serializers.SerializerMethodField()
-    
+
     class Meta:
         model = Repository
         fields = [
             'id', 'name', 'description', 'project', 'project_name',
-            'rhel_version', 'repo_url', 'status', 'is_active',
-            'package_count', 'created_at', 'updated_at'
+            'rhel_version', 'architecture', 'repo_url', 'status',
+            'package_count', 'created_at', 'last_updated'
         ]
         read_only_fields = [
             'id', 'project_name', 'status', 'package_count',
-            'created_at', 'updated_at'
+            'created_at', 'last_updated'
         ]
-    
-    def get_package_count(self, obj):
-        """Get count of packages in repository"""
-        metadata = obj.metadata.first()
-        if metadata:
-            return metadata.package_count
-        return 0
 
 
 class RepositoryDetailSerializer(serializers.ModelSerializer):
@@ -78,22 +61,22 @@ class RepositoryDetailSerializer(serializers.ModelSerializer):
     project_name = serializers.CharField(source='project.name', read_only=True)
     packages = RepositoryPackageSerializer(many=True, read_only=True)
     metadata = RepositoryMetadataSerializer(many=True, read_only=True)
-    access = RepositoryAccessSerializer(many=True, read_only=True)
+    access = RepositoryAccessSerializer(source='access_control', read_only=True)
     repo_file_content = serializers.CharField(read_only=True)
     
     class Meta:
         model = Repository
         fields = [
             'id', 'name', 'description', 'project', 'project_name',
-            'rhel_version', 'repo_path', 'base_url', 'repo_url',
-            'gpg_key_id', 'gpg_check', 'status', 'is_active',
+            'rhel_version', 'architecture', 'repo_path', 'baseurl', 'repo_url',
+            'gpgkey_url', 'gpgcheck', 'status', 'status_message', 'package_count',
             'packages', 'metadata', 'access', 'repo_file_content',
-            'created_at', 'updated_at'
+            'created_at', 'last_updated'
         ]
         read_only_fields = [
-            'id', 'project_name', 'status', 'packages',
-            'metadata', 'access', 'repo_file_content',
-            'created_at', 'updated_at'
+            'id', 'project_name', 'status', 'status_message', 'package_count',
+            'packages', 'metadata', 'access', 'repo_file_content',
+            'created_at', 'last_updated'
         ]
 
 
@@ -104,7 +87,7 @@ class RepositoryCreateSerializer(serializers.ModelSerializer):
         model = Repository
         fields = [
             'name', 'description', 'project', 'rhel_version',
-            'repo_path', 'base_url', 'gpg_key_id', 'gpg_check'
+            'repo_path', 'baseurl', 'gpgkey_url', 'gpgcheck'
         ]
     
     def validate_repo_path(self, value):
@@ -143,6 +126,5 @@ class RepositoryUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Repository
         fields = [
-            'name', 'description', 'base_url',
-            'gpg_key_id', 'gpg_check', 'is_active'
+            'name', 'description', 'baseurl', 'gpgkey_url', 'gpgcheck'
         ]

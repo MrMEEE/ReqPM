@@ -210,7 +210,7 @@ class RepositoryViewSet(viewsets.ModelViewSet):
         GET /api/repositories/{id}/metadata/
         """
         repository = self.get_object()
-        metadata = repository.metadata.all().order_by('-last_updated')
+        metadata = repository.metadata.all().order_by('-generated_at')
         serializer = RepositoryMetadataSerializer(metadata, many=True)
         
         return Response(serializer.data)
