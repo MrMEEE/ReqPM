@@ -2,6 +2,7 @@ from unittest.mock import MagicMock, patch
 
 from django.conf import settings
 from django.test import override_settings
+from kubernetes.client.exceptions import ApiException
 
 from backend.apps.releases import kubernetes_tests, vm_tests
 from backend.apps.releases.models import ReleaseBuild, ReleaseTest
@@ -65,9 +66,63 @@ class KubernetesReleaseTests(ReleaseTestBase):
         self.assertEqual(pod['spec']['containers'][0]['resources']['limits']['memory'], '6Gi')
         self.assertTrue(any('https://127.0.0.1:8443/ping' in str(call.args) for call in execute.call_args_list))
         self.assertNotEqual(data['login_password'], 'admin')
-        self.assertTrue(any(call.kwargs.get('stdin') == data['login_password'] + '\n'
-                            for call in execute.call_args_list))
+        secret = core.create_namespaced_secret.call_args.args[1]
+        self.assertEqual(secret['metadata']['labels']['reqpm-test-token'], str(self.test.token))
+        self.assertEqual(secret['stringData']['admin-password'], data['login_password'])
+        container = pod['spec']['containers'][0]
+        self.assertEqual(container['env'][0], {
+            'name': 'REQPM_ADMIN_PASSWORD',
+            'valueFrom': {'secretKeyRef': {'name': self.test.resource_name, 'key': 'admin-password'}},
+        })
+        self.assertIn({
+            'name': 'admin-password', 'mountPath': '/root/reqpm-admin-password',
+            'subPath': 'admin-password', 'readOnly': True,
+        }, container['volumeMounts'])
+        self.assertIn({
+            'name': 'admin-password', 'secret': {'secretName': self.test.resource_name, 'defaultMode': 0o400},
+        }, pod['spec']['volumes'])
         self.assertFalse(any(data['login_password'] in str(call.args) for call in execute.call_args_list))
+
+    def test_cleanup_deletes_owned_secret_and_private_copy(self):
+        core, routes = MagicMock(), MagicMock()
+        routes.get_namespaced_custom_object.side_effect = ApiException(status=404)
+        core.read_namespaced_service.side_effect = ApiException(status=404)
+        core.read_namespaced_pod.side_effect = ApiException(status=404)
+        core.read_namespaced_secret.return_value.metadata.labels = {'reqpm-test-token': str(self.test.token)}
+        core.read_namespaced_secret.return_value.metadata.uid = 'secret-uid'
+        private = vm_tests.test_root(self.test) / 'private'
+        private.mkdir(parents=True)
+        (private / 'admin-password').write_text('test-only')
+        with patch.object(kubernetes_tests, '_clients', return_value=('reqpm', core, routes)):
+            kubernetes_tests.cleanup(self.test)
+        core.delete_namespaced_secret.assert_called_once_with(
+            self.test.resource_name, 'reqpm', body={'preconditions': {'uid': 'secret-uid'}},
+        )
+        self.assertFalse(private.exists())
+        self.test.refresh_from_db()
+        self.assertFalse(self.test.active)
+
+    def test_cleanup_rejects_secret_with_wrong_owner(self):
+        core, routes = MagicMock(), MagicMock()
+        routes.get_namespaced_custom_object.side_effect = ApiException(status=404)
+        core.read_namespaced_service.side_effect = ApiException(status=404)
+        core.read_namespaced_pod.side_effect = ApiException(status=404)
+        core.read_namespaced_secret.return_value.metadata.labels = {'reqpm-test-token': 'other'}
+        with patch.object(kubernetes_tests, '_clients', return_value=('reqpm', core, routes)):
+            with self.assertRaisesRegex(vm_tests.VMTestError, 'ownership UUID'):
+                kubernetes_tests.cleanup(self.test)
+        core.delete_namespaced_secret.assert_not_called()
+
+    def test_cleanup_accepts_older_test_without_secret(self):
+        core, routes = MagicMock(), MagicMock()
+        routes.get_namespaced_custom_object.side_effect = ApiException(status=404)
+        core.read_namespaced_service.side_effect = ApiException(status=404)
+        core.read_namespaced_pod.side_effect = ApiException(status=404)
+        core.read_namespaced_secret.side_effect = ApiException(status=404)
+        with patch.object(kubernetes_tests, '_clients', return_value=('reqpm', core, routes)):
+            kubernetes_tests.cleanup(self.test)
+        self.test.refresh_from_db()
+        self.assertFalse(self.test.active)
 
     def test_cleanup_rejects_resource_with_wrong_owner(self):
         core, routes = MagicMock(), MagicMock()

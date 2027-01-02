@@ -97,6 +97,11 @@ def provision_and_test(test, root):
     password_file.write_text(password)
     password_file.chmod(0o600)
     labels = _labels(test)
+    core.create_namespaced_secret(namespace, {
+        'metadata': {'name': test.resource_name, 'labels': labels},
+        'type': 'Opaque',
+        'stringData': {'admin-password': password},
+    })
     core.create_namespaced_pod(namespace, {
         'metadata': {'name': test.resource_name, 'labels': labels},
         'spec': {
@@ -107,23 +112,25 @@ def provision_and_test(test, root):
                 'name': 'test', 'image': image or settings.REQPM['RELEASE_TEST_CONTAINER_IMAGE'],
                 'command': ['/sbin/init'],
                 'securityContext': {'privileged': True, 'runAsUser': 0},
+                'env': [{'name': 'REQPM_ADMIN_PASSWORD', 'valueFrom': {
+                    'secretKeyRef': {'name': test.resource_name, 'key': 'admin-password'},
+                }}],
                 'ports': [{'containerPort': web['port'], 'name': 'https'}] if web else [],
                 'resources': {'requests': {'cpu': '500m', 'memory': '1Gi'},
                               'limits': {'memory': f"{test_env['container']['memory_gb']}Gi"}},
                 'volumeMounts': [
                     {'name': 'results', 'mountPath': str(results), 'readOnly': True},
+                    {'name': 'admin-password', 'mountPath': '/root/reqpm-admin-password',
+                     'subPath': 'admin-password', 'readOnly': True},
                 ],
             }],
             'volumes': [
                 {'name': 'results', 'persistentVolumeClaim': {'claimName': 'reqpm-results'}},
+                {'name': 'admin-password', 'secret': {'secretName': test.resource_name, 'defaultMode': 0o400}},
             ],
         },
     })
     _wait_pod(test, core, namespace)
-    _exec(test, core, namespace, [
-        '/bin/bash', '-ec',
-        'umask 077; IFS= read -r password; printf %s "$password" > /root/reqpm-admin-password',
-    ], stdin=password + '\n')
     vm_tests.set_stage(test, ReleaseTest.Status.INSTALLING, 'Installing release RPMs in test container')
     repo_config = Path(__file__).resolve().parents[3] / 'deploy' / 'openshift' / 'runtime' / 'repos.repo'
     contents = (b'' if image else repo_config.read_bytes()) + (
@@ -212,6 +219,7 @@ def cleanup(test):
     for read, delete in (
         (core.read_namespaced_service, core.delete_namespaced_service),
         (core.read_namespaced_pod, core.delete_namespaced_pod),
+        (core.read_namespaced_secret, core.delete_namespaced_secret),
     ):
         remove(lambda read=read: read(name, namespace),
                lambda uid, delete=delete: delete(name, namespace, body={'preconditions': {'uid': uid}}))

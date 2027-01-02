@@ -481,20 +481,24 @@ saved with each build, so rebuild after changing it. All settings are optional:
 **Test** starts a fresh VM (or a pod on OpenShift), installs the release RPMs,
 runs `dnf check`, then the test script as root (with `REQPM_CONTAINER_TEST=1` in
 a container) and, with `web`, checks the HTTPS health path. The test password is
-in `/root/reqpm-admin-password`. Images left out are ReqPM's EL10 defaults;
-another `rhel_version` must name both images. Progress and failures remain in the
-release's test log.
+in `/root/reqpm-admin-password`. OpenShift tests also provide it in
+`REQPM_ADMIN_PASSWORD` from a per-test Secret; a private copy remains on the
+shared work volume for the UI and log redaction. The test worker's service
+account needs permission to get, create and delete Secrets in the test namespace.
+Images left out are ReqPM's EL10 defaults; another `rhel_version` must name both
+images. Progress and failures remain in the release's test log.
 
-For web applications the panel then shows a link and the login credentials. VM
-tests use the deliberately weak password `admin`, so they are only suitable for
+For web applications, the dropdown beside **Stop Test** provides the link and
+lets you show or copy the temporary admin password when the instance is ready.
+VM tests use the deliberately weak password `admin`, so they are only suitable for
 disposable test instances on trusted networks; OpenShift tests generate a random
 one. The HTTPS certificate is self-signed. VM tests are reached through the ReqPM
 host, on port 18043 by default.
 
 **Stop Test** cancels startup or removes the running or failed test machine with
-its network, tunnel, disk and credentials. Logs are retained. Only one test may
-be active across all releases. Building or deleting its release is blocked until
-cleanup succeeds.
+its network, tunnel, disk and credentials, including the OpenShift Secret. Logs
+are retained. Only one test may be active across all releases. Building or
+deleting its release is blocked until cleanup succeeds.
 
 For VM tests, the default Celery tasks worker needs access to system libvirt,
 `virsh`, `virt-install`, `qemu-img`, `genisoimage`, OpenSSH, `curl` and a working

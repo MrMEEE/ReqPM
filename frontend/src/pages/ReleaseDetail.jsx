@@ -12,6 +12,7 @@ import { ReleaseStatusBadge } from '../components/ReleaseStatusBadge';
 import { apiErrorMessage } from '../lib/apiError';
 import ReleaseSpecPackages from '../components/ReleaseSpecPackages';
 import ReleaseTestPanel from '../components/ReleaseTestPanel';
+import ReleaseTestButton from '../components/ReleaseTestButton';
 import CredentialSelect from '../components/CredentialSelect';
 import TemplateFields from '../components/TemplateFields';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -310,16 +311,13 @@ export default function ReleaseDetail() {
             <Play className="h-4 w-4" /> Build
           </BuildButton>
           {(testActive || lastCompleted?.has_test) && (
-            <button
-              onClick={() => testMutation.mutate(testActive)}
+            <ReleaseTestButton
+              key={`${release.latest_test?.id || 'new'}-${testActive}`}
+              test={release.latest_test}
+              onTest={(stop) => testMutation.mutate(stop)}
               disabled={testMutation.isPending || release.latest_test?.status === 'stopping'
                 || (!testActive && busy)}
-              title="Start a test machine, install the release and run the template's test"
-              className="flex items-center gap-2 px-3 py-2 rounded-lg bg-teal-700 text-white hover:bg-teal-600 disabled:opacity-50"
-            >
-              {testActive ? <Trash2 className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-              {testActive ? 'Stop Test' : 'Test'}
-            </button>
+            />
           )}
           <button
             onClick={() => setConfirmation('updateSpec')}
